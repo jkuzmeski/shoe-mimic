@@ -18,10 +18,19 @@ if TYPE_CHECKING:
 
 
 class MuscleExcitationAction(TendonEffortAction):
+    def __init__(self, cfg: MuscleExcitationActionCfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self.shoe_contact = env.command_manager.get_term("motion").shoe_contact
+
     def _find_targets(self, cfg: MuscleExcitationActionCfg) -> tuple[list[int], list[str]]:
         tendon_names = list(self._entity.tendon_names)
         names = [act.target.split("/")[-1] for act in self._entity.spec.actuators]  # as Entity.tendon_names
         return [tendon_names.index(n) for n in names], names
+
+    def apply_actions(self) -> None:
+        super().apply_actions()
+        if self.shoe_contact is not None:
+            self.shoe_contact.apply()
 
 
 @dataclass(kw_only=True)

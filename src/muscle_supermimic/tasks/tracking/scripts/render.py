@@ -6,6 +6,7 @@
   with the reference motion overlaid as a translucent ghost (``--ghost``);
 * an MS-Human-700 motion clip (canonical .npz): kinematic replay of the reference alone, as the motion
   library resamples it to 50 Hz, with a foot-ground clearance report (penetration / floating).
+  Select the legs model with ``--locomotion``.
 
 Studio look, 50 fps: a white floor fading into a light sky, a near-vertical key light casting the contact shadow,
 and a camera that follows the root from a fixed direction, facing the body (25 deg off its front) at the start.
@@ -38,6 +39,7 @@ ACT_REST, ACT_RED, ACT_FULL = np.array([0.82, 0.79, 0.78]), np.array([0.72, 0.03
 VARIANTS = {
     "MS-Human-700": (lambda: mshuman700_spec(), lambda: mshuman700.compiled_model()),
     "MS-Human-700 locked hands": (lambda: mshuman700_spec(lock_hands=True), lambda: mshuman700.compiled_model(lock_hands=True)),
+    "MS-Human-700 Locomotion": (lambda: mshuman700_spec(locomotion=True), lambda: mshuman700.compiled_model(locomotion=True)),
     "MyoFullBody": (lambda: myofullbody_spec(), lambda: myofullbody.compiled_model()),
 }
 FOOT_BODIES = ("calcn_r", "toes_r", "calcn_l", "toes_l")
@@ -129,18 +131,20 @@ def render(m: mujoco.MjModel, entity: mujoco.MjModel, qpos: np.ndarray, width: i
     return frames, np.array(foot_z)
 
 
-def replay_motion(path: str, out_dir: str, lock_hands: bool, seconds: float | None, width: int, height: int):
+def replay_motion(
+    path: str, out_dir: str, lock_hands: bool, seconds: float | None, width: int, height: int, locomotion: bool = False
+):
     import mediapy
 
     from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
     from muscle_supermimic.tasks.tracking.mdp.motion import MotionLib
 
-    entity = mshuman700.compiled_model(lock_hands=lock_hands)
+    entity = mshuman700.compiled_model(lock_hands=lock_hands, locomotion=locomotion)
     kin = SkeletonKinematics(("pelvis",), "cpu", entity)
     mot = MotionLib.from_path(path, kin, 0.02, "cpu")
     q_full, _ = kin.full_joint_state(mot.q, mot.qd)
     qpos = torch_cat(mot.root_p, mat_to_quat(mot.root_R @ kin.R_off.T), q_full)
-    m = build_scene(lambda: mshuman700_spec(lock_hands=lock_hands))
+    m = build_scene(lambda: mshuman700_spec(lock_hands=lock_hands, locomotion=locomotion))
     for c, name in enumerate(mot.names):
         s, n = int(mot.clip_start[c]), int(mot.clip_len[c])
         n = min(n, int(seconds * FPS)) if seconds else n
@@ -164,7 +168,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input", help="a trajectory from ms-eval --record, or a motion clip")
     ap.add_argument("out_dir")
-    ap.add_argument("--lock-hands", action="store_true", help="motion replay on the locked-hands model")
+    variant = ap.add_mutually_exclusive_group()
+    variant.add_argument("--lock-hands", action="store_true", help="motion replay on the locked-hands model")
+    variant.add_argument("--locomotion", action="store_true", help="motion replay on the MS-Human-700 legs model")
     ap.add_argument("--clips", nargs="*", default=None, help="clip names (default: all)")
     ap.add_argument("--seconds", type=float, default=None, help="render at most this long per clip")
     ap.add_argument("--width", type=int, default=1920)
@@ -177,7 +183,7 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     d = np.load(args.input)
     if "ref_qpos" not in d.files:
-        return replay_motion(args.input, args.out_dir, args.lock_hands, args.seconds, args.width, args.height)
+        return replay_motion(args.input, args.out_dir, args.lock_hands, args.seconds, args.width, args.height, args.locomotion)
     qpos, f, alive, ref = d["qpos"], d["f"], d["alive"], d["ref_qpos"]
     fps = float(d["fps"]) if "fps" in d.files else 50.0  # control rate of the rollout
     every = max(1, round(fps / FPS))  # rendered every this many control steps

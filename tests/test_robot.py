@@ -62,3 +62,36 @@ def test_lock_hands_model():
     for a, s in spans.items():
         if a not in removed:
             assert spans1[a] == s - WRIST, a
+
+
+def test_locomotion_model_tracks_legs_with_rigid_upper_body():
+    from muscle_supermimic.tasks.tracking.config.mshuman700.env_cfgs import mshuman700_flat_tracking_env_cfg
+
+    model = compiled_model(locomotion=True)
+    info = ModelInfo(model)
+    assert len(info.indep_names) == 14
+    assert info.num_muscles == 100
+    assert model.body_weldid[model.body("head_neck").id] == info.root_id
+    assert model.body_weldid[model.body("humerus_r").id] == info.root_id
+    bodies = mshuman700_flat_tracking_env_cfg(locomotion=True, muscle_obs=False).commands["motion"].body_names
+    assert bodies == (
+        "pelvis",
+        "femur_r", "tibia_r", "calcn_r", "toes_r",
+        "femur_l", "tibia_l", "calcn_l", "toes_l",
+    )  # fmt: skip
+
+
+def test_digital_shoe_model_welds_toes_and_removes_native_foot_contact():
+    bare = ModelInfo(compiled_model(locomotion=True))
+    model = compiled_model(locomotion=True, digital_shoes=True)
+    shod = ModelInfo(model)
+    assert set(bare.indep_names) - set(shod.indep_names) == {"mtp_angle_r", "mtp_angle_l"}
+    assert bare.muscle_names == shod.muscle_names
+    for side in ("r", "l"):
+        heel = model.body(f"calcn_{side}").id
+        toes = model.body(f"toes_{side}").id
+        assert model.body_weldid[toes] == heel
+        geoms = np.isin(model.geom_bodyid, (heel, toes))
+        assert geoms.any()
+        assert not model.geom_contype[geoms].any()
+        assert not model.geom_conaffinity[geoms].any()

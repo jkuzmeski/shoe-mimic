@@ -28,6 +28,7 @@ from .kinematics import SkeletonKinematics
 from .motion import MotionLib
 from .muscle import MuscleActivation
 from .muscle_geometry import MuscleGeometry
+from .shoe_contact import ShoeContact, ShoeContactCfg
 
 if TYPE_CHECKING:
     from mjlab.entity import Entity
@@ -81,6 +82,7 @@ class MotionCommand(CommandTerm):
             lambda S: self.heads.precompute(S, muscles=self.observes_muscles))  # fmt: skip
         self._shared_transition = comp(lambda S: self.heads.precompute(S, muscles=False))
         self.touch_sensor = env.scene[cfg.touch_sensor_name]
+        self.shoe_contact = ShoeContact(cfg.shoes, env, self.robot) if cfg.shoes is not None else None
 
         # simulator addresses (global, from the scene's model)
         idx = self.robot.indexing
@@ -126,14 +128,17 @@ class MotionCommand(CommandTerm):
         quantities, so never stale). Touch is the normal force of the ground on each foot body, which on flat
         ground is what a MuJoCo touch sensor around the foot reads. ``fresh_touch``: read the sensor data itself
         instead of the sensor's per-step cache (the runner's collector steps the simulator without mjlab's scene
-        updates, which invalidate that cache)."""
+        updates, which invalidate that cache). With Digital Shoes, touch is the last substep's sole load."""
         d = self._env.sim.data
         root_q, root_v = d.qpos[:, self._free_q], d.qvel[:, self._free_v]
         Rb = quat_to_mat(root_q[:, 3:7])
         p = root_q[:, :3] - self._env.scene.env_origins
         w = (Rb @ root_v[:, 3:6].unsqueeze(-1)).squeeze(-1)  # free joint: angular velocity is body-local
-        force = self.touch_sensor._compute_data().force if fresh_touch else self.touch_sensor.data.force
-        touch = force[..., 2].abs().reshape(self.num_envs, -1)
+        if self.shoe_contact is not None:
+            touch = self.shoe_contact.touch.clone()
+        else:
+            force = self.touch_sensor._compute_data().force if fresh_touch else self.touch_sensor.data.force
+            touch = force[..., 2].abs().reshape(self.num_envs, -1)
         return (p, Rb @ self.kin.R_off, root_v[:, :3], w, d.qpos[:, self._q_adr], d.qvel[:, self._v_adr], d.act[:, self._act_adr],
                 touch)  # fmt: skip
 
@@ -220,8 +225,7 @@ class MotionCommand(CommandTerm):
     def sample_frames(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
         m = self.motion
         bins = torch.multinomial(self.reset_probs(), n, replacement=True)
-        start = m.bin_start[bins]
-        end = torch.minimum(start + m.bin_frames, m.clip_end[m.bin_clip[bins]])  # keep >= 1 step before the clip end
+        start, end = m.bin_reset_start[bins], m.bin_reset_end[bins]
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
         return f, bins
 
@@ -241,6 +245,8 @@ class MotionCommand(CommandTerm):
         self.start_bin[env_ids] = bins
 
     def write_reference_state(self, env_ids: torch.Tensor, frames: torch.Tensor) -> None:
+        if self.shoe_contact is not None:
+            self.shoe_contact.reset(env_ids)
         p, R, v, w, q, qd = (x.clone() for x in self.motion.ref_state(frames))
         q = torch.clamp(q, self.kin.q_lo, self.kin.q_hi)
         q_full, qd_full = self.kin.full_joint_state(q, qd)
@@ -283,14 +289,15 @@ class MotionCommand(CommandTerm):
             return frames, m.frame_bin[frames]
         cdf = self.reset_probs(gate).cumsum(0)
         bins = torch.searchsorted(cdf, torch.rand(n, device=self.device) * cdf[-1], right=True).clamp(max=m.num_bins - 1)
-        start = m.bin_start[bins]
-        end = torch.minimum(start + m.bin_frames, m.clip_end[m.bin_clip[bins]])
+        start, end = m.bin_reset_start[bins], m.bin_reset_end[bins]
         return start + (torch.rand(n, device=self.device) * (end - start).float()).long(), bins
 
     def write_reference_state_masked(self, done: torch.Tensor, frames: torch.Tensor, bins: torch.Tensor, qpos: torch.Tensor,
                                      qvel: torch.Tensor, act: torch.Tensor) -> None:  # fmt: skip
         """write_reference_state (and the start bin) for the envs where ``done``, into the simulator's qpos, qvel and
         act tensors; MuJoCo-Warp's reset of those worlds runs first, as in the eager reset."""
+        if self.shoe_contact is not None:
+            self.shoe_contact.reset(done, masked=True)
         p, R, v, w, q, qd = self.motion.ref_state(frames)
         q = torch.clamp(q, self.kin.q_lo, self.kin.q_hi)
         q_full, qd_full = self.kin.full_joint_state(q, qd)
@@ -350,6 +357,7 @@ class MotionCommandCfg(MjlabMotionCommandCfg):
     """Control steps between them (MuscleMimic's n_step_stride: 0.2 s at 100 Hz)."""
     touch_sensor_name: str = "foot_touch"
     """Scene contact sensor of the four foot bodies against the terrain (net force per body)."""
+    shoes: ShoeContactCfg | None = None
     gamma: float = 0.99
     bin_seconds: float = 1.0
     init_activation: float = 0.0

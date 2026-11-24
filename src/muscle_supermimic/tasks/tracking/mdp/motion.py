@@ -145,6 +145,10 @@ class MotionLib:
                 bin_start.append(int(self.clip_start[c]) + b * bin_frames)
         self.bin_clip = torch.tensor(bin_clip, device=device)
         self.bin_start = torch.tensor(bin_start, device=device)
+        bin_clip_end = self.clip_end[self.bin_clip]
+        # A terminal-only bin resets one frame earlier so the episode can take a step.
+        self.bin_reset_start = torch.minimum(self.bin_start, bin_clip_end - 1)
+        self.bin_reset_end = torch.minimum(self.bin_start + bin_frames, bin_clip_end)
         self.num_bins = len(bin_start)
         self.frame_bin = torch.zeros(self.num_frames, dtype=torch.long, device=device)
         for b in range(self.num_bins):

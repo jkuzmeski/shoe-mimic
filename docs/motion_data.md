@@ -79,3 +79,56 @@ than MyoFullBody's foot geoms on the same bones).
 
 The retargeted clips derive from AMASS and fall under its license: keep them to yourself, do not
 redistribute them.
+
+## MS-Human-700 Locomotion from Visual3D treadmill data
+
+The `Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion` task uses the upstream MS-Human-700 legs model.
+Its free pelvis and 14 independent leg joints use 100 leg muscles. The upper body is rigid
+with respect to the pelvis and contributes mass and inertia. The tracking targets cover the pelvis
+and both legs.
+
+```powershell
+uv run python -m muscle_supermimic.tasks.tracking.scripts.import_visual3d path/to/trial data/visual3d/pilot.npz --start-frame 5500 --frames 1200
+uv run ms-render data/visual3d/pilot.npz data/visual3d/preview --locomotion
+```
+
+The importer reads the Visual3D point clock, static and processed dynamic marker exports, and
+bilateral hip, knee and ankle centers. `visual3d_manifest.json` declares the point rate, units,
+laboratory axes and belt speed. Use `--belt-speed` if you have a trial-specific speed that supersedes
+the value in the export manifest.
+
+The standing trial calibrates segment axes and a single vertical ground offset. The importer fits
+pelvis and leg motion in the lab frame, adds belt displacement along the forward axis, and writes
+one canonical `.npz` at the measured point rate. Joint bounds and knee couplers come from the target
+model. The shoe markers provide an overall foot pose, so the toe joints stay at neutral.
+
+The adjacent `.qc.json` gives the source window and file hashes, rotation and center errors, the
+fraction of frames near joint limits, and the floor clearance of the native foot geoms. The importer
+uses the generic model dimensions, rigid upper-body inertia and native foot contact.
+Pass a validated clip to the Locomotion task via `--env.commands.motion.motion-file`.
+
+### Digital Shoe contact
+
+`Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe` welds both MTP joints at neutral
+and uses one fitted Digital Shoe artifact under each foot. The ankle and subtalar joints
+remain mobile. The sole's column bed supplies force and torque at every 0.5 ms physics step
+on CUDA. Native collision is disabled on the heel and toes. The policy's foot touch input
+carries total vertical load for each shoe in the two heel channels.
+
+Install the adjacent Digital Shoe checkout into this project's environment and use `--no-sync`
+to retain the editable install:
+
+```powershell
+uv pip install --no-deps -e ../digital-shoe
+uv run --no-sync train Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe `
+  --env.commands.motion.motion-file data/visual3d/shod.npz `
+  --env.commands.motion.shoes.right-artifact path/to/digital_shoe_right.json `
+  --env.commands.motion.shoes.left-artifact path/to/digital_shoe.json
+```
+
+The default mount aligns the bonded footprint with the model foot and places the heel insole
+against the model's plantar heel. The side-specific `right-offset-m` and `left-offset-m` options
+adjust that mount in neutral forward, left and up coordinates. Align the shod reference height
+to the sole-ground interface before training. Set `SHOEMIMIC_RIGHT_SHOE` and `SHOEMIMIC_LEFT_SHOE`
+to supply artifact paths to the stock play and evaluation entry points. Use `--device cuda:0`
+with `ms-eval`.

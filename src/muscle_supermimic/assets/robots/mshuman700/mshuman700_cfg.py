@@ -28,6 +28,7 @@ from muscle_supermimic.assets.robots.mshuman700.mshuman700_constants import (
     FREE_JOINT,
     INIT_POS,
     INIT_ROT,
+    MSHUMAN700_ROOT,
     MUSCLE_TENDON_EXPR,
     PELVIS_JOINTS,
     ROOT_BODY,
@@ -64,8 +65,19 @@ def _strip_scene(spec: mujoco.MjSpec) -> None:
         spec.delete(material)
 
 
-def get_spec(self_collisions: bool = False, lock_hands: bool = False) -> mujoco.MjSpec:
-    spec = mujoco.MjSpec.from_file(str(require_mshuman700_xml()))
+def get_spec(
+    self_collisions: bool = False, lock_hands: bool = False, locomotion: bool = False, digital_shoes: bool = False
+) -> mujoco.MjSpec:
+    if locomotion and lock_hands:
+        raise ValueError("The locomotion model already has fixed hands")
+    if digital_shoes and not locomotion:
+        raise ValueError("Digital Shoe contact requires the locomotion model")
+    xml = (
+        require_mshuman700_xml(MSHUMAN700_ROOT / "MS-Human-700-Locomotion.xml")
+        if locomotion
+        else require_mshuman700_xml()
+    )
+    spec = mujoco.MjSpec.from_file(str(xml))
     _strip_scene(spec)
     pelvis = spec.body(ROOT_BODY)
     for joint in list(pelvis.joints):
@@ -80,6 +92,12 @@ def get_spec(self_collisions: bool = False, lock_hands: bool = False) -> mujoco.
                     geom.contype, geom.conaffinity = 1, 0
     if lock_hands:
         _lock_hands(spec)
+    if digital_shoes:
+        for side in ("r", "l"):
+            spec.delete(spec.joint(f"mtp_angle_{side}"))
+            for name in ("calcn", "toes"):
+                for geom in spec.body(f"{name}_{side}").geoms:
+                    geom.contype, geom.conaffinity = 0, 0
     return spec
 
 
@@ -166,17 +184,22 @@ def muscle_spans(m: mujoco.MjModel, info: ModelInfo) -> dict[str, set[str]]:
     return spans
 
 
-def get_mshuman700_cfg(self_collisions: bool = False, lock_hands: bool = False) -> EntityCfg:
+def get_mshuman700_cfg(
+    self_collisions: bool = False, lock_hands: bool = False, locomotion: bool = False, digital_shoes: bool = False
+) -> EntityCfg:
     """Free-floating MS-Human-700. A muscle's ``ctrl`` is its excitation in [0, 1], written as the
     effort target of the muscle's tendon (see the task's muscle excitation action).
 
     Args:
       self_collisions: keep robot-robot contacts (off by default, as in SuperMimic).
       lock_hands: delete the hand + wrist DoF and the muscles acting only on them (see ``_lock_hands``).
+      locomotion: use the upstream legs model with a rigid upper body.
     """
     return EntityCfg(
         init_state=EntityCfg.InitialStateCfg(pos=INIT_POS, rot=INIT_ROT, joint_pos={".*": 0.0}, joint_vel={".*": 0.0}),
-        spec_fn=functools.partial(get_spec, self_collisions=self_collisions, lock_hands=lock_hands),
+        spec_fn=functools.partial(
+            get_spec, self_collisions=self_collisions, lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes
+        ),
         articulation=EntityArticulationInfoCfg(
             actuators=(
                 XmlActuatorCfg(target_names_expr=MUSCLE_TENDON_EXPR, transmission_type=TransmissionType.TENDON, command_field="effort"),
@@ -186,7 +209,7 @@ def get_mshuman700_cfg(self_collisions: bool = False, lock_hands: bool = False) 
     )
 
 
-@functools.lru_cache(maxsize=2)
-def compiled_model(lock_hands: bool = False) -> mujoco.MjModel:
+@functools.lru_cache(maxsize=4)
+def compiled_model(lock_hands: bool = False, locomotion: bool = False, digital_shoes: bool = False) -> mujoco.MjModel:
     """The entity compiled on its own (no scene, no name prefix) for CPU-side kinematics and parameters."""
-    return get_spec(lock_hands=lock_hands).compile()
+    return get_spec(lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes).compile()

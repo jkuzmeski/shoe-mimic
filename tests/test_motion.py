@@ -3,9 +3,13 @@
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from muscle_supermimic.tasks.tracking.mdp.motion import motion_files
+from muscle_supermimic.assets.robots.myofullbody import compiled_model
+from muscle_supermimic.tasks.tracking.config.myofullbody.env_cfgs import TRACKED_BODIES
+from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
+from muscle_supermimic.tasks.tracking.mdp.motion import MotionLib, motion_files
 
 SPLIT = os.path.join(os.path.dirname(__file__), "..", "data", "musclemimic")
 
@@ -23,6 +27,25 @@ def test_motion_files(tmp_path):
     (tmp_path / "bad.txt").write_text("3.npz\nnope.npz\n")
     with pytest.raises(FileNotFoundError, match="1 of 2 listed clips missing"):
         motion_files(str(tmp_path / "bad.txt"))
+
+
+def test_reset_bins_leave_a_frame_to_step(tmp_path):
+    kin = SkeletonKinematics(TRACKED_BODIES, "cpu", compiled_model())
+    joint_names = kin.info.indep_names
+    files = []
+    for frames in (101, 102):
+        path = tmp_path / f"clip_{frames}.npz"
+        np.savez(
+            path, fps=100, root_pos=np.zeros((frames, 3)),
+            root_quat=np.tile([1, 0, 0, 0], (frames, 1)),
+            joint_pos=np.zeros((frames, len(joint_names))), joint_names=joint_names,
+        )
+        files.append(str(path))
+
+    motion = MotionLib(files, kin, control_dt=0.01, device="cpu", bin_frames=100)
+    assert motion.bin_start.tolist() == [0, 100, 101, 201]
+    assert motion.bin_reset_start.tolist() == [0, 99, 101, 201]
+    assert motion.bin_reset_end.tolist() == [100, 100, 201, 202]
 
 
 def _entries(name):

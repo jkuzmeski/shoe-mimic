@@ -5,6 +5,7 @@ from mjlab.sensor import ContactMatch, ContactSensorCfg
 
 from muscle_supermimic.assets.robots import get_mshuman700_cfg
 from muscle_supermimic.tasks.tracking.mdp import MotionCommandCfg
+from muscle_supermimic.tasks.tracking.mdp.shoe_contact import ShoeContactCfg
 from muscle_supermimic.tasks.tracking.tracking_env_cfg import make_tracking_env_cfg
 
 # MuscleMimic's 17 mimic sites (pelvis first: the main site) as body frames, whose origins sit at the joints the sites
@@ -20,17 +21,24 @@ TRACKED_BODIES: tuple[str, ...] = (
 FOOT_BODIES: tuple[str, ...] = ("calcn_r", "toes_r", "calcn_l", "toes_l")
 
 
-def mshuman700_flat_tracking_env_cfg(play: bool = False, lock_hands: bool = False, muscle_obs: bool = True) -> ManagerBasedRlEnvCfg:
+def mshuman700_flat_tracking_env_cfg(
+    play: bool = False, lock_hands: bool = False, muscle_obs: bool = True, locomotion: bool = False,
+    digital_shoes: bool = False,
+) -> ManagerBasedRlEnvCfg:
     """Args:
       play: auto-reset, one env, every clip from its first frame (mjlab's ``play``).
       lock_hands: hands + wrists locked (33 joint DoF), muscles acting only on them removed (694 muscles).
       muscle_obs: observe muscle length, velocity and force (see ``make_tracking_env_cfg``).
+      locomotion: track the pelvis and leg bodies of the upstream legs model.
+      digital_shoes: weld the toes and use the two Digital Shoe artifacts for foot contact.
     """
     cfg = make_tracking_env_cfg(muscle_obs=muscle_obs)
-    cfg.scene.entities = {"robot": get_mshuman700_cfg(self_collisions=False, lock_hands=lock_hands)}
+    cfg.scene.entities = {
+        "robot": get_mshuman700_cfg(lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes)
+    }
     motion_cmd = cfg.commands["motion"]
     assert isinstance(motion_cmd, MotionCommandCfg)
-    motion_cmd.body_names = TRACKED_BODIES
+    motion_cmd.body_names = TRACKED_BODIES[:9] if locomotion else TRACKED_BODIES
     cfg.viewer.body_name = "pelvis"
     # MyoFullBody's four foot touch sensors: heel and toes per side, as the ground's net force on those bodies
     cfg.scene.sensors = (
@@ -43,6 +51,11 @@ def mshuman700_flat_tracking_env_cfg(play: bool = False, lock_hands: bool = Fals
         ),
     )
     cfg.scene.num_envs = 4096  # paper Table A.5
+    if digital_shoes:
+        motion_cmd.shoes = ShoeContactCfg()
+        cfg.sim.mujoco.timestep = 0.0005
+        cfg.decimation = 20
+        cfg.scene.num_envs = 512
     if play:
         # mjlab's play loop expects auto-reset; play every clip from its first frame
         cfg.scene.num_envs = 1

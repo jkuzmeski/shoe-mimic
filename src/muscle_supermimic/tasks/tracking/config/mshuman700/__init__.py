@@ -30,3 +30,23 @@ for _suffix, _lock in (("", False), ("-Locked-Hands", True)):
         rl_cfg=mshuman700_supermimic_runner_cfg(),
         runner_cls=SuperMimicRunner,
     )
+
+_locomotion_rl = mshuman700_supermimic_runner_cfg()
+_locomotion_rl.experiment_name = "mshuman700_locomotion_tracking"
+register_mjlab_task(
+    task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion",
+    env_cfg=mshuman700_flat_tracking_env_cfg(locomotion=True, muscle_obs=False),
+    play_env_cfg=mshuman700_flat_tracking_env_cfg(play=True, locomotion=True, muscle_obs=False),
+    rl_cfg=_locomotion_rl,
+    runner_cls=SuperMimicRunner,
+)
+
+_shod_rl = mshuman700_supermimic_runner_cfg()
+_shod_rl.experiment_name = "mshuman700_digital_shoe_tracking"
+register_mjlab_task(
+    task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe",
+    env_cfg=mshuman700_flat_tracking_env_cfg(locomotion=True, muscle_obs=False, digital_shoes=True),
+    play_env_cfg=mshuman700_flat_tracking_env_cfg(play=True, locomotion=True, muscle_obs=False, digital_shoes=True),
+    rl_cfg=_shod_rl,
+    runner_cls=SuperMimicRunner,
+)

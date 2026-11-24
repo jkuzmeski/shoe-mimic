@@ -144,6 +144,8 @@ class Collector:
             a = torch.where(dep_use.unsqueeze(-1), excitation(y).to(a.dtype), a)
         self.ctrl[:, self.ctrl_ids] = a  # the muscle excitation action: excitation j is the ctrl of actuator j
         for _ in range(u.cfg.decimation):
+            if cmd.shoe_contact is not None:
+                cmd.shoe_contact.apply(scoped=True)
             mjwarp.step(sim.wp_model, sim.wp_data)
         u.episode_length_buf.add_(1)
 

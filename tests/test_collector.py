@@ -144,7 +144,7 @@ def test_masked_reset_frames_follow_the_reset_distribution():
     for _ in range(200):
         frames, bins = cmd.sample_frames_masked(torch.tensor(False))
         assert torch.equal(cmd.bin_w_avg, w_avg)  # gate off: the running average stays
-        assert ((frames >= m.bin_start[bins]) & (frames < m.bin_start[bins] + m.bin_frames)).all()
+        assert ((frames >= m.bin_reset_start[bins]) & (frames < m.bin_reset_end[bins])).all()
         counts += torch.bincount(bins, minlength=m.num_bins).float()
     torch.testing.assert_close(counts / counts.sum(), p, atol=0.03, rtol=0)
     cmd.sample_frames_masked(torch.tensor(True))
