@@ -60,3 +60,8 @@ def mimic_rvel_rot(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> t
 @analytic(H.mimic_rvel_lin)
 def mimic_rvel_lin(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch.Tensor:
     return H.mimic_rvel_lin(*_ctx(env, command_name), w_exp=w_exp)
+
+
+@analytic(H.mimic_grf)
+def mimic_grf(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
+    return H.mimic_grf(*_ctx(env, command_name))

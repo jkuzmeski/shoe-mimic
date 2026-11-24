@@ -95,6 +95,8 @@ class TrackingHeads:
         self.body_state_dim = BODY_STATE_DIM_EXTRA + 2 * self.nq
         self.inv_dim = 1 + 6 + 3 + 3 + 2 * self.nq
         self.num_tracked = len(kin.tracked_idx)
+        m = kin.info.m
+        self.body_weight_n = float(m.body_mass.sum() * abs(m.opt.gravity[2]))
         # per reference frame, in MuscleMimic's conventions: every joint, the free joint's qvel [v world, w body],
         # the root velocity of its reward [R^T v, w body] and the relative site quantities
         m = motion
@@ -259,6 +261,18 @@ def mimic_rvel_rot(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor
 
 def mimic_rvel_lin(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     return torch.exp(-w_exp * ((h.ref_rvel[ctx.f][..., 3:] - h.sites(ctx)[2][..., 3:]) ** 2).mean((-1, -2)))
+
+
+def mimic_grf(h: TrackingHeads, ctx: StepCtx) -> torch.Tensor:
+    """Track per-foot vertical load. Unmeasured samples incur no penalty."""
+    target, valid = h.motion.grf_z_n, h.motion.grf_z_valid
+    assert target is not None and valid is not None
+    load = h.touch(ctx)[..., ::2]  # Digital Shoe stores the whole sole load in each heel slot
+    measured = valid[ctx.f]
+    # Half a model body weight of RMS error across measured feet gives half credit.
+    relative_error = torch.where(measured, load - target[ctx.f], 0.0) / (0.5 * h.body_weight_n)
+    error = relative_error.square().sum(-1) / measured.sum(-1).clamp(min=1)
+    return (1.0 + error).reciprocal()
 
 
 # MuscleMimic's MeanRelativeSiteDeviationWithRootTerminalStateHandler, sigmoid-softened in imagination

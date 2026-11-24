@@ -57,6 +57,27 @@ Both bodies train on MuscleMimic's KIT split (972 training clips) with the defau
 The checkpoints of iterations 10000 and 16000 of both runs are on Hugging Face:
 [Beanpow/muscle-supermimic](https://huggingface.co/Beanpow/muscle-supermimic).
 
+## Digital Shoe force supervision
+
+The `Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF` training task adds a per-foot vertical
+force reward to the motion reward. It uses the same observations, actions, and checkpoint format as the
+Digital Shoe task. The default force term weight is 0.5 on the same scale as the motion terms.
+
+Run `uv run python scripts/prepare_grf_reference.py calibrated/Trial_1.npz force_reference/Trial_1.npz` to
+attach force targets to a calibrated Visual3D clip. The script reads the source named in the clip's
+`.qc.json` and uses the plate center of pressure and foot markers to assign observed stances. The archive
+stores `grf_z_n` and `grf_z_valid` on the source motion clock in right, left order. Pass the resulting
+training clip and the same shoe mount settings to the GRF task.
+
+For inference, pass any compatible motion clip to `ms-eval` with the GRF task and its trained checkpoint.
+Use `--shoe-calibration calibrated/summary.json` to replay the fitted mount. With `--record`, the rollout
+includes `sim_grf_z_n` for comparison with measured forces, in right, left order.
+
+For the F01 Windows runs, `python scripts/continue_f01_grf.py <force-run> <baseline-run> <new-output>`
+resumes both shoes from iteration 10,000 and trains through iteration 50,000. It reads the original run
+manifests and writes `sample-efficiency.csv` with the cumulative simulator transitions, rollout duration,
+and force errors for the held-out checkpoints.
+
 ## Fast training
 
 `scripts/train_blink.sh` trains MS-Human-700 (locked hands, without muscle observations) to a normalized return of

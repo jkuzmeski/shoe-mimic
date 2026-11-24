@@ -2,12 +2,15 @@
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from muscle_supermimic.assets.robots.myofullbody import compiled_model
 from muscle_supermimic.tasks.tracking.config.myofullbody.env_cfgs import TRACKED_BODIES
+from muscle_supermimic.tasks.tracking.mdp.heads import StepCtx, TrackingHeads, mimic_grf
 from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
 from muscle_supermimic.tasks.tracking.mdp.motion import MotionLib, motion_files
 
@@ -58,3 +61,31 @@ def test_musclemimic_kit_split():
     assert (len(train), len(set(train)), len(test), len(set(test))) == (972, 972, 108, 108)
     assert not set(train) & set(test)
     assert all(e.startswith("MyoFullBody/gmr/KIT/") and e.endswith(".npz") for e in train + test)
+
+
+def test_force_targets_align_to_control_clock_and_mask_unmeasured_feet(tmp_path):
+    kin = SkeletonKinematics(TRACKED_BODIES, "cpu", compiled_model())
+    clip = tmp_path / "clip.npz"
+    pose = dict(
+        fps=200, root_pos=np.zeros((5, 3)), root_quat=np.tile([1, 0, 0, 0], (5, 1)),
+        joint_pos=np.zeros((5, kin.num_q)), joint_names=kin.info.indep_names,
+    )
+    np.savez(clip, **pose)
+    assert MotionLib([str(clip)], kin, 0.01, "cpu").grf_z_n is None
+    with pytest.raises(ValueError, match="needs grf_z_n and grf_z_valid"):
+        MotionLib([str(clip)], kin, 0.01, "cpu", force_targets=True)
+
+    force = np.array([[100, np.nan], [200, 0], [np.nan, 200], [50, 400], [np.nan, 500]])
+    np.savez(clip, **pose, grf_z_n=force, grf_z_valid=np.isfinite(force))
+    motion = MotionLib([str(clip)], kin, 0.0075, "cpu", force_targets=True)
+    assert motion.grf_z_valid.tolist() == [[True, False], [False, True], [True, True]]
+    assert motion.grf_z_n[1, 1] == 100
+    assert motion.grf_z_n[2].tolist() == [50, 400]
+
+    heads = SimpleNamespace(motion=motion, body_weight_n=1000, touch=lambda ctx: TrackingHeads.touch(None, ctx))
+    loads = torch.tensor([[100, 0, 9999, 0], [9999, 0, 600, 0], [50, 0, 400, 0]], dtype=torch.float32)
+    loads.requires_grad_()
+    reward = mimic_grf(heads, StepCtx((None,) * 7 + (loads,), torch.arange(3)))
+    torch.testing.assert_close(reward, torch.tensor([1.0, 0.5, 1.0]))
+    reward.sum().backward()
+    assert loads.grad[1, 0] == 0 and loads.grad[1, 2] < 0

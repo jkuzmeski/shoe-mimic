@@ -60,7 +60,10 @@ class MotionCommand(CommandTerm):
         dev = self.device
         self.kin = SkeletonKinematics(cfg.body_names, dev, m)
         bin_frames = max(1, round(cfg.bin_seconds / env.step_dt))
-        self.motion = MotionLib.from_path(cfg.motion_file, self.kin, env.step_dt, dev, bin_frames=bin_frames)
+        self.motion = MotionLib.from_path(
+            cfg.motion_file, self.kin, env.step_dt, dev, bin_frames=bin_frames,
+            force_targets=env.cfg.rewards.get("mimic_grf") is not None,
+        )
         self.muscle = MuscleActivation(m, env.cfg.decimation, env.physics_dt, dev)
         self.geo = MuscleGeometry(m, dev)
         self.heads = TrackingHeads(self.kin, self.motion, self.geo, cfg.lookahead, cfg.stride)

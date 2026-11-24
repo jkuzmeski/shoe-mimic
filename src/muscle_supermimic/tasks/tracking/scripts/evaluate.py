@@ -41,6 +41,7 @@ import math
 import os
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -51,16 +52,25 @@ from muscle_supermimic.utils.rotations import mat_to_quat
 
 
 def build(task: str, motion_path: str, device: str, copies: int = 1, decimation: int | None = None,
-          stride: int | None = None):
+          stride: int | None = None, *, shoe_mount: dict | None = None):
     import mjlab.tasks  # noqa: F401  (registers the tasks, ours included via the entry point)
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import RslRlVecEnvWrapper
     from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 
     cfg = load_env_cfg(task)
+    cfg.rewards.pop("mimic_grf", None)  # inference and motion metrics use the reference poses alone
     cmd = cfg.commands["motion"]
     cmd.motion_file = motion_path
     cmd.sampling_mode = "start"
+    if shoe_mount is not None:
+        if cmd.shoes is None:
+            raise ValueError("--shoe-calibration requires a Digital Shoe task")
+        for side in ("right", "left"):
+            for key in ("artifact", "pitch_deg", "offset_m"):
+                attr = f"{side}_{key}"
+                value = shoe_mount[attr]
+                setattr(cmd.shoes, attr, tuple(value) if key == "offset_m" else value)
     if decimation:  # the control rate the policy was trained at (--env.decimation; the task's 5 is 100 Hz)
         cfg.decimation = decimation
     if stride:  # the goal's frame spacing it was trained with (--env.commands.motion.stride)
@@ -157,6 +167,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
     failed = torch.zeros_like(done_eval)
     q_adr = torch.cat((cmd._free_q, cmd.robot.indexing.joint_q_adr.long()))
     traj = {"qpos": [], "f": [], "alive": [], "act": []}
+    if record and cmd.shoe_contact is not None:
+        traj["sim_grf_z_n"] = []  # right, left; frames match the recorded poses
     acc, n_ok = None, torch.zeros(C, device=u.device)
     while not bool(done_eval.all()):
         alive = ~done_eval
@@ -166,6 +178,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
             # clone: cmd.f is updated in place and .cpu() aliases it on a CPU device
             traj["qpos"].append(qpos.cpu()), traj["f"].append(cmd.f.clone().cpu()), traj["alive"].append(alive.cpu())
             traj["act"].append(u.sim.data.act[:, cmd._act_adr].cpu())  # muscle activations, in the robot's actuator order
+            if "sim_grf_z_n" in traj:
+                traj["sim_grf_z_n"].append(cmd.shoe_contact.touch[:, ::2].cpu().clone())
         a = policy(obs)
         if action_noise > 0:  # as the runner collects: noise on the excitations, clipped
             a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
@@ -262,12 +276,14 @@ def main():
     ap.add_argument("--csv", default="eval.csv", help="--run-dir: the results file in the run directory (another name re-evaluates every checkpoint)")
     ap.add_argument("--decimation", type=int, default=None, help="physics substeps per control step, as trained (--env.decimation)")
     ap.add_argument("--stride", type=int, default=None, help="goal frame spacing in control steps, as trained (--env.commands.motion.stride)")
+    ap.add_argument("--shoe-calibration", type=Path, help="summary.json with the fitted Digital Shoe mounts")
     ap.add_argument("--skip-before-min", type=float, default=0.0,
                     help="--run-dir: skip checkpoints saved before this many minutes of training (not written to eval.csv)")
     args = ap.parse_args()
     assert args.checkpoint or args.run_dir, "pass --checkpoint or --run-dir"
+    mount = json.loads(args.shoe_calibration.read_text(encoding="utf-8"))["shoe_mount"] if args.shoe_calibration else None
     env, runner = build(args.task, args.motion_file, args.device, copies=1 if args.checkpoint else max(1, args.batch),
-                        decimation=args.decimation, stride=args.stride)
+                        decimation=args.decimation, stride=args.stride, shoe_mount=mount)
     C = len(runner.motion.names)
     if args.checkpoint:
         runner.load(args.checkpoint, load_cfg={"actor": True})
