@@ -78,6 +78,13 @@ resumes both shoes from iteration 10,000 and trains through iteration 50,000. It
 manifests and writes `sample-efficiency.csv` with the cumulative simulator transitions, rollout duration,
 and force errors for the held-out checkpoints.
 
+### ShoeMimic run names
+
+Name new runs by subject, shoe, training setup, and initialization. For example, use
+`--agent.run-name F01-Dev3-full-contact-scratch` for an F01 Dev3 run with AP and ML forces and center of
+pressure. The trainer records the launch timestamp separately. A resume of the same training run keeps
+its experiment name and records the checkpoint it resumed from.
+
 ## Fast training
 
 `scripts/train_blink.sh` trains MS-Human-700 (locked hands, without muscle observations) to a normalized return of

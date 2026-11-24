@@ -10,7 +10,7 @@ import torch
 
 
 class ReplayBuffer:
-    def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str):
+    def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str, *, shoe_state_dim: int = 0):
         self.T, self.N, self.device = T, N, device
         f16 = torch.float16
         self.fields = {
@@ -25,6 +25,8 @@ class ReplayBuffer:
             "ep_step": ((), torch.int32),
             "done": ((), torch.bool),
         }
+        if shoe_state_dim:
+            self.fields["shoe_state"] = ((shoe_state_dim,), torch.float32)
         self.data = {k: torch.zeros((T, N) + shape, dtype=dt, device=device) for k, (shape, dt) in self.fields.items()}
         self.ptr, self.size = 0, 0
         # cuda_graph (BlinkMimic): device copies of ptr and size, so that sampling captured in a CUDA graph follows the
@@ -113,6 +115,8 @@ class ReplayBuffer:
         env = torch.randint(0, self.N, (B,), device=self.device)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         out = self._get(ages, env.unsqueeze(-1).expand_as(ages), ("s", "act", "a", "s1", "touch1", "done"))
+        if "shoe_state" in self.fields:
+            out["shoe_state"] = self.data["shoe_state"][self._row(t0), env]
         # transition j is valid if no episode ended at transitions 0..j-1
         d = out["done"].float()
         out["mask"] = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)
@@ -124,6 +128,8 @@ class ReplayBuffer:
         env = torch.randint(0, self.N, (B,), device=self.device)
         keys = ("s", "act", "touch", "f", "ep_step")
         start = self._get(age, env, keys)
+        if "shoe_state" in self.fields:
+            start["shoe_state"] = self.data["shoe_state"][self._row(age), env]
         start["last_a"] = self._last_action(age, env)
         back = torch.arange(hist - 1, -1, -1, device=self.device)  # hist-1 ... 0
         back = torch.minimum(back.unsqueeze(0), start["ep_step"].long().unsqueeze(-1))  # stay inside the episode

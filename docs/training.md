@@ -26,6 +26,38 @@ world-model inputs) set as in a SuperMimic port to MuscleMimic in which training
 Optional, off by default (`--agent.critic-target-alpha`, `--agent.value-clip`): a SHAC-style target critic
 and clamping bootstrapped values to the attainable maximum.
 
+### Differentiable Digital Shoe contact
+
+On a Digital Shoe task, pass `--agent.wm-shoe-contact True` with an editable
+Digital Shoe checkout that provides `digital_shoe.torch_contact`. The replay
+buffer records the simulator's per-column shoe state at the start of each
+transition. Both world-model fitting and policy imagination start from that
+state and advance it through their rollouts. The network also receives each
+foot's force and moment in heading coordinates. It still learns the body
+transition and the foot-load prediction from simulator data.
+
+This pilot evaluates contact once per control step at the starting foot pose
+and twist. MuJoCo-Warp still advances the shoe at the physics substep rate.
+At a hard contact or friction switch, gradients follow the branch taken by
+Digital Shoe's forward solve. The slopes on either side can differ.
+Use `--agent.wm-mirror 0 --agent.cuda-graph False --agent.overlap-collect False`
+for this mode. The Torch/Warp backward pass runs eagerly, and the left and
+right shoe states belong to their respective artifacts. Start with small
+`--agent.wm-batch`, `--agent.pi-batch`, and `--agent.buffer-steps` values since
+the replay snapshots and backward pass both carry per-column state. A
+checkpoint can be evaluated with `ms-eval` and the training shoe mounts.
+
+Use `--agent.wm-shoe-impulse True` for explicit contact dynamics. The two shoe
+modes use the same replay snapshots. The impulse mode advances each shoe at
+the simulator's physics timestep and applies the resulting force and moment
+to the reduced articulated body. It evaluates the mass matrix and calcaneus
+Jacobians at the start of each control step. The network predicts a body
+transition before the explicit contact contribution. The combined transition
+is fit to MuJoCo-Warp data. Normal load is still supervised through the
+world model's learned head. Select one shoe mode per training run. For an
+initial run, use a short imagination horizon and small batches since every
+imagined substep retains the shoe solve for backpropagation.
+
 ## Commands
 
 ```bash

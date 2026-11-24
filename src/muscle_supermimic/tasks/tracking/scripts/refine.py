@@ -48,6 +48,11 @@ from muscle_supermimic.utils.rotations import mat_to_quat
 class Refiner:
     def __init__(self, runner, ck, K, eta, horizon, keep_best, compile_=True, graph=True, check=0, etas=None):
         c = ck["cfg"]
+        if c.get("wm_shoe_contact") or c.get("wm_shoe_impulse"):
+            if K:
+                raise ValueError("Action refinement does not yet support differentiable shoe-state rollouts")
+            self.K, self.H = K, horizon or c["horizon"]
+            return
         self.r, self.K, self.eta, self.keep_best = runner, K, eta, keep_best
         self.etas = None if etas is None else torch.tensor(etas, dtype=torch.float32, device=runner.device)
         self.H, self.gamma = horizon or c["horizon"], c["gamma"]

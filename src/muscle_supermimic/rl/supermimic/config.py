@@ -45,6 +45,10 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     """World-model-only iterations at the start."""
     touch_loss_weight: float = 1.0
     """Weight of the world model's foot-touch loss."""
+    wm_shoe_contact: bool = False
+    """Condition the world model on differentiable Digital Shoe wrenches, using one contact update per control step."""
+    wm_shoe_impulse: bool = False
+    """Apply differentiable Digital Shoe impulses to the articulated body and learn the remaining transition."""
 
     # policy and critic
     enc_hidden: tuple[int, ...] = (2048, 1024, 512, 256)

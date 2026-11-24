@@ -133,6 +133,7 @@ class Collector:
         self.pi.goal_norm.update(goal)
         a = self.pi(obs, goal)
         a = explore(a, c.action_noise, c.action_noise_dist).to(a.dtype)
+        extra = {"shoe_state": r.wm_shoe.snapshot()} if r.wm_shoe is not None else {}
         dep_use = torch.zeros_like(f, dtype=torch.bool)
         if self.dep is not None:
             from muscle_supermimic.rl.supermimic.dep import excitation, switch
@@ -173,7 +174,7 @@ class Collector:
         cmd.f.add_(1)
 
         r.buffer.add_device({"s": flatten_body(S), "act": S[6], "touch": S[7], "a": a, "s1": flatten_body(S1), "touch1": S1[7],
-                             "r": rew, "f": f, "ep_step": ep_step, "done": done})  # fmt: skip
+                             "r": rew, "f": f, "ep_step": ep_step, "done": done, **extra})  # fmt: skip
         wm, nm = r.wm, self.norms
         nm["in_norm"].update(wm.inputs(S, S[6], S1[6]))
         nm["out_norm"].update(wm.targets(S, S1))

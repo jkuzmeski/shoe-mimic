@@ -32,6 +32,7 @@ from muscle_supermimic.rl.supermimic.networks import Critic, Policy, RunningNorm
 from muscle_supermimic.rl.supermimic.optim import MuonAdam, gated_step
 from muscle_supermimic.tasks.tracking.mdp.heads import NUM_TOUCH, StepCtx, flatten_body, unflatten_body
 from muscle_supermimic.tasks.tracking.mdp.mirror import Mirror
+from muscle_supermimic.tasks.tracking.mdp.shoe_contact import WorldModelShoeContact
 
 
 class AnalyticObsGroup:
@@ -167,6 +168,16 @@ class SuperMimicRunner:
         self.env, self.device, self.log_dir = env, device, log_dir
         self.uenv = u = env.unwrapped
         self.cmd = u.command_manager.get_term(cfg.command_name)
+        self.wm_shoe = None
+        if cfg.wm_shoe_contact and cfg.wm_shoe_impulse:
+            raise ValueError("Choose either wrench conditioning or explicit shoe impulses")
+        if cfg.wm_shoe_contact or cfg.wm_shoe_impulse:
+            if self.cmd.shoe_contact is None:
+                raise ValueError("Differentiable shoe modes require a Digital Shoe task")
+            if cfg.wm_mirror or cfg.cuda_graph:
+                raise ValueError("Differentiable shoe modes require wm_mirror=0 and cuda_graph=False")
+            self.wm_shoe = WorldModelShoeContact(self.cmd.shoe_contact, self.cmd.kin, u.step_dt,
+                                                 impulse_substeps=u.cfg.decimation if cfg.wm_shoe_impulse else 0)
         self.heads, self.muscle, self.motion = self.cmd.heads, self.cmd.muscle, self.cmd.motion
         self.nq, self.nm = self.heads.nq, self.cmd.info.num_muscles
         self.obs_policy = AnalyticObsGroup(u, cfg.obs_groups["policy"][0], self.heads)
@@ -210,15 +221,16 @@ class SuperMimicRunner:
         self.err_floor = torch.cat((f(3, 3e-3), f(3, 5e-3), f(3, 2e-2), f(3, 5e-2), f(self.nq, 3e-3), f(self.nq, 5e-2))).to(device)
         comp = cfg.compile and str(device).startswith("cuda")
         c = torch.compile if comp else (lambda fn: fn)
-        self.wm_rollout, self.wm_err = c(self._wm_rollout), c(self._wm_err)
-        self.imag_step, self.reward_term, self.critic_input = c(self._imag_step), c(self._reward_term), c(self._critic_input)
+        self.wm_rollout = self._wm_rollout if self.wm_shoe is not None else c(self._wm_rollout)
+        self.imag_step = self._imag_step if self.wm_shoe is not None else c(self._imag_step)
+        self.wm_err, self.reward_term, self.critic_input = c(self._wm_err), c(self._reward_term), c(self._critic_input)
 
     NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "wm_structured")
 
     def _build_networks(self):
         c, dev = self.cfg, self.device
         self.wm = WorldModel(self.nq, self.nm, NUM_TOUCH, c.wm_hidden, structured=c.wm_structured, dt=self.uenv.step_dt,
-                             substeps=self.uenv.cfg.decimation).to(dev)  # fmt: skip
+                             substeps=self.uenv.cfg.decimation, shoe_contact=c.wm_shoe_contact).to(dev)  # fmt: skip
         self.pi = Policy(self.obs_policy.dim, self.obs_goal.dim, self.nm, c.enc_hidden, c.dec_hidden, c.latent_dim,
                          c.init_excitation).to(dev)  # fmt: skip
         # overlap_wm: imagination steps a copy of the world model taken at the start of each iteration (sync_wm_imag),
@@ -283,12 +295,23 @@ class SuperMimicRunner:
         self._ema_n += 1
 
     # ------------------------------------------------------------------ analytic pieces
-    def _wm_rollout(self, s, act, a):
+    def _body_step(self, wm, S, act, act1, shoe_state):
+        if self.cfg.wm_shoe_impulse:
+            free, touch_n = wm.step(S, act, act1, residual=True)
+            body, shoe_state = self.wm_shoe.advance_impulse(S, free, shoe_state)
+            return body, touch_n, shoe_state
+        wrench = None
+        if self.wm_shoe is not None:
+            wrench, shoe_state = self.wm_shoe(S, shoe_state)
+        body, touch_n = wm.step(S, act, act1, wrench)
+        return body, touch_n, shoe_state
+
+    def _wm_rollout(self, s, act, a, shoe_state=None):
         S, act = unflatten_body(s[:, 0], self.nq), act[:, 0]
         preds, touch = [], []
         for j in range(self.cfg.wm_window):
             act1, _ = self.muscle.step(act, a[:, j])
-            S, touch_n = self.wm.step(S, act, act1)
+            S, touch_n, shoe_state = self._body_step(self.wm, S, act, act1, shoe_state)
             act = act1
             preds.append(S), touch.append(touch_n)
         return tuple(torch.stack([P[i] for P in preds], 1) for i in range(6)) + (torch.stack(touch, 1),)  # (B, k, ...)
@@ -310,8 +333,10 @@ class SuperMimicRunner:
         a = self.pi(obs, goal)
         x = torch.cat((obs, goal, self.heads.critic_extras(ctx)), -1).detach()
         act1, _ = self.muscle.step(S[6], a)
-        body1, touch_n = self.wm_imag.step(S, S[6], act1)
+        body1, touch_n, next_shoe_state = self._body_step(self.wm_imag, S, S[6], act1, S[8] if self.wm_shoe is not None else None)
         S1 = body1 + (act1, self.wm_imag.touch(touch_n))
+        if next_shoe_state is not None:
+            S1 += (next_shoe_state,)
         f1 = f + 1
         return S1, a, self.obs_policy.push(hist, StepCtx(S1, f1, a)), f1, x
 
@@ -360,7 +385,7 @@ class SuperMimicRunner:
         w = self.buffer.sample_windows(c.wm_batch, c.wm_window)
         if self.mirror is not None:
             w = self._mirror_windows(w, int(c.wm_batch * c.wm_mirror))
-        S_hat = self.wm_rollout(w["s"], w["act"], w["a"])
+        S_hat = self.wm_rollout(w["s"], w["act"], w["a"], w.get("shoe_state"))
         loss, e_last, e_touch = self.wm_err(S_hat, w["s1"], w["touch1"], w["mask"])
         self.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
@@ -401,6 +426,8 @@ class SuperMimicRunner:
             set_requires_grad(self.wm, False)
         set_requires_grad(self.critic, False)
         S0 = S
+        if self.wm_shoe is not None:
+            S += (s["shoe_state"],)
         Ss, As, Aps, Fs = [], [], [], []
         if c.use_critic:  # critic inputs of S_0 .. S_H, written in place (MS-Human-700: ~2 GB at 4096 x 33 states)
             X = torch.empty(HZ + 1, B, self.critic.norm.mean.shape[0], device=dev)
@@ -417,7 +444,7 @@ class SuperMimicRunner:
                 S, a_last, hist = out[: len(S)], out[len(S)], list(hist)
                 for i, xh in zip(live, out[len(S) + 1 :], strict=True):
                     hist[i] = xh
-            Ss.append(S), As.append(a_last), Fs.append(f)
+            Ss.append(S[: len(S0)]), As.append(a_last), Fs.append(f)
             if c.use_critic:
                 X[t] = x
         flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
@@ -499,7 +526,8 @@ class SuperMimicRunner:
         """A new replay buffer and episode returns, the env's observation, and with collect_graph the collector (it
         writes at the buffer's device-side write head)."""
         c, u = self.cfg, self.uenv
-        self.buffer = ReplayBuffer(c.buffer_steps, u.num_envs, self.heads.body_state_dim, self.nm, NUM_TOUCH, self.device)
+        self.buffer = ReplayBuffer(c.buffer_steps, u.num_envs, self.heads.body_state_dim, self.nm, NUM_TOUCH, self.device,
+                                   shoe_state_dim=self.wm_shoe.state_dim if self.wm_shoe is not None else 0)
         self.ep_ret = torch.zeros(u.num_envs, device=self.device)
         self.obs = self.env.get_observations()
         self.collector = None
@@ -540,11 +568,12 @@ class SuperMimicRunner:
             self.pi.goal_norm.update(obs["goal"])
             a = self.pi(obs["policy"], obs["goal"])
             a = networks.explore(a, self.cfg.action_noise, self.cfg.action_noise_dist)
+            extra = {"shoe_state": self.wm_shoe.snapshot()} if self.wm_shoe is not None else {}
             obs, rew, dones, _ = self.env.step(a)
             S1 = cmd.read_state()
             done = dones.bool()
             self.buffer.add({"s": flatten_body(S), "act": S[6], "touch": S[7], "a": a, "s1": flatten_body(S1), "touch1": S1[7],
-                             "r": rew, "f": f, "ep_step": ep_step, "done": done})  # fmt: skip
+                             "r": rew, "f": f, "ep_step": ep_step, "done": done, **extra})  # fmt: skip
             self.wm.in_norm.update(self.wm.inputs(S, S[6], S1[6]))
             self.wm.out_norm.update(self.wm.targets(S, S1))
             self.wm.inc_norm.update(WorldModel.increments(S, S1))
@@ -855,6 +884,8 @@ class SuperMimicRunner:
         if load_cfg is not None and set(load_cfg) <= {"actor"}:  # ms-eval, play: the deployed policy only
             self.deployed.load_state_dict(ck["pi"], strict=strict)
             return ck
+        if any(bool(ck["cfg"].get(key)) != getattr(self.cfg, key) for key in ("wm_shoe_contact", "wm_shoe_impulse")):
+            raise ValueError("Resuming training requires matching the checkpoint's differentiable shoe mode")
         self.pi.load_state_dict(ck.get("pi_live", ck["pi"]), strict=strict)
         if self.pi_avg is not None:
             if ck.get("pi_avg") is not None:

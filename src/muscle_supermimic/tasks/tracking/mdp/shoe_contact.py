@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import mujoco
@@ -14,6 +14,8 @@ import torch
 import warp as wp
 
 from muscle_supermimic.assets.robots import mshuman700
+from muscle_supermimic.tasks.tracking.mdp.kinematics import ShoeImpulseDynamics
+from muscle_supermimic.utils.rotations import mat_to_quat, mm3, mv3, so3_exp, yaw_mat
 
 
 @dataclass(kw_only=True)
@@ -216,3 +218,102 @@ class ShoeContact:
                 bed.reset(self.reset_mask_wp)
                 self.applied_wrenches[:, body].masked_fill_(self.reset_mask[:, None], 0.0)
         self.touch.masked_fill_(self.reset_mask[:, None], 0.0)
+
+
+class WorldModelShoeContact:
+    """Read replay snapshots from the simulator and advance independent beds in imagination."""
+
+    def __init__(self, contact: ShoeContact, kin, step_dt: float, *, impulse_substeps: int = 0):
+        try:
+            from digital_shoe import differentiable, torch_contact
+        except ImportError as error:
+            raise RuntimeError("Differentiable contact requires the updated sibling Digital Shoe checkout") from error
+
+        # mjlab disables Warp adjoints by default. Opt in only for the contact modules.
+        for module in (differentiable, torch_contact):
+            wp.set_module_options({"enable_backward": True}, module=module)
+        self.kin = kin
+        self.substeps = impulse_substeps or 1
+        self.dt = step_dt / self.substeps
+        self.dynamics = ShoeImpulseDynamics(kin.info.m, kin.device) if impulse_substeps else None
+        self.state_type = differentiable.ContactState
+        self.bed_type = differentiable.DifferentiableColumnBed
+        self.step_contact = torch_contact.step
+        self.live = tuple(bed for _, bed, _, _ in contact.feet)
+        self.foot_idx = tuple(kin.body_names.index(name) for name in ("calcn_r", "calcn_l"))
+        model = contact.sim.mj_model
+        self.com = tuple(model.body_ipos[body].astype(np.float32) for body, _, _, _ in contact.feet)
+        self.com_t = torch.as_tensor(np.stack(self.com), device=contact.touch.device)
+        self.counts = tuple(runtime.column_count for runtime in self.live)
+        self.state_dim = 8 * sum(self.counts)
+        self.live_state = []
+        for runtime, count in zip(self.live, self.counts, strict=True):
+            bed = runtime.bed
+            fields = (bed.top, bed.bottom, bed.q_state, bed.peq_prev, bed.slider_state, bed.strain_prev, bed.deflection)
+            self.live_state.append(tuple(wp.to_torch(field).view(contact.nworld, count, -1) for field in fields))
+        self.batches = {}
+
+    def snapshot(self):
+        """Pack the current column ends, material memory and friction deflection for replay."""
+        return torch.cat([torch.cat(fields, dim=-1).flatten(1) for fields in self.live_state], dim=-1)
+
+    def contact_step(self, S, state):
+        """Advance the shoes and return the two wrenches about the foot COMs in world coordinates."""
+        batch = S[0].shape[0]
+        if batch not in self.batches:
+            beds = []
+            for runtime, com in zip(self.live, self.com, strict=True):
+                bed = replace(runtime, carrier=np.arange(batch, dtype=np.int32), body_com=wp.array(
+                    np.broadcast_to(com, (batch, 3)).copy(), dtype=wp.vec3, device=runtime.device,
+                ))
+                bed.set_timesteps(self.dt)
+                beds.append(self.bed_type(bed))
+            self.batches[batch] = tuple(beds)
+
+        p, R, v, w = self.kin.forward(*S[:6], all_bodies=True)
+        wrenches, next_state = [], []
+        chunks = state.split(tuple(8 * n for n in self.counts), dim=-1)
+        for i, (idx, bed, chunk) in enumerate(zip(self.foot_idx, self.batches[batch], chunks, strict=True)):
+            previous = self.state_type(*chunk.reshape(batch, self.counts[i], 8).split((2, 4, 2), dim=-1))
+            rotation, angular = R[:, idx], w[:, idx]
+            linear = v[:, idx] + torch.cross(angular, mv3(rotation, self.com_t[i]), dim=-1)
+            quat = mat_to_quat(rotation)
+            pose = torch.cat((p[:, idx], quat[:, 1:], quat[:, :1]), dim=-1)
+            twist = torch.cat((linear, angular), dim=-1)
+            result = self.step_contact(bed, pose, twist, previous)
+            wrenches.append(result.wrench)
+            memory = result.state
+            next_state.append(torch.cat((memory.ends, memory.material, memory.bristle), dim=-1).flatten(1))
+        return torch.stack(wrenches, dim=1), torch.cat(next_state, dim=-1)
+
+    def __call__(self, S, state):
+        wrenches, state = self.contact_step(S, state)
+        to_heading = yaw_mat(S[1]).transpose(-1, -2)[:, None]
+        force, moment = wrenches.split(3, dim=-1)
+        features = torch.cat((mv3(to_heading, force) / 1000.0, mv3(to_heading, moment) / 100.0), dim=-1)
+        return features.flatten(1), state
+
+    def advance_impulse(self, S, free, state):
+        """Integrate contact on the predicted free trajectory, with the mass matrix and Jacobians frozen for one control step."""
+        assert self.dynamics is not None
+        p, R, v, w, q, qd = S[:6]
+        p1, R1, v1, w1, q1, qd1 = free
+        free_increment = torch.cat((v1 - v, w1 - w, qd1 - qd), -1) / self.substeps
+        vel_sizes = (3, 3, q.shape[-1])
+        av, aw, aq = free_increment.split(vel_sizes, dim=-1)
+        mobility = self.dynamics.mobility(R, q)
+        free_R = R
+        delta_u = torch.zeros_like(free_increment)
+        dv, dw, dqd = delta_u.split(vel_sizes, dim=-1)
+        delta_p, delta_q = torch.zeros_like(p), torch.zeros_like(q)
+        for _ in range(self.substeps):
+            wrench, state = self.contact_step((p + delta_p, R, v + dv, w + dw, q + delta_q, qd + dqd), state)
+            delta_u = delta_u + self.dt * (mobility @ wrench.flatten(1).unsqueeze(-1)).squeeze(-1)
+            dv, dw, dqd = delta_u.split(vel_sizes, dim=-1)
+            v, w, qd = v + av, w + aw, qd + aq
+            p, q = p + self.dt * v, q + self.dt * qd
+            delta_p, delta_q = delta_p + self.dt * dv, delta_q + self.dt * dqd
+            R = mm3(so3_exp(self.dt * (w + dw)), R)
+            free_R = mm3(so3_exp(self.dt * w), free_R)
+        rotation = mm3(mm3(R, free_R.transpose(-1, -2)), R1)
+        return (p1 + delta_p, rotation, v1 + dv, w1 + dw, q1 + delta_q, qd1 + dqd), state

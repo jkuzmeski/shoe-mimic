@@ -351,3 +351,19 @@ def test_sampling_from_a_snapshot_never_reaches_the_rows_being_written():
     assert sampled() == first  # sampling still reads the snapshot
     buf.snapshot()
     assert sampled() == set(range(T)) - {(ptr + reserve + i) % T for i in range(reserve)}
+
+
+def test_replay_samples_shoe_state_only_at_rollout_start():
+    from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
+
+    buf = ReplayBuffer(4, 2, body_dim=4, num_muscles=2, num_touch=1, device="cpu", shoe_state_dim=2)
+    tr = {k: torch.zeros((buf.N,) + shape, dtype=dt) for k, (shape, dt) in buf.fields.items()}
+    for step in range(6):
+        tr["s"][:, 0] = torch.tensor([step, step + 10])
+        tr["shoe_state"][:] = tr["s"][:, :1] + torch.tensor([1, 2])
+        buf.add(tr)
+    windows = buf.sample_windows(16, 2)
+    starts, history = buf.sample_starts(16, 1)
+    torch.testing.assert_close(windows["shoe_state"], windows["s"][:, 0, :1] + torch.tensor([1, 2]))
+    torch.testing.assert_close(starts["shoe_state"], starts["s"][:, :1] + torch.tensor([1, 2]))
+    assert "shoe_state" not in history

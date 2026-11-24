@@ -121,7 +121,7 @@ class WorldModel(nn.Module):
     physics substeps."""
 
     def __init__(self, nq: int, num_muscles: int, num_touch: int, hidden=(2048, 2048, 2048), structured: bool = False,
-                 dt: float = 0.01, substeps: int = 5):  # fmt: skip
+                 dt: float = 0.01, substeps: int = 5, *, shoe_contact: bool = False):  # fmt: skip
         super().__init__()
         self.nq, self.num_touch = nq, num_touch
         self.structured, self.dt = structured, dt
@@ -131,6 +131,10 @@ class WorldModel(nn.Module):
         self.in_dim = 1 + 6 + 3 + 3 + 2 * nq + 2 * num_muscles
         self.out_dim = 3 + 3 + 3 + 3 + 2 * nq
         self.net = mlp(self.in_dim, list(hidden), self.out_dim + num_touch, act=nn.SiLU, layer_norm=True)
+        if shoe_contact:
+            first = self.net[0]
+            first.weight = nn.Parameter(nn.functional.pad(first.weight.detach(), (0, 12)))
+            first.in_features += 12
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
         self.in_norm = RunningNorm(self.in_dim)
@@ -193,10 +197,15 @@ class WorldModel(nn.Module):
             dp, dth, dq = dp + gp, dth + gth, dq + gq
         return (p + mv3(H, dp), mm3(R, so3_exp(dth)), v1, w1, q + dq, qd1)
 
-    def step(self, S, act, act1):
+    def step(self, S, act, act1, wrench=None, *, residual=False):
         """-> (body state of S_{t+1}, its normalized touch prediction)."""
-        y = run_mlp(self.net, self.in_norm(self.inputs(S, act, act1)))
-        d = y[..., : self.out_dim] * self.out_norm.std() + self.out_norm.mean
+        x = self.in_norm(self.inputs(S, act, act1))
+        if wrench is not None:
+            x = torch.cat((x, wrench), dim=-1)
+        y = run_mlp(self.net, x)
+        d = y[..., : self.out_dim] * self.out_norm.std()
+        if not residual:
+            d = d + self.out_norm.mean
         return self.integrate(S, d), y[..., self.out_dim :]
 
     def touch(self, touch_n: torch.Tensor) -> torch.Tensor:

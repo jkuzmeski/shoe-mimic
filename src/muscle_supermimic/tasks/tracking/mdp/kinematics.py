@@ -175,3 +175,49 @@ class SkeletonKinematics:
     def canonical_root(self, quat_body: torch.Tensor) -> torch.Tensor:
         """Free-joint quaternion (wxyz) of the root body -> canonical root rotation matrix."""
         return quat_to_mat(quat_body) @ self.R_off
+
+
+class ShoeImpulseDynamics:
+    """Map world-frame calcaneus impulses to world root and independent joint velocities."""
+
+    def __init__(self, model: mujoco.MjModel, device: str, dtype: torch.dtype = torch.float32):
+        feet = (model.body("calcn_r").id, model.body("calcn_l").id)
+        ids = [i for i in range(1, model.nbody) if model.body_mass[i] > 0 or i in feet]
+        self.kin = SkeletonKinematics([model.body(i).name for i in ids], device, model, dtype)
+        self.feet = [ids.index(foot) for foot in feet]
+        self.basis = torch.eye(6 + self.kin.num_q, device=device, dtype=dtype)
+
+        def tensor(values):
+            return torch.as_tensor(values, device=device, dtype=dtype)
+
+        self.com = tensor(model.body_ipos[ids])
+        self.inertia_rot = quat_to_mat(tensor(model.body_iquat[ids]))
+        self.mass = tensor(model.body_mass[ids]).sqrt()[:, None]
+        self.inertia = tensor(model.body_inertia[ids]).sqrt()
+        root_adr = model.jnt_dofadr[model.body_jntadr[self.kin.info.root_id]]
+        dofs = [*range(root_adr, root_adr + 6), *model.jnt_dofadr[self.kin.info.joint_ids]]
+        self.armature = tensor(model.dof_armature[dofs]).sqrt()
+
+    def matrices(self, R: torch.Tensor, q: torch.Tensor):
+        """Reduced inertia and foot Jacobians in coordinates (root linear, root angular, independent joints)."""
+        # The kinematic velocity map is linear. Evaluate it on each unit velocity,
+        # including dependent joint velocities produced by the polynomial couplers.
+        B, D = q.shape[0], self.basis.shape[0]
+        v, w, qd = self.basis.expand(B, -1, -1).split((3, 3, D - 6), dim=-1)
+        q = q[:, None, :].expand(-1, D, -1)
+        R = R[:, None, :, :].expand(-1, D, -1, -1)
+        _, rotations, linear, angular = self.kin.forward(torch.zeros_like(v), R, v, w, q, qd)
+        linear = linear + torch.cross(angular, mv3(rotations, self.com), dim=-1)
+        principal = mm3(rotations, self.inertia_rot)
+        spin = mv3(principal.transpose(-1, -2), angular)
+        root_body = mm3(R, self.kin.R_off.T)
+        _, joint_vel = self.kin.full_joint_state(q, qd)
+        velocity = torch.cat((v, mv3(root_body.transpose(-1, -2), w), joint_vel), dim=-1)
+        weighted = torch.cat(((linear * self.mass).flatten(2), (spin * self.inertia).flatten(2), velocity * self.armature), -1)
+        inertia = weighted @ weighted.transpose(-1, -2)
+        jac_transpose = torch.cat((linear[..., self.feet, :], angular[..., self.feet, :]), -1).flatten(2)
+        return inertia, jac_transpose
+
+    def mobility(self, R: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        inertia, jac_transpose = self.matrices(R, q)
+        return torch.linalg.solve_ex(inertia, jac_transpose).result
