@@ -14,6 +14,7 @@ from scipy.spatial.transform import Rotation
 
 from muscle_supermimic.assets.robots import mshuman700
 from muscle_supermimic.assets.robots.model_info import ModelInfo
+from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mounted_anchors
 from muscle_supermimic.tasks.tracking.scripts.retarget_myofullbody import lowest_foot_point
 from muscle_supermimic.tasks.tracking.tracking_env_cfg import DECIMATION, TIMESTEP
 
@@ -83,7 +84,68 @@ def cluster_motion(static: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, 
     return rotation, np.sqrt(np.mean(error**2, axis=-1))
 
 
-def import_clip(trial: Path, output: Path, start: int, frames: int | None, speed: float | None) -> dict:
+def project_shod(
+    root_pos: np.ndarray, root_body_quat: np.ndarray, reference: np.ndarray, foot_pos: np.ndarray, foot_rot: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, list[str], dict]:
+    """Solve both locked-MTP foot poses together with a regularized pelvis translation."""
+    model = mshuman700.compiled_model(locomotion=True, digital_shoes=True)
+    info = ModelInfo(model)
+    data = mujoco.MjData(model)
+    feet = [model.body(f"calcn_{side}").id for side in ("r", "l")]
+    positions = np.empty_like(root_pos)
+    joints = np.empty_like(reference)
+    position_error = np.empty_like(foot_pos)
+    rotation_error = np.empty(foot_pos.shape[:2])
+    prior = np.array([0.0, 0.0, 0.045])
+    lo = np.r_[[-0.045, -0.045, -0.04], info.q_lo]
+    hi = np.r_[[0.045, 0.045, 0.135], info.q_hi]
+    previous = np.r_[prior, reference[0]]
+
+    def residual(x: np.ndarray, root: np.ndarray, angles: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray:
+        data.qpos[:3] = root + x[:3]
+        data.qpos[7:] = info.full_joint_pos(x[3:])[0]
+        mujoco.mj_kinematics(model, data)
+        current_rot = data.xmat[feet].reshape(2, 3, 3)
+        return np.r_[
+            ((data.xpos[feet] - target_pos) * np.array([2.0, 2.0, 6.0])).ravel(),
+            (0.22 * (current_rot - target_rot)).ravel(),
+            (x[:3] - prior) * np.array([0.45, 0.45, 0.28]),
+            0.018 * (x[3:] - angles),
+        ]
+
+    for i, (root, quat, angles, target_pos, target_rot) in enumerate(
+        zip(root_pos, root_body_quat, reference, foot_pos, foot_rot, strict=True)
+    ):
+        data.qpos[3:7] = quat
+        args = (root, angles, target_pos, target_rot)
+        result = least_squares(residual, np.clip(previous, lo, hi), args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=55)
+        if not result.success:
+            raise RuntimeError(f"Shod pose fit failed at clip frame {i}: {result.message}")
+        previous = result.x
+        residual(previous, *args)
+        positions[i] = data.qpos[:3]
+        joints[i] = previous[3:]
+        position_error[i] = data.xpos[feet] - target_pos
+        delta = data.xmat[feet].reshape(2, 3, 3).swapaxes(-1, -2) @ target_rot
+        rotation_error[i] = np.rad2deg(Rotation.from_matrix(delta).magnitude())
+
+    quality = {
+        "position_p95_absolute_error_mm": (1000 * np.percentile(np.abs(position_error), 95, axis=0)).tolist(),
+        "rotation_p95_error_deg": np.percentile(rotation_error, 95, axis=0).tolist(),
+        "pelvis_translation_delta_m_p05_p50_p95": np.percentile(positions - root_pos, [5, 50, 95], axis=0).tolist(),
+        "joint_limit_fraction": dict(zip(info.indep_names, np.mean(
+            (joints <= info.q_lo + 0.001) | (joints >= info.q_hi - 0.001), axis=0
+        ).tolist(), strict=True)),
+    }
+    return positions, joints, info.indep_names, quality
+
+
+def import_clip(
+    trial: Path, output: Path, start: int, frames: int | None, speed: float | None,
+    shoe_artifacts: tuple[Path, Path] | None = None, shoe_height_offset: float = 0.0,
+) -> dict:
+    if not np.isfinite(shoe_height_offset) or (shoe_artifacts is None and shoe_height_offset != 0.0):
+        raise ValueError("A finite shoe height offset requires both shoe artifacts")
     manifest_path = trial / "visual3d_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     if manifest.get("schema") != "visual3d_export_manifest_1":
@@ -171,12 +233,14 @@ def import_clip(trial: Path, output: Path, start: int, frames: int | None, speed
     up = np.array([0.0, 0.0, 1.0])
     pelvis_static = segment_frame((static[0] + static[2]) - (static[1] + static[3]), up)
     root_rotation = rotations[0] @ pelvis_static
-    root_pos = hip_knee_ankle[:, :, 0].mean(axis=1) - root_rotation @ pelvis_to_hips
+    lab_pelvis = hip_knee_ankle[:, :, 0].mean(axis=1) - root_rotation @ pelvis_to_hips
+    root_pos = lab_pelvis.copy()
     root_pos[:, :2] -= root_pos[0, :2].copy()
     root_pos[:, 0] += belt_speed * clock
 
     static_targets = np.empty_like(rest_rot)
     targets = np.empty((len(clock), *rest_rot.shape))
+    shoe_targets = []
     leg_markers = static[column:].reshape(2, 4, 3)
     for i in range(2):
         hip, knee, ankle = static_centers[i]
@@ -196,6 +260,16 @@ def import_clip(trial: Path, output: Path, start: int, frames: int | None, speed
         ))
         static_targets[i] = np.stack((femur, shank, foot_frame)) @ frames_at_rest.swapaxes(-1, -2) @ rest_rot[i]
         targets[:, i] = np.stack(rotations[1 + 3 * i:4 + 3 * i], axis=1) @ static_targets[i]
+        if shoe_artifacts is not None:
+            side = SIDES[i].lower()
+            shoe = load_foot_shoe(shoe_artifacts[i], side)
+            anchors = mounted_anchors(shoe, side, (0.0, 0.0, 0.0))
+            static_rotation = static_targets[i, 2]
+            static_calcn = ankle + foot_frame @ (data.xpos[segment_ids[i, 2]] - rest_ankle)
+            sole_z = float((anchors @ static_rotation.T)[:, 2].min() + static_calcn[2])
+            foot_pos = dynamic[:, foot_cols].mean(axis=1) + rotations[3 + 3 * i] @ (static_calcn - foot.mean(axis=0))
+            foot_pos[:, 2] -= sole_z
+            shoe_targets.append((foot_pos, sole_z))
 
     # Fit the independent leg coordinates with the model's joint limits and knee couplers.
     # The shoe marker cluster observes a single foot orientation, so MTP stays at neutral.
@@ -268,12 +342,38 @@ def import_clip(trial: Path, output: Path, start: int, frames: int | None, speed
             (np.isclose(joint_pos, info.q_lo, atol=1e-3) | np.isclose(joint_pos, info.q_hi, atol=1e-3)).mean(axis=0)
         ).tolist(), strict=True)),
     }
+    joint_names = info.indep_names
+    if shoe_artifacts is not None:
+        foot_pos = np.stack([pos for pos, _ in shoe_targets], axis=1) + (root_pos - lab_pelvis)[:, None]
+        # Each standing shoe already defines its own sole datum.
+        foot_pos[:, :, 2] += ground_offset
+        root_pos, joint_pos, joint_names, quality = project_shod(
+            root_pos, Rotation.from_matrix(root_rotation @ rest_body).as_quat(scalar_first=True),
+            joint_pos[:, fit], foot_pos, targets[:, :, 2],
+        )
+        root_pos[:, 2] += shoe_height_offset
+        report["model"] = "MS-Human-700 Locomotion Digital Shoe"
+        report["pre_projection_qc"] = {
+            key: report.pop(key) for key in (
+                "segment_median_error_deg", "segment_p95_error_deg", "joint_center_p95_error_mm_hip_knee_ankle_right_then_left",
+                "lowest_foot_height_m_p01_p50_p99", "foot_below_minus_10mm_fraction", "joint_limit_fraction",
+            )
+        }
+        report["shod_projection"] = {
+            **quality,
+            "standing_sole_z_in_lab_m_right_then_left": [z for _, z in shoe_targets],
+            "uniform_reference_height_offset_m": shoe_height_offset,
+            "shoe_sha256_right_then_left": {
+                str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest() for path in shoe_artifacts
+            },
+            "joint_velocity_abs_p99_rad_s": float(np.percentile(np.abs(np.gradient(joint_pos, 1 / fps, axis=0)), 99)),
+        }
     report_path = output.with_suffix(".qc.json")
     report_json = json.dumps(report, indent=2, allow_nan=False) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("xb") as stream:
         np.savez_compressed(stream, fps=fps, root_pos=root_pos, root_quat=root_quat, joint_pos=joint_pos,
-                            joint_names=np.asarray(info.indep_names))
+                            joint_names=np.asarray(joint_names))
     with report_path.open("x", encoding="utf-8") as stream:
         stream.write(report_json)
     return report
@@ -286,10 +386,17 @@ def main() -> None:
     parser.add_argument("--start-frame", type=int, default=0, help="Zero-based source frame")
     parser.add_argument("--frames", type=int, help="Number of source frames to import (default: rest of trial)")
     parser.add_argument("--belt-speed", type=float, help="Override the manifest's belt speed in m/s")
+    parser.add_argument("--shoe-artifacts", type=Path, nargs=2, metavar=("RIGHT", "LEFT"),
+                        help="Use standing shoe markers to project a clip onto the locked-MTP model")
+    parser.add_argument("--shoe-height-offset", type=float, default=0.0,
+                        help="Add a calibrated uniform vertical offset to the shod reference in metres")
     args = parser.parse_args()
     if args.output.suffix != ".npz" or args.output.exists() or args.output.with_suffix(".qc.json").exists():
         parser.error("output must be a new .npz path with no existing .qc.json sidecar")
-    report = import_clip(args.trial, args.output, args.start_frame, args.frames, args.belt_speed)
+    report = import_clip(
+        args.trial, args.output, args.start_frame, args.frames, args.belt_speed,
+        tuple(args.shoe_artifacts) if args.shoe_artifacts else None, args.shoe_height_offset,
+    )
     print(f"{args.output}: {report['frames']} frames at {report['fps']:g} Hz")
     print(f"QC: {args.output.with_suffix('.qc.json')}")
 

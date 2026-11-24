@@ -22,15 +22,34 @@ class ShoeContactCfg:
     left_artifact: str = ""
     right_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     left_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    right_pitch_deg: float = 0.0
+    left_pitch_deg: float = 0.0
     friction: float = 0.8
 
 
-def mounted_anchors(shoe, side: str, correction_m: tuple[float, float, float]) -> np.ndarray:
+def load_foot_shoe(path, side: str):
+    try:
+        from digital_shoe.artifact import load_artifact
+    except ModuleNotFoundError as error:
+        raise RuntimeError("Install the sibling checkout with uv pip install --no-deps -e ../digital-shoe") from error
+
+    shoe = load_artifact(path)
+    if shoe.raw["coordinate_system"].get("x_axis") != "heel_to_toe_verified_for_this_asset":
+        raise ValueError(f"{shoe.shoe_id}: shoe axes must be +X heel to toe and +Z up")
+    if not shoe.shoe_id.endswith("_right" if side == "r" else "_left"):
+        raise ValueError(f"{shoe.shoe_id}: artifact does not declare the matching shoe side")
+    return shoe
+
+
+def mounted_anchors(
+    shoe, side: str, correction_m: tuple[float, float, float], pitch_deg: float = 0.0
+) -> np.ndarray:
     """Register heel and forefoot from the neutral model to the shoe's bonded footprint.
 
     The shoe axes follow the neutral model's world axes. Place the posterior
     bonded column tops against the anatomical heel capsule's plantar surface.
-    Offsets are in neutral +X forward, +Y left, +Z up axes.
+    Positive pitch lifts the toe about the heel body origin. Offsets are applied
+    afterward in neutral +X forward, +Y left, +Z up axes.
     """
     m = mshuman700.compiled_model(locomotion=True)
     d = mujoco.MjData(m)
@@ -49,8 +68,11 @@ def mounted_anchors(shoe, side: str, correction_m: tuple[float, float, float]) -
     y = d.geom_xpos[heel, 1] - np.median(bonded[heel_rows, 1])
     heel_depth = m.geom_size[heel, 0] + m.geom_size[heel, 1] * abs(d.geom_xmat[heel, 8])
     z = d.geom_xpos[heel, 2] - heel_depth - insole_z
-    translation = np.array([x, y, z]) - d.xpos[foot] + correction_m
-    return (bed.anchor_bottom_m + translation) @ d.xmat[foot].reshape(3, 3)
+    translation = np.array([x, y, z]) - d.xpos[foot]
+    angle = np.deg2rad(pitch_deg)
+    s, c = np.sin(angle), np.cos(angle)
+    pitch = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    return ((bed.anchor_bottom_m + translation) @ pitch + correction_m) @ d.xmat[foot].reshape(3, 3)
 
 
 @wp.kernel
@@ -91,7 +113,6 @@ def _write_wrench(
 class ShoeContact:
     def __init__(self, cfg: ShoeContactCfg, env, robot):
         try:
-            from digital_shoe.artifact import load_artifact
             from digital_shoe.column_bed import TOP_BONDED, TOP_FREE, ColumnBed
             from digital_shoe.runtime import FoundationConfig
         except ModuleNotFoundError as error:
@@ -100,8 +121,9 @@ class ShoeContact:
         left = cfg.left_artifact or os.environ.get("SHOEMIMIC_LEFT_SHOE")
         if not right or not left:
             raise ValueError("Set both Digital Shoe artifact paths or use SHOEMIMIC_RIGHT_SHOE and SHOEMIMIC_LEFT_SHOE")
-        if not np.isfinite([cfg.friction, *cfg.right_offset_m, *cfg.left_offset_m]).all() or cfg.friction < 0:
-            raise ValueError("Shoe offsets must be finite and friction must be finite and nonnegative")
+        values = (cfg.friction, cfg.right_pitch_deg, cfg.left_pitch_deg, *cfg.right_offset_m, *cfg.left_offset_m)
+        if not np.isfinite(values).all() or cfg.friction < 0:
+            raise ValueError("Shoe mount values must be finite and friction must be finite and nonnegative")
         if env.physics_dt > 0.0005:
             raise ValueError("Digital Shoe requires a physics timestep at or below 0.5 ms")
         self.sim = env.sim
@@ -118,20 +140,16 @@ class ShoeContact:
         self.reset_mask_wp = wp.from_torch(self.reset_mask, dtype=wp.bool)
         self.touch = torch.zeros((self.nworld, 4), device=env.device)
         self.applied_wrenches = wp.to_torch(self.sim.wp_data.xfrc_applied)
-        for side, path, offset in (
-            ("r", right, cfg.right_offset_m),
-            ("l", left, cfg.left_offset_m),
+        for side, path, offset, pitch in (
+            ("r", right, cfg.right_offset_m, cfg.right_pitch_deg),
+            ("l", left, cfg.left_offset_m, cfg.left_pitch_deg),
         ):
-            shoe = load_artifact(path)
-            if shoe.raw["coordinate_system"].get("x_axis") != "heel_to_toe_verified_for_this_asset":
-                raise ValueError(f"{shoe.shoe_id}: shoe axes must be +X heel to toe and +Z up")
-            if not shoe.shoe_id.endswith("_right" if side == "r" else "_left"):
-                raise ValueError(f"{shoe.shoe_id}: artifact does not declare the matching shoe side")
+            shoe = load_foot_shoe(path, side)
             body = int(robot.indexing.body_ids[robot.body_names.index(f"calcn_{side}")])
             geometry = shoe.column_bed
             com_local = np.broadcast_to(self.sim.mj_model.body_ipos[body], (self.nworld, 3)).copy()
             bed = ColumnBed(
-                mounted_anchors(shoe, side, offset),
+                mounted_anchors(shoe, side, offset, pitch),
                 geometry.rest_length_m,
                 geometry.area_m2,
                 geometry.neighbors,

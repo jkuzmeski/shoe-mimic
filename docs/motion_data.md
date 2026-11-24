@@ -120,15 +120,33 @@ to retain the editable install:
 
 ```powershell
 uv pip install --no-deps -e ../digital-shoe
+uv run --no-sync python -m muscle_supermimic.tasks.tracking.scripts.import_visual3d path/to/trial data/visual3d/shod.npz `
+  --start-frame 5500 --frames 1200 --shoe-artifacts path/to/digital_shoe_right.json path/to/digital_shoe.json
 uv run --no-sync train Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe `
   --env.commands.motion.motion-file data/visual3d/shod.npz `
   --env.commands.motion.shoes.right-artifact path/to/digital_shoe_right.json `
   --env.commands.motion.shoes.left-artifact path/to/digital_shoe.json
 ```
 
+With `--shoe-artifacts`, the importer registers each standing sole to the ground and fits the model
+to both dynamic shoe-marker poses. It uses the 12-joint, locked-MTP skeleton for this second fit.
+The kinematic fit uses markers and joint centers. The optional `--shoe-height-offset` applies a
+separately calibrated vertical offset in metres to the whole reference.
+
 The default mount aligns the bonded footprint with the model foot and places the heel insole
 against the model's plantar heel. The side-specific `right-offset-m` and `left-offset-m` options
-adjust that mount in neutral forward, left and up coordinates. Align the shod reference height
-to the sole-ground interface before training. Set `SHOEMIMIC_RIGHT_SHOE` and `SHOEMIMIC_LEFT_SHOE`
+translate the mount in neutral forward, left and up coordinates. The `right-pitch-deg` and
+`left-pitch-deg` options rotate it about the heel body origin before translation. Positive pitch
+lifts the toe. Set `SHOEMIMIC_RIGHT_SHOE` and `SHOEMIMIC_LEFT_SHOE`
 to supply artifact paths to the stock play and evaluation entry points. Use `--device cuda:0`
 with `ms-eval`.
+
+On Windows, render the local F01 Dev3 and FR3 calibrated clips at half speed with both soles
+colored by simulated compression:
+
+```powershell
+uv run --no-sync python scripts/render_calibrated.py --out-dir data/calibrated_motion_video_rerender
+```
+
+The script uses the trial 1 and 2 clips and their local mount summaries. It requires CUDA and
+FFmpeg and writes an MP4 and a JSON manifest with the source hashes.

@@ -1,5 +1,7 @@
 """The muscle-to-joint map behind ``lock_hands``, and the locked model it produces."""
 
+from types import SimpleNamespace
+
 import mujoco
 import numpy as np
 
@@ -95,3 +97,21 @@ def test_digital_shoe_model_welds_toes_and_removes_native_foot_contact():
         assert geoms.any()
         assert not model.geom_contype[geoms].any()
         assert not model.geom_conaffinity[geoms].any()
+
+
+def test_shoe_mount_pitches_about_heel_before_translation():
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import mounted_anchors
+
+    shoe = SimpleNamespace(
+        column_bed=SimpleNamespace(
+            anchor_bottom_m=np.array([[-0.11, 0.02, 0.0], [0.12, -0.01, 0.01]]),
+            rest_length_m=np.array([0.04, 0.03]),
+            top_bonded=np.array([True, True]),
+        )
+    )
+    for side in ("r", "l"):
+        unpitched = mounted_anchors(shoe, side, (0.0, 0.0, 0.0))
+        pitched = mounted_anchors(shoe, side, (0.015, 0.0, 0.0), pitch_deg=90.0)
+        # In the neutral calcaneus frame +Y points up and +X forward.
+        expected = np.column_stack((-unpitched[:, 1] + 0.015, unpitched[:, 0], unpitched[:, 2]))
+        np.testing.assert_allclose(pitched, expected, atol=1e-12)
