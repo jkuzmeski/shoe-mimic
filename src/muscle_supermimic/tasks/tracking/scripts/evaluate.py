@@ -85,8 +85,6 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
             for axis in ("roll", "yaw"):
                 attr = f"{side}_{axis}_deg"
                 setattr(cmd.shoes, attr, float(shoe_mount.get(attr, 0.0)))
-            attr = f"{side}_plantar_contact"
-            setattr(cmd.shoes, attr, str(shoe_mount.get(attr, "")))
         for key in ("friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s"):
             if key in shoe_mount and shoe_mount[key] is not None:
                 setattr(cmd.shoes, key, float(shoe_mount[key]))

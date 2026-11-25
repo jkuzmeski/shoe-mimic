@@ -22,8 +22,6 @@ from muscle_supermimic.utils.rotations import mat_to_quat, mm3, mv3, so3_exp, ya
 class ShoeContactCfg:
     right_artifact: str = ""
     left_artifact: str = ""
-    right_plantar_contact: str = ""
-    left_plantar_contact: str = ""
     right_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     left_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     right_pitch_deg: float = 0.0
@@ -50,24 +48,6 @@ def load_foot_shoe(path, side: str):
     if not shoe.shoe_id.endswith("_right" if side == "r" else "_left"):
         raise ValueError(f"{shoe.shoe_id}: artifact does not declare the matching shoe side")
     return shoe
-
-
-def load_plantar_contact(path, shoe, mount):
-    """Read signed column stops and connection modes for a frozen mount."""
-    from digital_shoe.column_bed import TOP_BONDED, TOP_FREE, TOP_PRESSED
-
-    if not path:
-        return np.where(shoe.column_bed.top_bonded, TOP_BONDED, TOP_FREE), None
-    with np.load(path, allow_pickle=False) as archive:
-        if not np.array_equal(archive["mount"], mount):
-            raise ValueError(f"{path}: plantar contact belongs to a different shoe mount")
-        connection, gap = archive["connection"], archive["top_gap_m"]
-    n = len(shoe.column_bed.area_m2)
-    if connection.shape != (n,) or gap.shape != (n,) or not np.isfinite(gap).all():
-        raise ValueError(f"{path}: expected one finite gap and connection per column")
-    if not np.isin(connection, (TOP_BONDED, TOP_FREE, TOP_PRESSED)).all():
-        raise ValueError(f"{path}: invalid plantar connection mode")
-    return connection, gap
 
 
 def mount_rotation(pitch_deg: float = 0.0, roll_deg: float = 0.0, yaw_deg: float = 0.0) -> np.ndarray:
@@ -166,7 +146,7 @@ def _sole_probes(anchors: np.ndarray, mask: np.ndarray) -> np.ndarray:
 class ShoeContact:
     def __init__(self, cfg: ShoeContactCfg, env, robot, *, model: mujoco.MjModel | None = None):
         try:
-            from digital_shoe.column_bed import ColumnBed
+            from digital_shoe.column_bed import TOP_BONDED, TOP_FREE, ColumnBed
             from digital_shoe.runtime import FoundationConfig
         except ModuleNotFoundError as error:
             raise RuntimeError("Install the sibling checkout with uv pip install --no-deps -e ../digital-shoe") from error
@@ -200,15 +180,15 @@ class ShoeContact:
         self.applied_wrenches = wp.to_torch(self.sim.wp_data.xfrc_applied)
         self._body_f, self._reaction, self._fore_mask = [], [], []
         probes = []
-        for side, path, offset, angles, plantar in (
-            ("r", right, cfg.right_offset_m, (cfg.right_pitch_deg, cfg.right_roll_deg, cfg.right_yaw_deg), cfg.right_plantar_contact),
-            ("l", left, cfg.left_offset_m, (cfg.left_pitch_deg, cfg.left_roll_deg, cfg.left_yaw_deg), cfg.left_plantar_contact),
+        for side, path, offset, angles in (
+            ("r", right, cfg.right_offset_m, (cfg.right_pitch_deg, cfg.right_roll_deg, cfg.right_yaw_deg)),
+            ("l", left, cfg.left_offset_m, (cfg.left_pitch_deg, cfg.left_roll_deg, cfg.left_yaw_deg)),
         ):
             shoe = load_foot_shoe(path, side)
             body = int(robot.indexing.body_ids[robot.body_names.index(f"calcn_{side}")])
             geometry = shoe.column_bed
             anchors = mounted_anchors(shoe, side, offset, *angles, model=model)
-            connection, gap = load_plantar_contact(plantar, shoe, (*offset, *angles))
+            connection = np.where(geometry.top_bonded, TOP_BONDED, TOP_FREE)
             bonded = anchors[geometry.top_bonded]
             x_split = float(0.5 * (bonded[:, 0].min() + bonded[:, 0].max()))
             fore_mask = anchors[:, 0] >= x_split
@@ -232,7 +212,6 @@ class ShoeContact:
                 ),
                 np.arange(self.nworld, dtype=np.int32),
                 wp.array(com_local, dtype=wp.vec3, device=device),
-                top_gap_m=gap,
                 device=device,
             )
             bed.set_timesteps(env.physics_dt)

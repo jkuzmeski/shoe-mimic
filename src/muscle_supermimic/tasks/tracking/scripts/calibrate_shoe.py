@@ -219,7 +219,6 @@ def evaluate_mount_candidates(
     device: str = "cuda:0",
     chunk_size: int = 128,
     moment_lever_m: float = 0.40,
-    top_contact: tuple[np.ndarray, np.ndarray] | None = None,
     report_substep_peak: bool = False,
     return_force_trace: bool = False,
 ) -> list[dict]:
@@ -233,7 +232,7 @@ def evaluate_mount_candidates(
     r0 = mj0.xmat[model.body(f"calcn_{side}").id].reshape(3, 3).copy()
     com0 = model.body_ipos[model.body(f"calcn_{side}").id].copy()
     g = shoe.column_bed
-    connection, top_gap = (np.where(g.top_bonded, TOP_BONDED, TOP_FREE), None) if top_contact is None else top_contact
+    connection = np.where(g.top_bonded, TOP_BONDED, TOP_FREE)
     base_anchors = mounted_anchors(shoe, side, (0.0, 0.0, 0.0), model=model)
     has_3d = all("grf_xyz_n" in k["clip"] for k in kins)
     has_cop = all("cop_xy_m" in k["clip"] and "cop_valid" in k["clip"] for k in kins)
@@ -315,7 +314,6 @@ def evaluate_mount_candidates(
             ),
             np.arange(N, dtype=np.int32),
             wp.array(com_b.reshape(N, 3), dtype=wp.vec3, device=device),
-            top_gap_m=top_gap,
             device=device,
         )
         bed.set_timesteps(dt)
