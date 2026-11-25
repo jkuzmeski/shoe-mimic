@@ -133,7 +133,7 @@ class WorldModel(nn.Module):
         self.in_dim = 1 + 6 + 3 + 3 + 2 * nq + 2 * num_muscles
         self.out_dim = 3 + 3 + 3 + 3 + 2 * nq
         self.net = mlp(self.in_dim, list(hidden), self.out_dim + num_touch, act=nn.SiLU, layer_norm=True)
-        extra_in = 12 if shoe_contact else 8 if contact_head else 0
+        extra_in = 12 if shoe_contact else 10 if contact_head else 0
         if extra_in:
             first = self.net[0]
             first.weight = nn.Parameter(nn.functional.pad(first.weight.detach(), (0, extra_in)))
@@ -151,10 +151,10 @@ class WorldModel(nn.Module):
             kin, foot_idx, sole_probes, all_bodies = foot_kin
             self._foot_kin, self._foot_idx, self._foot_all = kin, tuple(int(i) for i in foot_idx), all_bodies
             self.register_buffer("sole_probes", sole_probes.clone())
-            c_in_dim = 14 + 2 + 2 * num_muscles
+            c_in_dim = 18 + 2 + 2 * num_muscles
             self.contact_in_norm = RunningNorm(c_in_dim)
-            self.contact_norm = RunningNorm(8)
-            self.contact_net = mlp(c_in_dim, list(contact_hidden), 8, act=nn.SiLU, layer_norm=True)
+            self.contact_norm = RunningNorm(10)
+            self.contact_net = mlp(c_in_dim, list(contact_hidden), 10, act=nn.SiLU, layer_norm=True)
             nn.init.zeros_(self.contact_net[-1].weight)
             nn.init.zeros_(self.contact_net[-1].bias)
 
@@ -168,14 +168,19 @@ class WorldModel(nn.Module):
         z_min, idx_min = (Pf[:, :, None, None, 2] + off_w[..., 2]).min(dim=-1)
         off_min = off_w.gather(-2, idx_min[..., None, None].expand(*idx_min.shape, 1, 3)).squeeze(-2)
         vel_w = Vf[:, :, None] + torch.cross(Wf[:, :, None], off_min, dim=-1)
-        vel_h = mv3(H_t[:, None, None], vel_w)[..., ::2]
+        vel_h = mv3(H_t[:, None, None], vel_w)
         pitch = mm3(H_t[:, None], Rf)[..., 2, 0]
         recent = S[7][..., ::2]
         return torch.cat((z_min.flatten(1), vel_h.flatten(1), pitch, recent, act, act1), dim=-1)
 
     def contact(self, contact_n: torch.Tensor) -> torch.Tensor:
-        """Normalized contact-head prediction -> [R_Jx, R_Jz, L_Jx, L_Jz, R_heel, R_fore, L_heel, L_fore]."""
+        """Normalized contact-head prediction -> [R_Jx, R_Jy, R_Jz, L_Jx, L_Jy, L_Jz, R_heel, R_fore, L_heel, L_fore]."""
         return contact_n * self.contact_norm.std() + self.contact_norm.mean
+
+    def contact_force_xyz(self, S, contact_n: torch.Tensor) -> torch.Tensor:
+        """Predicted per-foot 3D ground reaction force [N], shape (..., 2, 3) in world (Fx, Fy, Fz)."""
+        imp_h = self.contact(contact_n)[..., :6].unflatten(-1, (2, 3))
+        return mv3(yaw_mat(S[1])[..., None, :, :], imp_h) / self.dt
 
     def inputs(self, S, act, act1):
         return torch.cat((invariant_features(S), act, act1), -1)
@@ -265,13 +270,15 @@ class Policy(nn.Module):
     """
 
     def __init__(self, obs_dim: int, goal_dim: int, num_actions: int, enc_hidden=(2048, 1024, 512, 256),
-                 dec_hidden=(2048, 1024, 512, 256), z_dim: int = 32, init_excitation: float = 0.1):
+                 dec_hidden=(2048, 1024, 512, 256), z_dim: int = 32, init_excitation: float = 0.1,
+                 raw_output: bool = False):
         super().__init__()
+        self.raw_output = raw_output
         self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
         self.dec = mlp(z_dim + obs_dim, list(dec_hidden), num_actions)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
-            self.dec[-1].bias.fill_(math.log(init_excitation / (1 - init_excitation)))
+            self.dec[-1].bias.fill_(0.0 if raw_output else math.log(init_excitation / (1 - init_excitation)))
         self.obs_norm = RunningNorm(obs_dim)
         self.goal_norm = RunningNorm(goal_dim)
 
@@ -281,7 +288,8 @@ class Policy(nn.Module):
         return run_mlp(self.dec, torch.cat((z, self.obs_norm(obs)), -1))
 
     def forward(self, obs: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self.logits(obs, goal))
+        raw = self.logits(obs, goal)
+        return raw if self.raw_output else torch.sigmoid(raw)
 
 
 class Critic(nn.Module):

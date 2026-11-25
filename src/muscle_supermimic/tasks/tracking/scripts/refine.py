@@ -84,8 +84,9 @@ class Refiner:
         return (a,) + self._transition(S, f, a_last, a, end)
 
     def _step_pi(self, S, f, a_last, end):
+        r = self.r
         ctx = StepCtx(S, f, a_last)
-        a = self.pi(self.r.obs_policy.assemble(None, ctx), self.r.obs_goal.assemble(None, ctx))
+        a = r.map_action(self.pi, r.obs_policy.assemble(None, ctx), r.obs_goal.assemble(None, ctx), S, f)
         return (a,) + self._transition(S, f, a_last, a, end)
 
     def _tail(self, S, f, a_last):
@@ -260,7 +261,8 @@ def main():
     ap.add_argument("--record", default=None, help="save the rollouts (npz) for ms-render, as ms-eval --record")
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many control steps and print the time per step")
     a = ap.parse_args()
-    env, runner = build(a.task, a.motion_file, a.device, decimation=a.decimation, stride=a.stride)
+    scale = torch.load(a.checkpoint, map_location="cpu", weights_only=False).get("subject_scale")
+    env, runner = build(a.task, a.motion_file, a.device, decimation=a.decimation, stride=a.stride, subject_scale=scale)
     ck = runner.load(a.checkpoint, load_cfg={"actor": True})
     etas = [float(x) for x in a.search.split(",")] if a.search else None
     refiner = Refiner(runner, ck, a.K, a.eta, a.horizon, not a.last_iterate, not a.no_compile, not a.no_graph, a.check_graph,

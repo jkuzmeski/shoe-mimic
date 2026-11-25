@@ -17,8 +17,13 @@ Otherwise muscles, wrapping tendons, ``<equality>`` couplers, joint damping/stif
 from __future__ import annotations
 
 import functools
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import mujoco
+import numpy as np
 from mjlab.actuator import XmlActuatorCfg
 from mjlab.actuator.actuator import TransmissionType
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
@@ -65,8 +70,192 @@ def _strip_scene(spec: mujoco.MjSpec) -> None:
         spec.delete(material)
 
 
+SUBJECT_SCALE_ENV = "SHOEMIMIC_SUBJECT_SCALE"
+
+
+@dataclass(frozen=True)
+class SubjectScale:
+    """Subject-specific anthropometric scale factors for MS-Human-700 Locomotion.
+
+    Segment length scales apply isotropically in each bone's local frame so tendon
+    wrap spheres/cylinders remain well-conditioned, while ``pelvis_width_scale`` scales
+    the pelvis's mediolateral axis (OpenSim local Z) to match hip joint spacing.
+    """
+
+    mass_kg: float = 0.0
+    pelvis_width_scale: float = 1.0
+    femur_scale: tuple[float, float] = (1.0, 1.0)
+    tibia_scale: tuple[float, float] = (1.0, 1.0)
+    foot_scale: tuple[float, float] = (1.0, 1.0)
+
+    def is_identity(self) -> bool:
+        return (
+            self.mass_kg <= 0.0
+            and self.pelvis_width_scale == 1.0
+            and self.femur_scale == (1.0, 1.0)
+            and self.tibia_scale == (1.0, 1.0)
+            and self.foot_scale == (1.0, 1.0)
+        )
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> SubjectScale:
+        return cls(
+            mass_kg=float(data.get("mass_kg", 0.0)),
+            pelvis_width_scale=float(data.get("pelvis_width_scale", 1.0)),
+            femur_scale=tuple(float(v) for v in data.get("femur_scale", (1.0, 1.0))),
+            tibia_scale=tuple(float(v) for v in data.get("tibia_scale", (1.0, 1.0))),
+            foot_scale=tuple(float(v) for v in data.get("foot_scale", (1.0, 1.0))),
+        )
+
+    @classmethod
+    def from_json(cls, source: str | Path) -> SubjectScale:
+        s = str(source).strip()
+        data = json.loads(s) if s.startswith("{") else json.loads(Path(s).read_text(encoding="utf-8-sig"))
+        return cls.from_dict(data)
+
+    def to_json(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
+def resolve_subject_scale(subject_scale: SubjectScale | str | Path | dict | None = None) -> SubjectScale | None:
+    if isinstance(subject_scale, SubjectScale):
+        return None if subject_scale.is_identity() else subject_scale
+    if isinstance(subject_scale, dict):
+        s = SubjectScale.from_dict(subject_scale)
+        return None if s.is_identity() else s
+    if isinstance(subject_scale, (str, Path)) and str(subject_scale).strip():
+        s = SubjectScale.from_json(subject_scale)
+        return None if s.is_identity() else s
+    env_val = os.environ.get(SUBJECT_SCALE_ENV, "").strip()
+    if env_val:
+        s = SubjectScale.from_json(env_val)
+        return None if s.is_identity() else s
+    return None
+
+
+def _tendon_lengths_sample(model: mujoco.MjModel, q_samples: np.ndarray) -> np.ndarray:
+    info = ModelInfo(model)
+    d = mujoco.MjData(model)
+    full_q = info.full_joint_pos(q_samples)[0]
+    out = np.empty((len(q_samples), model.ntendon), dtype=np.float64)
+    for i in range(len(q_samples)):
+        d.qpos[:] = model.qpos0
+        d.qpos[7:] = full_q[i]
+        mujoco.mj_kinematics(model, d)
+        mujoco.mj_tendon(model, d)
+        out[i] = d.ten_length
+    return out
+
+
+def _apply_subject_scale(spec: mujoco.MjSpec, scale: SubjectScale) -> None:
+    """Apply anthropometric segment/mass scaling and rescale muscle ``lengthrange`` bounds."""
+    orig_model = spec.compile()
+    info = ModelInfo(orig_model)
+    rng = np.random.default_rng(0)
+    q0 = orig_model.qpos0[orig_model.jnt_qposadr[info.indep_ids]]
+    q_samples = np.vstack([q0[None, :], rng.uniform(info.q_lo, info.q_hi, size=(63, len(info.indep_ids)))])
+    ten_orig = _tendon_lengths_sample(orig_model, q_samples)
+
+    seg_scales: dict[str, float] = {}
+    pw = float(scale.pelvis_width_scale)
+    if pw != 1.0:
+        pelvis = spec.body("pelvis")
+        for s_name in ("femur_r", "femur_l"):
+            spec.body(s_name).pos[2] *= pw
+        for site in pelvis.sites:
+            site.pos[2] *= pw
+        for geom in pelvis.geoms:
+            if geom.type != mujoco.mjtGeom.mjGEOM_MESH:
+                geom.pos[2] *= pw
+        for mesh in spec.meshes:
+            if mesh.name in ("r_pelvis", "l_pelvis"):
+                mesh.scale[2] *= pw
+
+    def _scale_body_isotropic(body_name: str, s: float, mesh_names: tuple[str, ...]) -> None:
+        if s == 1.0:
+            return
+        body = spec.body(body_name)
+        seg_scales[body_name] = s
+        if body.mass > 0:
+            body.ipos *= s
+        for child in body.bodies:
+            child.pos *= s
+        for site in body.sites:
+            site.pos *= s
+        for jnt in body.joints:
+            jnt.pos *= s
+        for geom in body.geoms:
+            if geom.type != mujoco.mjtGeom.mjGEOM_MESH:
+                geom.pos *= s
+                if geom.type == mujoco.mjtGeom.mjGEOM_SPHERE:
+                    geom.size[0] *= s
+                elif geom.type in (mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_CYLINDER):
+                    geom.size[:2] *= s
+                elif geom.type == mujoco.mjtGeom.mjGEOM_BOX:
+                    geom.size[:3] *= s
+        for mesh in spec.meshes:
+            if mesh.name in mesh_names:
+                mesh.scale *= s
+
+    for i, side in enumerate(("r", "l")):
+        sf = float(scale.femur_scale[i])
+        st = float(scale.tibia_scale[i])
+        sfoot = float(scale.foot_scale[i])
+        _scale_body_isotropic(f"femur_{side}", sf, (f"{side}_femur",))
+        _scale_body_isotropic(f"patella_{side}", sf, (f"{side}_patella",))
+        if sf != 1.0:
+            for eq in spec.equalities:
+                if eq.type == mujoco.mjtEq.mjEQ_JOINT and (
+                    eq.name1.startswith(f"knee_angle_{side}_translation")
+                    or eq.name1.startswith(f"knee_angle_{side}_beta_translation")
+                ):
+                    eq.data[:5] *= sf
+        _scale_body_isotropic(f"tibia_{side}", st, (f"{side}_tibia", f"{side}_fibula"))
+        if sfoot != 1.0:
+            _scale_body_isotropic(f"talus_{side}", sfoot, (f"{side}_talus",))
+            _scale_body_isotropic(f"calcn_{side}", sfoot, (f"{side}_foot",))
+            _scale_body_isotropic(f"toes_{side}", sfoot, (f"{side}_bofoot",))
+
+    # Scale body masses uniformly to target subject mass (including geom-density bodies), and scale inertias as m * L^2.
+    total_mass = float(orig_model.body_mass.sum())
+    m_ratio = float(scale.mass_kg) / total_mass if scale.mass_kg > 0 and total_mass > 0 else 1.0
+    for body in _walk(spec.worldbody):
+        if body.name == "world":
+            continue
+        ls = seg_scales.get(body.name, 1.0)
+        if body.mass > 0:
+            body.mass *= m_ratio
+            body.inertia *= m_ratio * (ls * ls)
+        elif m_ratio != 1.0:
+            for geom in body.geoms:
+                if geom.mass > 0:
+                    geom.mass *= m_ratio
+                else:
+                    geom.density *= m_ratio
+
+    scaled_model = spec.compile()
+    ten_scaled = _tendon_lengths_sample(scaled_model, q_samples)
+    orig_mean = ten_orig.mean(axis=0)
+    orig_std = np.maximum(ten_orig.std(axis=0), 1e-6)
+    sc_mean = ten_scaled.mean(axis=0)
+    sc_std = np.maximum(ten_scaled.std(axis=0), 1e-6)
+    for act in spec.actuators:
+        t_id = orig_model.tendon(act.target.split("/")[-1]).id
+        ratio = sc_std[t_id] / orig_std[t_id]
+        lr = np.asarray(act.lengthrange, dtype=np.float64)
+        act.lengthrange = (sc_mean[t_id] + ratio * (lr - orig_mean[t_id])).tolist()
+
+
 def get_spec(
-    self_collisions: bool = False, lock_hands: bool = False, locomotion: bool = False, digital_shoes: bool = False
+    self_collisions: bool = False,
+    lock_hands: bool = False,
+    locomotion: bool = False,
+    digital_shoes: bool = False,
+    subject_scale: SubjectScale | str | Path | dict | None = None,
 ) -> mujoco.MjSpec:
     if locomotion and lock_hands:
         raise ValueError("The locomotion model already has fixed hands")
@@ -98,6 +287,11 @@ def get_spec(
             for name in ("calcn", "toes"):
                 for geom in spec.body(f"{name}_{side}").geoms:
                     geom.contype, geom.conaffinity = 0, 0
+    resolved_scale = resolve_subject_scale(subject_scale)
+    if resolved_scale is not None:
+        if not locomotion:
+            raise ValueError("Subject anthropometric scaling requires the locomotion model")
+        _apply_subject_scale(spec, resolved_scale)
     return spec
 
 
@@ -185,7 +379,11 @@ def muscle_spans(m: mujoco.MjModel, info: ModelInfo) -> dict[str, set[str]]:
 
 
 def get_mshuman700_cfg(
-    self_collisions: bool = False, lock_hands: bool = False, locomotion: bool = False, digital_shoes: bool = False
+    self_collisions: bool = False,
+    lock_hands: bool = False,
+    locomotion: bool = False,
+    digital_shoes: bool = False,
+    subject_scale: SubjectScale | str | Path | dict | None = None,
 ) -> EntityCfg:
     """Free-floating MS-Human-700. A muscle's ``ctrl`` is its excitation in [0, 1], written as the
     effort target of the muscle's tendon (see the task's muscle excitation action).
@@ -198,7 +396,12 @@ def get_mshuman700_cfg(
     return EntityCfg(
         init_state=EntityCfg.InitialStateCfg(pos=INIT_POS, rot=INIT_ROT, joint_pos={".*": 0.0}, joint_vel={".*": 0.0}),
         spec_fn=functools.partial(
-            get_spec, self_collisions=self_collisions, lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes
+            get_spec,
+            self_collisions=self_collisions,
+            lock_hands=lock_hands,
+            locomotion=locomotion,
+            digital_shoes=digital_shoes,
+            subject_scale=subject_scale,
         ),
         articulation=EntityArticulationInfoCfg(
             actuators=(
@@ -209,7 +412,26 @@ def get_mshuman700_cfg(
     )
 
 
-@functools.lru_cache(maxsize=4)
-def compiled_model(lock_hands: bool = False, locomotion: bool = False, digital_shoes: bool = False) -> mujoco.MjModel:
+@functools.lru_cache(maxsize=8)
+def _compiled_model_cached(
+    lock_hands: bool,
+    locomotion: bool,
+    digital_shoes: bool,
+    subject_scale: SubjectScale | None,
+) -> mujoco.MjModel:
+    return get_spec(
+        lock_hands=lock_hands,
+        locomotion=locomotion,
+        digital_shoes=digital_shoes,
+        subject_scale=subject_scale,
+    ).compile()
+
+
+def compiled_model(
+    lock_hands: bool = False,
+    locomotion: bool = False,
+    digital_shoes: bool = False,
+    subject_scale: SubjectScale | str | Path | dict | None = None,
+) -> mujoco.MjModel:
     """The entity compiled on its own (no scene, no name prefix) for CPU-side kinematics and parameters."""
-    return get_spec(lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes).compile()
+    return _compiled_model_cached(lock_hands, locomotion, digital_shoes, resolve_subject_scale(subject_scale))

@@ -42,6 +42,11 @@ def mimic_root_vel(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> t
     return H.mimic_root_vel(*_ctx(env, command_name), w_exp=w_exp)
 
 
+@analytic(H.mimic_forward_speed)
+def mimic_forward_speed(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
+    return H.mimic_forward_speed(*_ctx(env, command_name))
+
+
 @analytic(H.mimic_rpos)
 def mimic_rpos(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch.Tensor:
     return H.mimic_rpos(*_ctx(env, command_name), w_exp=w_exp)
@@ -63,5 +68,17 @@ def mimic_rvel_lin(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> t
 
 
 @analytic(H.mimic_grf)
-def mimic_grf(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
-    return H.mimic_grf(*_ctx(env, command_name))
+def mimic_grf(
+    env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False
+) -> torch.Tensor:
+    return H.mimic_grf(*_ctx(env, command_name), scale_bw=scale_bw, wide_bw=wide_bw, step_avg=step_avg)
+
+
+@analytic(H.mimic_grf_xy)
+def mimic_grf_xy(env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.25, wide_bw: float = 0.0) -> torch.Tensor:
+    return H.mimic_grf_xy(*_ctx(env, command_name), scale_bw=scale_bw, wide_bw=wide_bw)
+
+
+@analytic(H.muscle_effort)
+def muscle_effort(env: ManagerBasedRlEnv, command_name: str, w_exp: float = 2.0) -> torch.Tensor:
+    return H.muscle_effort(*_ctx(env, command_name), w_exp=w_exp)

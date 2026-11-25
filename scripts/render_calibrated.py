@@ -91,7 +91,8 @@ def replay_bed(mount, side_index, pose, velocity, frame_count):
     side, word = (("r", "right"), ("l", "left"))[side_index]
     asset_path = Path(mount[f"{word}_artifact"])
     shoe = load_foot_shoe(asset_path, side)
-    anchors = mounted_anchors(shoe, side, tuple(mount[f"{word}_offset_m"]), mount[f"{word}_pitch_deg"])
+    angles = (mount.get(f"{word}_{axis}_deg", 0.0) for axis in ("pitch", "roll", "yaw"))
+    anchors = mounted_anchors(shoe, side, tuple(mount[f"{word}_offset_m"]), *angles)
     geom = shoe.column_bed
     worlds = pose.shape[1]
     body = ENTITY.body(f"calcn_{side}").id

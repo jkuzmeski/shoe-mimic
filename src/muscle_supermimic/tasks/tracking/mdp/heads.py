@@ -181,6 +181,18 @@ class TrackingHeads:
     def touch(self, ctx: StepCtx) -> torch.Tensor:
         return ctx.S[7]
 
+    def grf_xyz(self, ctx: StepCtx) -> torch.Tensor:
+        """Per-foot 3D ground reaction force [N] in world (Fx, Fy, Fz), shape (..., 2, 3)."""
+        return ctx.cache["grf_xyz"]
+
+    def grf_xy(self, ctx: StepCtx) -> torch.Tensor:
+        """Per-foot horizontal ground reaction force [N] in world (Fx, Fy), shape (..., 2, 2)."""
+        return ctx.cache["grf_xyz"][..., :2] if "grf_xyz" in ctx.cache else ctx.cache["grf_xy"]
+
+    def grf_z(self, ctx: StepCtx, step_avg: bool = False) -> torch.Tensor:
+        """Per-foot vertical load [N] (step-averaged impulse if ``step_avg``, else last-substep touch)."""
+        return self.grf_xyz(ctx)[..., 2] if step_avg else self.touch(ctx)[..., ::2]
+
     def site_rpos(self, ctx: StepCtx) -> torch.Tensor:
         return self.sites(ctx)[0].flatten(-2)
 
@@ -247,6 +259,16 @@ def mimic_root_vel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor
     return torch.exp(-w_exp * ((h.ref_root_vel[ctx.f] - vel) ** 2).mean(-1))
 
 
+def mimic_forward_speed(h: TrackingHeads, ctx: StepCtx) -> torch.Tensor:
+    """Track mean clip speed along its direction of travel, with a 1 m/s reward width."""
+    target = h.motion.clip_velocity_xy[h.motion.clip_id[ctx.f]]
+    speed = torch.linalg.vector_norm(target, dim=-1)
+    vel = ctx.S[2][..., :2]
+    projected = (vel * target).sum(-1) / speed.clamp_min(1e-6)
+    forward = torch.where(speed > 1e-6, projected, torch.linalg.vector_norm(vel, dim=-1))
+    return (1 + (forward - speed).square()).reciprocal()
+
+
 def mimic_rpos(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     return torch.exp(-w_exp * ((h.ref_rpos[ctx.f] - h.sites(ctx)[0]) ** 2).mean((-1, -2)))
 
@@ -263,16 +285,41 @@ def mimic_rvel_lin(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor
     return torch.exp(-w_exp * ((h.ref_rvel[ctx.f][..., 3:] - h.sites(ctx)[2][..., 3:]) ** 2).mean((-1, -2)))
 
 
-def mimic_grf(h: TrackingHeads, ctx: StepCtx) -> torch.Tensor:
+def _grf_reward(error: torch.Tensor, bw: float, scale_bw: float, wide_bw: float) -> torch.Tensor:
+    """Cauchy GRF kernel, optionally blended with a wide-scale tail so large landing spikes keep gradient."""
+    base = (1.0 + error / (scale_bw * bw) ** 2).reciprocal()
+    if wide_bw > 0:
+        return 0.5 * (base + (1.0 + error / (wide_bw * bw) ** 2).reciprocal())
+    return base
+
+
+def mimic_grf(
+    h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False
+) -> torch.Tensor:
     """Track per-foot vertical load. Unmeasured samples incur no penalty."""
     target, valid = h.motion.grf_z_n, h.motion.grf_z_valid
     assert target is not None and valid is not None
-    load = h.touch(ctx)[..., ::2]  # Digital Shoe stores the whole sole load in each heel slot
+    load = h.grf_z(ctx, step_avg=step_avg) if step_avg else h.touch(ctx)[..., ::2]
     measured = valid[ctx.f]
-    # Half a model body weight of RMS error across measured feet gives half credit.
-    relative_error = torch.where(measured, load - target[ctx.f], 0.0) / (0.5 * h.body_weight_n)
-    error = relative_error.square().sum(-1) / measured.sum(-1).clamp(min=1)
-    return (1.0 + error).reciprocal()
+    diff = torch.where(measured, load - target[ctx.f], 0.0)
+    mean_sq = diff.square().sum(-1) / measured.sum(-1).clamp(min=1)
+    return _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
+
+
+def mimic_grf_xy(h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.25, wide_bw: float = 0.0) -> torch.Tensor:
+    """Track per-foot horizontal shear forces (Fx, Fy). Unmeasured samples incur no penalty."""
+    target, valid = h.motion.grf_xy_n, h.motion.grf_z_valid
+    assert target is not None and valid is not None
+    measured = valid[ctx.f]
+    diff = torch.where(measured.unsqueeze(-1), h.grf_xy(ctx) - target[ctx.f], 0.0)
+    mean_sq = diff.square().sum((-1, -2)) / (2 * measured.sum(-1).clamp(min=1))
+    return _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
+
+
+def muscle_effort(h: TrackingHeads, ctx: StepCtx, w_exp: float = 2.0) -> torch.Tensor:
+    """Reward economical muscle activations in (0, 1] to curb unnatural landing co-contraction."""
+    del h
+    return torch.exp(-w_exp * ctx.S[6].square().mean(-1))
 
 
 # MuscleMimic's MeanRelativeSiteDeviationWithRootTerminalStateHandler, sigmoid-softened in imagination

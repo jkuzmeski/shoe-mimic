@@ -47,12 +47,22 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 
+from muscle_supermimic.assets.robots.mshuman700 import SUBJECT_SCALE_ENV, SubjectScale
 from muscle_supermimic.tasks.tracking.mdp.motion import motion_files
 from muscle_supermimic.utils.rotations import mat_to_quat
 
 
+def _apply_subject_scale_env(subject_scale: dict | str | Path | None) -> None:
+    if subject_scale is None:
+        return
+    scale = SubjectScale.from_dict(subject_scale) if isinstance(subject_scale, dict) else SubjectScale.from_json(subject_scale)
+    os.environ[SUBJECT_SCALE_ENV] = json.dumps(scale.to_dict())
+
+
 def build(task: str, motion_path: str, device: str, copies: int = 1, decimation: int | None = None,
-          stride: int | None = None, *, shoe_mount: dict | None = None):
+          stride: int | None = None, *, shoe_mount: dict | None = None,
+          subject_scale: dict | str | Path | None = None):
+    _apply_subject_scale_env(subject_scale)
     import mjlab.tasks  # noqa: F401  (registers the tasks, ours included via the entry point)
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import RslRlVecEnvWrapper
@@ -60,6 +70,7 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
 
     cfg = load_env_cfg(task)
     cfg.rewards.pop("mimic_grf", None)  # inference and motion metrics use the reference poses alone
+    cfg.rewards.pop("mimic_grf_xy", None)
     cmd = cfg.commands["motion"]
     cmd.motion_file = motion_path
     cmd.sampling_mode = "start"
@@ -71,6 +82,14 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
                 attr = f"{side}_{key}"
                 value = shoe_mount[attr]
                 setattr(cmd.shoes, attr, tuple(value) if key == "offset_m" else value)
+            for axis in ("roll", "yaw"):
+                attr = f"{side}_{axis}_deg"
+                setattr(cmd.shoes, attr, float(shoe_mount.get(attr, 0.0)))
+            attr = f"{side}_plantar_contact"
+            setattr(cmd.shoes, attr, str(shoe_mount.get(attr, "")))
+        for key in ("friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s"):
+            if key in shoe_mount and shoe_mount[key] is not None:
+                setattr(cmd.shoes, key, float(shoe_mount[key]))
     if decimation:  # the control rate the policy was trained at (--env.decimation; the task's 5 is 100 Hz)
         cfg.decimation = decimation
     if stride:  # the goal's frame spacing it was trained with (--env.commands.motion.stride)
@@ -229,9 +248,16 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
     done_eval = torch.zeros(N, dtype=torch.bool, device=u.device)
     failed = torch.zeros_like(done_eval)
     acc, n_ok = None, torch.zeros(N, device=u.device)
+    needs_state = any(p.raw_output for p in pols)
     while not bool(done_eval.all()):
         alive = ~done_eval
-        a = torch.cat([p(obs["policy"][k * C:(k + 1) * C], obs["goal"][k * C:(k + 1) * C]) for k, p in enumerate(pols)])
+        S = cmd.read_state() if needs_state else ()
+        actions = []
+        for k, policy in enumerate(pols):
+            worlds = slice(k * C, (k + 1) * C)
+            state = tuple(value[worlds] for value in S) if policy.raw_output else None
+            actions.append(runner.map_action(policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds]))
+        a = torch.cat(actions)
         if action_noise > 0:
             a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
         obs, rew, dones, _ = env.step(a)
@@ -277,13 +303,22 @@ def main():
     ap.add_argument("--decimation", type=int, default=None, help="physics substeps per control step, as trained (--env.decimation)")
     ap.add_argument("--stride", type=int, default=None, help="goal frame spacing in control steps, as trained (--env.commands.motion.stride)")
     ap.add_argument("--shoe-calibration", type=Path, help="summary.json with the fitted Digital Shoe mounts")
+    ap.add_argument("--subject-scale", type=Path, help="SubjectScale JSON path (defaults to --shoe-calibration or checkpoint)")
     ap.add_argument("--skip-before-min", type=float, default=0.0,
                     help="--run-dir: skip checkpoints saved before this many minutes of training (not written to eval.csv)")
     args = ap.parse_args()
     assert args.checkpoint or args.run_dir, "pass --checkpoint or --run-dir"
-    mount = json.loads(args.shoe_calibration.read_text(encoding="utf-8"))["shoe_mount"] if args.shoe_calibration else None
+    cal = json.loads(args.shoe_calibration.read_text(encoding="utf-8")) if args.shoe_calibration else None
+    mount = cal["shoe_mount"] if cal else None
+    scale_src: dict | Path | None = args.subject_scale or (cal.get("subject_scale") if cal else None)
+    if scale_src is None and args.checkpoint:
+        scale_src = torch.load(args.checkpoint, map_location="cpu", weights_only=False).get("subject_scale")
+    elif scale_src is None and args.run_dir:
+        ckpts = sorted(glob.glob(os.path.join(args.run_dir, "model_*.pt")))
+        if ckpts:
+            scale_src = torch.load(ckpts[0], map_location="cpu", weights_only=False).get("subject_scale")
     env, runner = build(args.task, args.motion_file, args.device, copies=1 if args.checkpoint else max(1, args.batch),
-                        decimation=args.decimation, stride=args.stride, shoe_mount=mount)
+                        decimation=args.decimation, stride=args.stride, shoe_mount=mount, subject_scale=scale_src)
     C = len(runner.motion.names)
     if args.checkpoint:
         runner.load(args.checkpoint, load_cfg={"actor": True})

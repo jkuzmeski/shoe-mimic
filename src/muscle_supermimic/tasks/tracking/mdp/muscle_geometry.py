@@ -242,6 +242,42 @@ class MuscleGeometry:
         Ld = Ld.index_add(-1, self.tri_col, torch.where(wrapped, rate_w, rate_s))
         return L, Ld
 
+    def length_moment_arms(self, q: torch.Tensor, qd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Muscle lengths ``(..., nm)``, velocities ``(..., nm)``, and length Jacobians ``dL/dq`` ``(..., nm, nq)``."""
+        lead = q.shape[:-1]
+        P, Rb, Jv, Jw = self.kin.forward_jacobian(q)
+        sb = self.site_body
+        X = P[..., sb, :] + mv3(Rb[..., sb, :, :], self.site_pos)
+        JX = Jv[..., sb, :, :] + torch.cross(Jw[..., sb, :, :], (X - P[..., sb, :]).unsqueeze(-2), dim=-1)
+        L = q.new_zeros(lead + (self.num_muscles,))
+        J_L = q.new_zeros(lead + (self.num_muscles, self.kin.num_q))
+        d = X[..., self.pair_s1, :] - X[..., self.pair_s0, :]
+        n = _norm(d)
+        u = d / n.unsqueeze(-1)
+        d_J = JX[..., self.pair_s1, :, :] - JX[..., self.pair_s0, :, :]
+        L = L.index_add(-1, self.pair_col, n)
+        J_L = J_L.index_add(-2, self.pair_col, (u.unsqueeze(-2) * d_J).sum(-1))
+        gb = self.geom_body[self.tri_g]
+        gpos = P[..., gb, :] + mv3(Rb[..., gb, :, :], self.geom_pos[self.tri_g])
+        gR = mm3(Rb[..., gb, :, :], self.geom_R[self.tri_g])
+        x0, x1, sd = X[..., self.tri_s0, :], X[..., self.tri_s1, :], X[..., self.tri_side, :]
+        wl, t0, t1 = self._wrap(x0, x1, gpos, gR, sd)
+        wrapped = wl >= 0
+        gp, J_gv, J_gw = P[..., gb, :], Jv[..., gb, :, :], Jw[..., gb, :, :]
+        J_t0 = J_gv + torch.cross(J_gw, (t0 - gp).unsqueeze(-2), dim=-1)
+        J_t1 = J_gv + torch.cross(J_gw, (t1 - gp).unsqueeze(-2), dim=-1)
+        J_x0, J_x1 = JX[..., self.tri_s0, :, :], JX[..., self.tri_s1, :, :]
+        da, db, ds = t0 - x0, x1 - t1, x1 - x0
+        na, nb, ns = _norm(da), _norm(db), _norm(ds)
+        rate_w = ((da / na.unsqueeze(-1)).unsqueeze(-2) * (J_t0 - J_x0)).sum(-1) + (
+            (db / nb.unsqueeze(-1)).unsqueeze(-2) * (J_x1 - J_t1)
+        ).sum(-1)
+        rate_s = ((ds / ns.unsqueeze(-1)).unsqueeze(-2) * (J_x1 - J_x0)).sum(-1)
+        L = L.index_add(-1, self.tri_col, torch.where(wrapped, na + wl + nb, ns))
+        J_L = J_L.index_add(-2, self.tri_col, torch.where(wrapped.unsqueeze(-1), rate_w, rate_s))
+        Ld = (J_L * qd.unsqueeze(-2)).sum(-1)
+        return L, Ld, J_L
+
     def _wrap(self, x0, x1, gpos, gR, side):
         """util_misc.wrap for every site-geom-site triple: (wrap length or -1, 3D tangent points in world)."""
         r = self.geom_radius[self.tri_g].expand(x0.shape[:-1])
@@ -291,9 +327,8 @@ class MuscleGeometry:
         w1 = mv3(gR, res1) + gpos
         return wl, w0, w1
 
-    def force(self, L: torch.Tensor, Ld: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
-        """Actuator force gain(L, V) act + bias(L) (MuJoCo's muscle_gain on gainprm / muscle_bias on biasprm;
-        negative = pulling)."""
+    def hill_gains(self, L: torch.Tensor, Ld: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Positive active force capacity ``F0 * FL * FV`` and passive tendon tension ``b_F0 * b_fpmax * FP``."""
         L0 = (self.lr1 - self.lr0) / (self.range1 - self.range0).clamp(min=MINVAL)
         Ln = self.range0 + (L - self.lr0) / L0.clamp(min=MINVAL)
         Vn = Ld / (L0 * self.vmax).clamp(min=MINVAL)
@@ -308,4 +343,10 @@ class MuscleGeometry:
         xb = (Lnb - 1) / (b - 1).clamp(min=MINVAL)
         FP = torch.where(Lnb <= 1, torch.zeros_like(Lnb),
                          torch.where(Lnb <= b, 0.5 * xb * xb, 0.5 + (Lnb - b) / (b - 1).clamp(min=MINVAL)))  # fmt: skip
-        return -self.F0 * FL * FV * act - self.b_F0 * self.b_fpmax * FP
+        return self.F0 * FL * FV, self.b_F0 * self.b_fpmax * FP
+
+    def force(self, L: torch.Tensor, Ld: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        """Actuator force gain(L, V) act + bias(L) (MuJoCo's muscle_gain on gainprm / muscle_bias on biasprm;
+        negative = pulling)."""
+        f_act, f_pass = self.hill_gains(L, Ld)
+        return -f_act * act - f_pass

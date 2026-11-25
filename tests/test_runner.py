@@ -24,7 +24,7 @@ def test_clip_row_grad_bounds_each_row_over_the_group():
 def test_replay_buffer_contact_head_windows_and_mirror_perm():
     from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
 
-    buf = ReplayBuffer(T=8, N=2, body_dim=6, num_muscles=3, num_touch=4, device="cpu", contact_target_dim=8)
+    buf = ReplayBuffer(T=8, N=2, body_dim=6, num_muscles=3, num_touch=4, device="cpu", contact_target_dim=10)
     for t in range(6):
         buf.add({
             "s": torch.full((2, 6), float(t)),
@@ -33,15 +33,18 @@ def test_replay_buffer_contact_head_windows_and_mirror_perm():
             "a": torch.full((2, 3), 0.2 * t),
             "s1": torch.full((2, 6), float(t + 1)),
             "touch1": torch.zeros(2, 4),
-            "contact": torch.arange(8, dtype=torch.float32)[None].expand(2, 8) + 100.0 * t,
+            "contact": torch.arange(10, dtype=torch.float32)[None].expand(2, 10) + 100.0 * t,
             "r": torch.zeros(2),
             "f": torch.full((2,), t, dtype=torch.long),
             "ep_step": torch.full((2,), t, dtype=torch.long),
             "done": torch.zeros(2, dtype=torch.bool),
         })
     w = buf.sample_windows(4, 3)
-    assert w["contact"].shape == (4, 3, 8) and w["touch"].shape == (4, 4)
+    assert w["contact"].shape == (4, 3, 10) and w["touch"].shape == (4, 4)
     torch.testing.assert_close(w["touch"][:, 0], (w["contact"][:, 0, 0] / 100.0) * 10.0)
-    c = torch.tensor([[[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]]])
-    mir = c.view(*c.shape[:-1], 2, 2, 2).flip(-2).flatten(-3)
-    torch.testing.assert_close(mir, torch.tensor([[[3.0, 4.0, 1.0, 2.0, 30.0, 40.0, 10.0, 20.0]]]))
+    c = torch.tensor([[[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0]]])
+    imp = c[..., :6].view(*c.shape[:-1], 2, 3).flip(-2)
+    imp = imp * imp.new_tensor([1.0, -1.0, 1.0])
+    hf = c[..., 6:].view(*c.shape[:-1], 2, 2).flip(-2).flatten(-2)
+    mir = torch.cat((imp.flatten(-2), hf), -1)
+    torch.testing.assert_close(mir, torch.tensor([[[4.0, -5.0, 6.0, 1.0, -2.0, 3.0, 30.0, 40.0, 10.0, 20.0]]]))

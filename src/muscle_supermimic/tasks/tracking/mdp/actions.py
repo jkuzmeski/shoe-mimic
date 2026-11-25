@@ -27,6 +27,11 @@ class MuscleExcitationAction(TendonEffortAction):
         names = [act.target.split("/")[-1] for act in self._entity.spec.actuators]  # as Entity.tendon_names
         return [tendon_names.index(n) for n in names], names
 
+    def process_actions(self, actions) -> None:
+        super().process_actions(actions)
+        if self.shoe_contact is not None:
+            self.shoe_contact.begin_step()
+
     def apply_actions(self) -> None:
         super().apply_actions()
         if self.shoe_contact is not None:

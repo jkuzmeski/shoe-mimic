@@ -62,6 +62,8 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     critic_hidden: tuple[int, ...] = (256, 128)
     init_excitation: float = 0.1
     """Initial policy output: every muscle at this excitation (sigmoid of the decoder's output bias)."""
+    impedance_action: bool = False
+    """Layer a differentiable per-joint impedance controller (delta_q, kp, kd) onto the Hill muscle solver."""
     horizon: int = 32
     pi_batch: int = 4096
     gamma: float = 0.99

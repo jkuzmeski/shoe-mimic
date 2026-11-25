@@ -72,8 +72,8 @@ def test_world_model_contact_head_conditions_and_mirror_equivalence(mirror):
         torch.manual_seed(0)
         head = WorldModel(nq, nm, 4, hidden=(8,), contact_head=True, contact_hidden=(16,), foot_kin=foot_kin)
 
-    torch.testing.assert_close(head.net[0].weight[:, :-8], baseline.net[0].weight)
-    assert head.net[0].weight[:, -8:].count_nonzero() == 0
+    torch.testing.assert_close(head.net[0].weight[:, :-10], baseline.net[0].weight)
+    assert head.net[0].weight[:, -10:].count_nonzero() == 0
     assert head.contact_net[-1].weight.count_nonzero() == 0
     assert head.contact_net[-1].bias.count_nonzero() == 0
 
@@ -83,7 +83,7 @@ def test_world_model_contact_head_conditions_and_mirror_equivalence(mirror):
     touch = torch.rand(4, 4, generator=gen) * 200.0
     S = body_s + (act, touch)
     with torch.no_grad():
-        head.net[0].weight[0, -8:] = 1.0
+        head.net[0].weight[0, -10:] = 1.0
         head.net[-1].weight[0, 0] = 1.0
         head.contact_net[-1].weight[:, 0] = 1.0
     body1, t1, c1 = head.step(S, act, act, return_contact=True)
@@ -91,22 +91,25 @@ def test_world_model_contact_head_conditions_and_mirror_equivalence(mirror):
     for a, b in zip(body1, body2, strict=True):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
     torch.testing.assert_close(t1, t2, atol=0, rtol=0)
-    assert c1.shape == (4, 8) and head.contact(c1).shape == (4, 8)
+    assert c1.shape == (4, 10) and head.contact(c1).shape == (4, 10)
+    fxyz = head.contact_force_xyz(S, c1)
+    assert fxyz.shape == (4, 2, 3)
 
-    grads = torch.autograd.grad(body1[0].square().sum(), list(head.contact_net.parameters()))
+    grads = torch.autograd.grad(body1[0].square().sum() + fxyz.square().sum(), list(head.contact_net.parameters()))
     assert all(torch.isfinite(g).all() for g in grads)
     assert any(g.abs().max() > 0 for g in grads)
 
-    # Mirror symmetry: swapping body, muscles, and touch swaps R/L features in contact_inputs
+    # Mirror symmetry: swapping body, muscles, and touch swaps R/L features in contact_inputs and flips lateral vel
     if mr.residuals["positions"] < 1e-4:
         Sm = mr.body(body_s) + (mr.muscles(act), mr.touch(touch))
         ci = head.contact_inputs(S, act, act)
         cim = head.contact_inputs(Sm, mr.muscles(act), mr.muscles(act))
-        # clearances (0:2 vs 2:4), vel (4:8 vs 8:12), pitch (12 vs 13), recent touch (14 vs 15)
+        # clearances (0:2 vs 2:4), vel (4:10 vs 10:16 with y flipped), pitch (16 vs 17), recent touch (18 vs 19)
         torch.testing.assert_close(cim[:, 0:2], ci[:, 2:4], atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(cim[:, 4:8], ci[:, 8:12], atol=1e-3, rtol=1e-3)
-        torch.testing.assert_close(cim[:, 12], ci[:, 13], atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(cim[:, 14], ci[:, 15], atol=1e-4, rtol=1e-4)
+        expected_vel = (ci[:, 10:16].view(-1, 2, 3) * torch.tensor([1.0, -1.0, 1.0])).flatten(1)
+        torch.testing.assert_close(cim[:, 4:10], expected_vel, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(cim[:, 16], ci[:, 17], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(cim[:, 18], ci[:, 19], atol=1e-4, rtol=1e-4)
 
 
 def test_drift_is_the_semi_implicit_euler_position_update():

@@ -105,6 +105,7 @@ class SkeletonKinematics:
         )
         self.q_lo = torch.tensor(info.q_lo, dtype=dtype, device=device)
         self.q_hi = torch.tensor(info.q_hi, dtype=dtype, device=device)
+        q_eye = torch.eye(self.num_q, dtype=dtype, device=device)
         j_col, j_q0, h_j, h_axis = [], [], [], []
         for js in self.joints:
             for jt in js:
@@ -112,6 +113,9 @@ class SkeletonKinematics:
                 jt["j"] = len(j_col)
                 j_col.append(col if kind == "q" else self.num_q + col)
                 j_q0.append(jt["qpos0"])
+                indep = col if kind == "q" else int(self.c_src[col].item())
+                jt["coupled"] = None if kind == "q" else col
+                jt["unit"] = q_eye[indep].view(self.num_q, 1)
                 if not jt["slide"]:
                     jt["h"] = len(h_j)
                     h_j.append(jt["j"])
@@ -121,12 +125,17 @@ class SkeletonKinematics:
         self.h_j = torch.tensor(h_j, dtype=torch.long, device=device)
         self.h_axis = torch.stack(h_axis) if h_axis else torch.zeros((0, 3), dtype=dtype, device=device)
 
-    def coupled(self, q: torch.Tensor, qd: torch.Tensor):
-        """Positions and velocities of the coupled joints, (..., 42) each."""
+    def coupled_deriv(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Positions of the coupled joints and their partial derivatives w.r.t. each source independent joint."""
         d = q[..., self.c_src] - self.c_src_q0
         c = self.c_coef
         qc = self.c_q0 + c[:, 0] + d * (c[:, 1] + d * (c[:, 2] + d * (c[:, 3] + d * c[:, 4])))
         dqc = c[:, 1] + d * (2 * c[:, 2] + d * (3 * c[:, 3] + d * 4 * c[:, 4]))
+        return qc, dqc
+
+    def coupled(self, q: torch.Tensor, qd: torch.Tensor):
+        """Positions and velocities of the coupled joints, (..., 42) each."""
+        qc, dqc = self.coupled_deriv(q)
         return qc, dqc * qd[..., self.c_src]
 
     def full_joint_state(self, q: torch.Tensor, qd: torch.Tensor):
@@ -186,6 +195,60 @@ class SkeletonKinematics:
             torch.stack([Rs[i] for i in idx], -3),
             torch.stack([V[i] for i in idx], -2),
             torch.stack([W[i] for i in idx], -2),
+        )
+
+    def forward_jacobian(self, q: torch.Tensor, all_bodies: bool = False):
+        """Tracked-body positions, rotations, and link-origin linear/angular Jacobians ``(..., nq, 3)`` w.r.t. ``q``."""
+        qc, dqc = self.coupled_deriv(q)
+        if len(self.j_col):
+            qj_t = torch.cat((q, qc), -1)[..., self.j_col] - self.j_q0
+            qj_all = qj_t.unbind(-1)
+            R_hinges = axis_angle_to_mat(self.h_axis, qj_t[..., self.h_j]).unbind(-3) if len(self.h_j) else ()
+        else:
+            qj_all = R_hinges = ()
+        lead = q.shape[:-1]
+        z_p = q.new_zeros(lead + (3,))
+        R_root = self.R_off.T.expand(lead + (3, 3))
+        z_j = q.new_zeros(lead + (self.num_q, 3))
+        n = self.num_bodies
+        P, Rs, Jv, Jw = [None] * n, [None] * n, [None] * n, [None] * n
+        for i in range(n):
+            par = self.parent[i]
+            if par < 0:
+                P[i], Rs[i], Jv[i], Jw[i] = z_p, R_root, z_j, z_j
+                continue
+            Rp, pp = Rs[par], P[par]
+            pi = pp + mv3(Rp, self.off_p[i])
+            Ri = mm3(Rp, self.off_R[i])
+            Jv_i = Jv[par] + torch.cross(Jw[par], (pi - pp).unsqueeze(-2), dim=-1)
+            Jw_i = Jw[par]
+            for jt in self.joints[i]:
+                qj = qj_all[jt["j"]]
+                axis_w = mv3(Ri, jt["axis"])
+                delta = axis_w if jt["coupled"] is None else axis_w * dqc[..., jt["coupled"]].unsqueeze(-1)
+                axis_J = delta.unsqueeze(-2) * jt["unit"]
+                if jt["slide"]:
+                    dp = axis_w * qj.unsqueeze(-1)
+                    pi = pi + dp
+                    Jv_i = Jv_i + torch.cross(Jw_i, dp.unsqueeze(-2), dim=-1) + axis_J
+                    continue
+                if jt["pos"] is None:
+                    Jw_i = Jw_i + axis_J
+                    Ri = mm3(Ri, R_hinges[jt["h"]])
+                    continue
+                anchor = pi + mv3(Ri, jt["pos"])
+                Jva = Jv_i + torch.cross(Jw_i, (anchor - pi).unsqueeze(-2), dim=-1)
+                Jw_i = Jw_i + axis_J
+                Ri = mm3(Ri, R_hinges[jt["h"]])
+                pi = anchor - mv3(Ri, jt["pos"])
+                Jv_i = Jva + torch.cross(Jw_i, (pi - anchor).unsqueeze(-2), dim=-1)
+            P[i], Rs[i], Jv[i], Jw[i] = pi, Ri, Jv_i, Jw_i
+        idx = range(n) if all_bodies else self.tracked_idx
+        return (
+            torch.stack([P[i] for i in idx], -2),
+            torch.stack([Rs[i] for i in idx], -3),
+            torch.stack([Jv[i] for i in idx], -3),
+            torch.stack([Jw[i] for i in idx], -3),
         )
 
     def root_body_quat(self, R: torch.Tensor) -> torch.Tensor:

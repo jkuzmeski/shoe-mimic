@@ -83,3 +83,24 @@ def test_muscle_geometry_matches_mujoco(variant):
         qg = q.clone().requires_grad_()
         jvp = torch.autograd.grad(geo.length_velocity(qg, qd)[0], qg, torch.ones(n, m.nu, dtype=torch.float64))[0]
         torch.testing.assert_close((jvp * dq).sum(), fd.sum(), atol=1e-5, rtol=1e-6)
+
+
+def test_length_moment_arms_matches_autograd():
+    m = mshuman700.compiled_model(locomotion=True, digital_shoes=True)
+    info = ModelInfo(m)
+    geo = MuscleGeometry(m, "cpu", torch.float64)
+    rng = np.random.default_rng(7)
+    q = torch.tensor(rng.uniform(info.q_lo, info.q_hi, (8, len(info.indep_ids))), dtype=torch.float64)
+    qd = torch.tensor(rng.normal(0, 1.5, q.shape), dtype=torch.float64)
+
+    L0, Ld0 = geo.length_velocity(q, qd)
+    L1, Ld1, J_L = geo.length_moment_arms(q, qd)
+    torch.testing.assert_close(L1, L0, atol=1e-10, rtol=0)
+    torch.testing.assert_close(Ld1, Ld0, atol=1e-10, rtol=0)
+
+    qg = q.clone().requires_grad_()
+    Lg, _ = geo.length_velocity(qg, qd)
+    J_ref = torch.stack(
+        [torch.autograd.grad(Lg[:, i].sum(), qg, retain_graph=True)[0] for i in range(m.nu)], dim=1
+    )
+    torch.testing.assert_close(J_L, J_ref, atol=1e-6, rtol=1e-6)

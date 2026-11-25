@@ -22,11 +22,20 @@ from muscle_supermimic.utils.rotations import mat_to_quat, mm3, mv3, so3_exp, ya
 class ShoeContactCfg:
     right_artifact: str = ""
     left_artifact: str = ""
+    right_plantar_contact: str = ""
+    left_plantar_contact: str = ""
     right_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     left_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     right_pitch_deg: float = 0.0
     left_pitch_deg: float = 0.0
+    right_roll_deg: float = 0.0
+    left_roll_deg: float = 0.0
+    right_yaw_deg: float = 0.0
+    left_yaw_deg: float = 0.0
     friction: float = 0.8
+    normal_damping: float = 0.0
+    bristle_shear_fraction: float = 1.0
+    bristle_damping_time_s: float | None = None
 
 
 def load_foot_shoe(path, side: str):
@@ -43,17 +52,48 @@ def load_foot_shoe(path, side: str):
     return shoe
 
 
+def load_plantar_contact(path, shoe, mount):
+    """Read signed column stops and connection modes for a frozen mount."""
+    from digital_shoe.column_bed import TOP_BONDED, TOP_FREE, TOP_PRESSED
+
+    if not path:
+        return np.where(shoe.column_bed.top_bonded, TOP_BONDED, TOP_FREE), None
+    with np.load(path, allow_pickle=False) as archive:
+        if not np.array_equal(archive["mount"], mount):
+            raise ValueError(f"{path}: plantar contact belongs to a different shoe mount")
+        connection, gap = archive["connection"], archive["top_gap_m"]
+    n = len(shoe.column_bed.area_m2)
+    if connection.shape != (n,) or gap.shape != (n,) or not np.isfinite(gap).all():
+        raise ValueError(f"{path}: expected one finite gap and connection per column")
+    if not np.isin(connection, (TOP_BONDED, TOP_FREE, TOP_PRESSED)).all():
+        raise ValueError(f"{path}: invalid plantar connection mode")
+    return connection, gap
+
+
+def mount_rotation(pitch_deg: float = 0.0, roll_deg: float = 0.0, yaw_deg: float = 0.0) -> np.ndarray:
+    """Column-vector rotation about neutral X, -Y (toe up), then Z."""
+    angles = np.deg2rad((roll_deg, pitch_deg, yaw_deg))
+    sr, sp, sy = np.sin(angles)
+    cr, cp, cy = np.cos(angles)
+    roll = np.array([[1., 0., 0.], [0., cr, -sr], [0., sr, cr]])
+    pitch = np.array([[cp, 0., -sp], [0., 1., 0.], [sp, 0., cp]])
+    yaw = np.array([[cy, -sy, 0.], [sy, cy, 0.], [0., 0., 1.]])
+    return yaw @ pitch @ roll
+
+
 def mounted_anchors(
-    shoe, side: str, correction_m: tuple[float, float, float], pitch_deg: float = 0.0
+    shoe, side: str, correction_m: tuple[float, float, float],
+    pitch_deg: float = 0.0, roll_deg: float = 0.0, yaw_deg: float = 0.0,
+    *, model: mujoco.MjModel | None = None,
 ) -> np.ndarray:
     """Register heel and forefoot from the neutral model to the shoe's bonded footprint.
 
     The shoe axes follow the neutral model's world axes. Place the posterior
     bonded column tops against the anatomical heel capsule's plantar surface.
-    Positive pitch lifts the toe about the heel body origin. Offsets are applied
-    afterward in neutral +X forward, +Y left, +Z up axes.
+    Rotate about the heel body origin, then translate in the neutral +X
+    forward, +Y left, +Z up axes.
     """
-    m = mshuman700.compiled_model(locomotion=True)
+    m = model if model is not None else mshuman700.compiled_model(locomotion=True)
     d = mujoco.MjData(m)
     mujoco.mj_kinematics(m, d)
     foot = m.body(f"calcn_{side}").id
@@ -71,10 +111,8 @@ def mounted_anchors(
     heel_depth = m.geom_size[heel, 0] + m.geom_size[heel, 1] * abs(d.geom_xmat[heel, 8])
     z = d.geom_xpos[heel, 2] - heel_depth - insole_z
     translation = np.array([x, y, z]) - d.xpos[foot]
-    angle = np.deg2rad(pitch_deg)
-    s, c = np.sin(angle), np.cos(angle)
-    pitch = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-    return ((bed.anchor_bottom_m + translation) @ pitch + correction_m) @ d.xmat[foot].reshape(3, 3)
+    rotation = mount_rotation(pitch_deg, roll_deg, yaw_deg)
+    return ((bed.anchor_bottom_m + translation) @ rotation.T + correction_m) @ d.xmat[foot].reshape(3, 3)
 
 
 @wp.kernel
@@ -126,9 +164,9 @@ def _sole_probes(anchors: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 class ShoeContact:
-    def __init__(self, cfg: ShoeContactCfg, env, robot):
+    def __init__(self, cfg: ShoeContactCfg, env, robot, *, model: mujoco.MjModel | None = None):
         try:
-            from digital_shoe.column_bed import TOP_BONDED, TOP_FREE, ColumnBed
+            from digital_shoe.column_bed import ColumnBed
             from digital_shoe.runtime import FoundationConfig
         except ModuleNotFoundError as error:
             raise RuntimeError("Install the sibling checkout with uv pip install --no-deps -e ../digital-shoe") from error
@@ -136,7 +174,8 @@ class ShoeContact:
         left = cfg.left_artifact or os.environ.get("SHOEMIMIC_LEFT_SHOE")
         if not right or not left:
             raise ValueError("Set both Digital Shoe artifact paths or use SHOEMIMIC_RIGHT_SHOE and SHOEMIMIC_LEFT_SHOE")
-        values = (cfg.friction, cfg.right_pitch_deg, cfg.left_pitch_deg, *cfg.right_offset_m, *cfg.left_offset_m)
+        values = (cfg.friction, cfg.right_pitch_deg, cfg.left_pitch_deg, cfg.right_roll_deg, cfg.left_roll_deg,
+                  cfg.right_yaw_deg, cfg.left_yaw_deg, *cfg.right_offset_m, *cfg.left_offset_m)
         if not np.isfinite(values).all() or cfg.friction < 0:
             raise ValueError("Shoe mount values must be finite and friction must be finite and nonnegative")
         if env.physics_dt > 0.0005:
@@ -150,6 +189,7 @@ class ShoeContact:
             raise ValueError("Digital Shoe requires a flat ground plane at z=0")
         self.nworld = env.num_envs
         self.dt = env.physics_dt
+        self.step_dt = float(env.step_dt)
         self.root = robot.indexing.root_body_id
         self.feet = []
         self.reset_mask = torch.zeros(self.nworld, dtype=torch.bool, device=env.device)
@@ -160,30 +200,39 @@ class ShoeContact:
         self.applied_wrenches = wp.to_torch(self.sim.wp_data.xfrc_applied)
         self._body_f, self._reaction, self._fore_mask = [], [], []
         probes = []
-        for side, path, offset, pitch in (
-            ("r", right, cfg.right_offset_m, cfg.right_pitch_deg),
-            ("l", left, cfg.left_offset_m, cfg.left_pitch_deg),
+        for side, path, offset, angles, plantar in (
+            ("r", right, cfg.right_offset_m, (cfg.right_pitch_deg, cfg.right_roll_deg, cfg.right_yaw_deg), cfg.right_plantar_contact),
+            ("l", left, cfg.left_offset_m, (cfg.left_pitch_deg, cfg.left_roll_deg, cfg.left_yaw_deg), cfg.left_plantar_contact),
         ):
             shoe = load_foot_shoe(path, side)
             body = int(robot.indexing.body_ids[robot.body_names.index(f"calcn_{side}")])
             geometry = shoe.column_bed
-            anchors = mounted_anchors(shoe, side, offset, pitch)
+            anchors = mounted_anchors(shoe, side, offset, *angles, model=model)
+            connection, gap = load_plantar_contact(plantar, shoe, (*offset, *angles))
             bonded = anchors[geometry.top_bonded]
             x_split = float(0.5 * (bonded[:, 0].min() + bonded[:, 0].max()))
             fore_mask = anchors[:, 0] >= x_split
             probes.append(np.stack((_sole_probes(anchors, ~fore_mask), _sole_probes(anchors, fore_mask))))
             com_local = np.broadcast_to(self.sim.mj_model.body_ipos[body], (self.nworld, 3)).copy()
+            damping_time_s = 4 * env.physics_dt if cfg.bristle_damping_time_s is None else cfg.bristle_damping_time_s
             bed = ColumnBed(
                 anchors,
                 geometry.rest_length_m,
                 geometry.area_m2,
                 geometry.neighbors,
                 geometry.spacing_m,
-                np.where(geometry.top_bonded, TOP_BONDED, TOP_FREE),
+                connection,
                 shoe.material,
-                FoundationConfig(ground_height_m=0.0, mu=cfg.friction, bristle_damping_time_s=4 * env.physics_dt),
+                FoundationConfig(
+                    ground_height_m=0.0,
+                    mu=cfg.friction,
+                    normal_damping=cfg.normal_damping,
+                    bristle_shear_fraction=cfg.bristle_shear_fraction,
+                    bristle_damping_time_s=damping_time_s,
+                ),
                 np.arange(self.nworld, dtype=np.int32),
                 wp.array(com_local, dtype=wp.vec3, device=device),
+                top_gap_m=gap,
                 device=device,
             )
             bed.set_timesteps(env.physics_dt)
@@ -202,10 +251,14 @@ class ShoeContact:
         self.impulse.zero_()
 
     def heading_contact_targets(self, root_R: torch.Tensor) -> torch.Tensor:
-        """[R_Jx, R_Jz, L_Jx, L_Jz, R_heel, R_fore, L_heel, L_fore] in the pelvis heading frame."""
+        """[R_Jx, R_Jy, R_Jz, L_Jx, L_Jy, L_Jz, R_heel, R_fore, L_heel, L_fore] in the pelvis heading frame."""
         to_heading = yaw_mat(root_R).transpose(-1, -2)[:, None]
-        imp_h = mv3(to_heading, self.impulse)[..., ::2].flatten(1)
+        imp_h = mv3(to_heading, self.impulse).flatten(1)
         return torch.cat((imp_h, self.heel_forefoot), dim=-1)
+
+    def step_force_xyz(self) -> torch.Tensor:
+        """Mean world 3D ground reaction force [N] over the control step, shape (nworld, 2, 3)."""
+        return self.impulse / self.step_dt
 
     def apply(self, *, scoped: bool = False) -> None:
         m, d = self.sim.wp_model, self.sim.wp_data
@@ -328,14 +381,17 @@ class WorldModelShoeContact:
             next_state.append(torch.cat((memory.ends, memory.material, memory.bristle), dim=-1).flatten(1))
         return torch.stack(wrenches, dim=1), torch.cat(next_state, dim=-1)
 
-    def __call__(self, S, state):
-        wrenches, state = self.contact_step(S, state)
+    def features(self, S, wrenches: torch.Tensor) -> torch.Tensor:
+        """World-frame shoe wrenches ``(B, 2, 6)`` -> heading-frame normalized features ``(B, 12)``."""
         to_heading = yaw_mat(S[1]).transpose(-1, -2)[:, None]
         force, moment = wrenches.split(3, dim=-1)
-        features = torch.cat((mv3(to_heading, force) / 1000.0, mv3(to_heading, moment) / 100.0), dim=-1)
-        return features.flatten(1), state
+        return torch.cat((mv3(to_heading, force) / 1000.0, mv3(to_heading, moment) / 100.0), dim=-1).flatten(1)
 
-    def advance_impulse(self, S, free, state):
+    def __call__(self, S, state):
+        wrenches, state = self.contact_step(S, state)
+        return self.features(S, wrenches), state
+
+    def advance_impulse(self, S, free, state, *, return_grf: bool = False):
         """Integrate contact on the predicted free trajectory, with the mass matrix and Jacobians frozen for one control step."""
         assert self.dynamics is not None
         p, R, v, w, q, qd = S[:6]
@@ -348,8 +404,11 @@ class WorldModelShoeContact:
         delta_u = torch.zeros_like(free_increment)
         dv, dw, dqd = delta_u.split(vel_sizes, dim=-1)
         delta_p, delta_q = torch.zeros_like(p), torch.zeros_like(q)
+        grf_sum = p.new_zeros(p.shape[0], 2, 3) if return_grf else None
         for _ in range(self.substeps):
             wrench, state = self.contact_step((p + delta_p, R, v + dv, w + dw, q + delta_q, qd + dqd), state)
+            if grf_sum is not None:
+                grf_sum = grf_sum + wrench[..., :3]
             delta_u = delta_u + self.dt * (mobility @ wrench.flatten(1).unsqueeze(-1)).squeeze(-1)
             dv, dw, dqd = delta_u.split(vel_sizes, dim=-1)
             v, w, qd = v + av, w + aw, qd + aq
@@ -358,4 +417,5 @@ class WorldModelShoeContact:
             R = mm3(so3_exp(self.dt * (w + dw)), R)
             free_R = mm3(so3_exp(self.dt * w), free_R)
         rotation = mm3(mm3(R, free_R.transpose(-1, -2)), R1)
-        return (p1 + delta_p, rotation, v1 + dv, w1 + dw, q1 + delta_q, qd1 + dqd), state
+        out = (p1 + delta_p, rotation, v1 + dv, w1 + dw, q1 + delta_q, qd1 + dqd)
+        return (out, state, grf_sum / self.substeps) if return_grf else (out, state)

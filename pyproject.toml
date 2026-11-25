@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 ms-eval = "muscle_supermimic.tasks.tracking.scripts.evaluate:main"
+ms-calibrate-shoe = "muscle_supermimic.tasks.tracking.scripts.calibrate_shoe:main"
 ms-refine = "muscle_supermimic.tasks.tracking.scripts.refine:main"
 ms-render = "muscle_supermimic.tasks.tracking.scripts.render:main"
 ms-retarget-myofullbody = "muscle_supermimic.tasks.tracking.scripts.retarget_myofullbody:main"

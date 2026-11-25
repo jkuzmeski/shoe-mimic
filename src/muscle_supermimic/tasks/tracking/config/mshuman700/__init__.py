@@ -1,8 +1,10 @@
+from copy import deepcopy
+
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.tasks.registry import register_mjlab_task
 
 from muscle_supermimic.rl.supermimic import SuperMimicRunner
-from muscle_supermimic.tasks.tracking.mdp.rewards import mimic_grf
+from muscle_supermimic.tasks.tracking.mdp.rewards import mimic_forward_speed, mimic_grf, mimic_grf_xy, muscle_effort
 from muscle_supermimic.tasks.tracking.tracking_env_cfg import CMD
 
 from .env_cfgs import mshuman700_flat_tracking_env_cfg
@@ -59,6 +61,32 @@ _shod_force_env.rewards["mimic_grf"] = RewardTermCfg(func=mimic_grf, weight=0.5,
 register_mjlab_task(
     task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF",
     env_cfg=_shod_force_env,
+    play_env_cfg=mshuman700_flat_tracking_env_cfg(play=True, locomotion=True, muscle_obs=False, digital_shoes=True),
+    rl_cfg=_shod_rl,
+    runner_cls=SuperMimicRunner,
+)
+
+_shod_speed_env = deepcopy(_shod_force_env)
+_shod_speed_env.rewards["mimic_forward_speed"] = RewardTermCfg(func=mimic_forward_speed, weight=1.0, params=CMD)
+register_mjlab_task(
+    task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF-Forward-Speed",
+    env_cfg=_shod_speed_env,
+    play_env_cfg=mshuman700_flat_tracking_env_cfg(play=True, locomotion=True, muscle_obs=False, digital_shoes=True),
+    rl_cfg=_shod_rl,
+    runner_cls=SuperMimicRunner,
+)
+
+_shod_3d_speed_env = deepcopy(_shod_speed_env)
+_shod_3d_speed_env.rewards["mimic_grf"] = RewardTermCfg(
+    func=mimic_grf, weight=0.5, params={**CMD, "scale_bw": 0.5, "wide_bw": 0.0, "step_avg": False}
+)
+_shod_3d_speed_env.rewards["mimic_grf_xy"] = RewardTermCfg(
+    func=mimic_grf_xy, weight=0.5, params={**CMD, "scale_bw": 0.25, "wide_bw": 0.0}
+)
+_shod_3d_speed_env.rewards["muscle_effort"] = RewardTermCfg(func=muscle_effort, weight=0.0, params={**CMD, "w_exp": 2.0})
+register_mjlab_task(
+    task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF-3D-Forward-Speed",
+    env_cfg=_shod_3d_speed_env,
     play_env_cfg=mshuman700_flat_tracking_env_cfg(play=True, locomotion=True, muscle_obs=False, digital_shoes=True),
     rl_cfg=_shod_rl,
     runner_cls=SuperMimicRunner,

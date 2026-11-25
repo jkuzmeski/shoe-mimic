@@ -60,9 +60,11 @@ class MotionCommand(CommandTerm):
         dev = self.device
         self.kin = SkeletonKinematics(cfg.body_names, dev, m)
         bin_frames = max(1, round(cfg.bin_seconds / env.step_dt))
+        force_xy = env.cfg.rewards.get("mimic_grf_xy") is not None
         self.motion = MotionLib.from_path(
             cfg.motion_file, self.kin, env.step_dt, dev, bin_frames=bin_frames,
-            force_targets=env.cfg.rewards.get("mimic_grf") is not None,
+            force_targets=(env.cfg.rewards.get("mimic_grf") is not None) or force_xy,
+            force_xy_targets=force_xy,
         )
         self.muscle = MuscleActivation(m, env.cfg.decimation, env.physics_dt, dev)
         self.geo = MuscleGeometry(m, dev)
@@ -85,7 +87,7 @@ class MotionCommand(CommandTerm):
             lambda S: self.heads.precompute(S, muscles=self.observes_muscles))  # fmt: skip
         self._shared_transition = comp(lambda S: self.heads.precompute(S, muscles=False))
         self.touch_sensor = env.scene[cfg.touch_sensor_name]
-        self.shoe_contact = ShoeContact(cfg.shoes, env, self.robot) if cfg.shoes is not None else None
+        self.shoe_contact = ShoeContact(cfg.shoes, env, self.robot, model=m) if cfg.shoes is not None else None
 
         # simulator addresses (global, from the scene's model)
         idx = self.robot.indexing
@@ -164,6 +166,8 @@ class MotionCommand(CommandTerm):
             am = self._env.action_manager
             self._ctx, self._ctx_step = StepCtx(self.read_state(), f1, am.action, am.prev_action), step
             self._ctx.cache.update(self._shared_transition(self._ctx.S))
+            if self.shoe_contact is not None:
+                self._ctx.cache["grf_xyz"] = self.shoe_contact.step_force_xyz()
         return self._ctx
 
     # ------------------------------------------------------------------ reset

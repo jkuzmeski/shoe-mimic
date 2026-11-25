@@ -91,14 +91,14 @@ def trajectory_to_canonical(data, info: ModelInfo, R_off: np.ndarray):
 
 class MotionLib:
     def __init__(self, files: list[str], kin: SkeletonKinematics, control_dt: float, device: str, bin_frames: int = 50,
-                 *, force_targets: bool = False):
+                 *, force_targets: bool = False, force_xy_targets: bool = False):
         assert files, "no motion clips"
         self.device, self.dt, self.bin_frames = device, control_dt, bin_frames
         info, R_off = kin.info, kin.R_off.double().cpu().numpy()
         base = os.path.commonpath([os.path.dirname(os.path.abspath(f)) for f in files])
         self.names = [os.path.splitext(os.path.relpath(os.path.abspath(f), base))[0] for f in files]
         ps, qs, js, lens = [], [], [], []
-        forces, masks = [], []
+        forces, forces_xy, masks = [], [], []
         for f in files:
             fps, p, quat, j = load_clip(f, info, R_off)
             p, quat, j = (torch.tensor(x, dtype=torch.float32) for x in (p, quat, j))
@@ -114,26 +114,38 @@ class MotionLib:
             quat = quat_slerp(quat[i0], quat[i0 + 1], a)
             ps.append(p), qs.append(quat), js.append(j)
             lens.append(n)
-            if force_targets:
+            if force_targets or force_xy_targets:
                 with np.load(f, allow_pickle=False) as data:
                     if not {"grf_z_n", "grf_z_valid"} <= set(data.files):
                         raise ValueError(f"{f}: force supervision needs grf_z_n and grf_z_valid")
                     load = np.asarray(data["grf_z_n"], dtype=np.float32)
                     valid = data["grf_z_valid"]
+                    if force_xy_targets:
+                        if "grf_xyz_n" not in data.files:
+                            raise ValueError(f"{f}: 3D force supervision needs grf_xyz_n")
+                        load_xyz = np.asarray(data["grf_xyz_n"], dtype=np.float32)
                 if load.shape != (T_src, 2) or valid.shape != load.shape or valid.dtype != np.bool_:
                     raise ValueError(f"{f}: expected (frames, 2) forces and boolean validity in right, left order")
                 if not np.isfinite(load[valid]).all() or np.any(load[valid] < 0):
                     raise ValueError(f"{f}: valid vertical forces must be finite and nonnegative")
+                if force_xy_targets:
+                    if load_xyz.shape != (T_src, 2, 3):
+                        raise ValueError(f"{f}: expected (frames, 2, 3) 3D forces in right, left order")
+                    if not np.isfinite(load_xyz[valid]).all():
+                        raise ValueError(f"{f}: valid 3D forces must be finite")
                 # Interpolate only among valid samples. At exact source frames only that frame needs to be valid.
                 clock = torch.arange(n, dtype=torch.float64) * (control_dt * fps)
                 i = clock.floor().long().clamp(max=T_src - 2)
                 alpha = (clock - i).clamp(0, 1).float().unsqueeze(-1)
                 load = torch.from_numpy(np.where(valid, load, 0.0))
-                valid = torch.from_numpy(valid)
-                mask = (valid[i] | (alpha == 1)) & (valid[i + 1] | (alpha == 0))
+                valid_t = torch.from_numpy(valid)
+                mask = (valid_t[i] | (alpha == 1)) & (valid_t[i + 1] | (alpha == 0))
                 if not mask.any():
                     raise ValueError(f"{f}: no valid vertical forces at the training control rate")
                 forces.append(torch.lerp(load[i], load[i + 1], alpha))
+                if force_xy_targets:
+                    load_xy = torch.from_numpy(np.where(valid[..., None], load_xyz[..., :2], np.float32(0.0))).float()
+                    forces_xy.append(torch.lerp(load_xy[i], load_xy[i + 1], alpha.unsqueeze(-1)))
                 masks.append(mask)
         self.clip_len = torch.tensor(lens, device=device)
         self.clip_start = torch.cumsum(torch.tensor([0] + lens[:-1], dtype=torch.long), 0).to(device)
@@ -153,9 +165,12 @@ class MotionLib:
             w[-1] = so3_log(R[-1] @ R[-2].T) / control_dt
             root_p.append(p), root_R.append(R), root_v.append(v), root_w.append(w), jq.append(j), jqd.append(qd)
         cat = lambda xs: torch.cat(xs).to(device)  # noqa: E731
-        self.grf_z_n = cat(forces) if force_targets else None
-        self.grf_z_valid = cat(masks) if force_targets else None
+        self.grf_z_n = cat(forces) if (force_targets or force_xy_targets) else None
+        self.grf_xy_n = cat(forces_xy) if force_xy_targets else None
+        self.grf_z_valid = cat(masks) if (force_targets or force_xy_targets) else None
         self.root_p, self.root_R, self.root_v, self.root_w = cat(root_p), cat(root_R), cat(root_v), cat(root_w)
+        travel_xy = self.root_p[self.clip_end, :2] - self.root_p[self.clip_start, :2]
+        self.clip_velocity_xy = travel_xy / ((self.clip_len - 1).clamp_min(1)[:, None] * control_dt)
         self.q, self.qd = cat(jq), cat(jqd)
         self.root_quat = mat_to_quat(self.root_R)
         with torch.no_grad():
@@ -186,8 +201,9 @@ class MotionLib:
 
     @staticmethod
     def from_path(path: str, kin: SkeletonKinematics, control_dt: float, device: str, bin_frames: int = 50,
-                  *, force_targets: bool = False) -> MotionLib:
-        return MotionLib(motion_files(path), kin, control_dt, device, bin_frames, force_targets=force_targets)
+                  *, force_targets: bool = False, force_xy_targets: bool = False) -> MotionLib:
+        return MotionLib(motion_files(path), kin, control_dt, device, bin_frames, force_targets=force_targets,
+                         force_xy_targets=force_xy_targets)
 
     def ref_state(self, f: torch.Tensor):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]

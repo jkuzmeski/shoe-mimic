@@ -14,6 +14,7 @@ from scipy.spatial.transform import Rotation
 
 from muscle_supermimic.assets.robots import mshuman700
 from muscle_supermimic.assets.robots.model_info import ModelInfo
+from muscle_supermimic.assets.robots.mshuman700 import SubjectScale, resolve_subject_scale
 from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mounted_anchors
 from muscle_supermimic.tasks.tracking.scripts.retarget_myofullbody import lowest_foot_point
 from muscle_supermimic.tasks.tracking.tracking_env_cfg import DECIMATION, TIMESTEP
@@ -21,6 +22,42 @@ from muscle_supermimic.tasks.tracking.tracking_env_cfg import DECIMATION, TIMEST
 SIDES = ("R", "L")
 PELVIS = ("LASI", "RASI", "LPSI", "RPSI")
 FOOT = ("CAL1", "CAL2", "CAL3", "MT1H", "MT5H")
+LOWER_HEEL = slice(1, 3)
+
+
+def estimate_subject_scale(trial: str | Path, manifest: dict | None = None) -> SubjectScale:
+    """Estimate anthropometric ``SubjectScale`` from a trial's static joint centers and model mass."""
+    trial = Path(trial)
+    if manifest is None:
+        manifest = json.loads((trial / "visual3d_manifest.json").read_text(encoding="utf-8-sig"))
+    to_world = lab_rotation(manifest["forward_axis"], manifest["up_axis"])
+    centers = tuple(side + name for side in SIDES for name in ("HIP", "KNEE", "ANKLE"))
+    _, vals = read_table(trial / "static_joint_centers.txt", centers, ("X", "Y", "Z"), "LINK_MODEL_BASED", "ORIGINAL")
+    sc = np.median(vals @ to_world.T, axis=0).reshape(2, 3, 3)
+
+    mass_kg = 0.0
+    mass_path = trial / "model_mass.txt"
+    if mass_path.is_file():
+        _, mvals = read_table(mass_path, ("MASS",), ("X",), "METRIC", "PROCESSED")
+        mass_kg = float(np.median(mvals))
+
+    tmpl = mshuman700.compiled_model(locomotion=True)
+    d = mujoco.MjData(tmpl)
+    mujoco.mj_kinematics(tmpl, d)
+    hip_w_tmpl = float(np.linalg.norm(d.xpos[tmpl.body("femur_l").id] - d.xpos[tmpl.body("femur_r").id]))
+    hip_w_subj = float(np.linalg.norm(sc[1, 0] - sc[0, 0]))
+    femur_scales, tibia_scales = [], []
+    for i, s in enumerate(("r", "l")):
+        th_tmpl = float(np.linalg.norm(d.xpos[tmpl.body(f"femur_{s}").id] - d.xpos[tmpl.body(f"tibia_{s}").id]))
+        sh_tmpl = float(np.linalg.norm(d.xpos[tmpl.body(f"tibia_{s}").id] - d.xpos[tmpl.body(f"talus_{s}").id]))
+        femur_scales.append(round(float(np.linalg.norm(sc[i, 0] - sc[i, 1])) / th_tmpl, 5))
+        tibia_scales.append(round(float(np.linalg.norm(sc[i, 1] - sc[i, 2])) / sh_tmpl, 5))
+    return SubjectScale(
+        mass_kg=round(mass_kg, 4),
+        pelvis_width_scale=round(hip_w_subj / hip_w_tmpl, 5),
+        femur_scale=tuple(femur_scales),
+        tibia_scale=tuple(tibia_scales),
+    )
 
 
 def read_table(path: Path, signals: tuple[str, ...], axes: tuple[str, ...], kind: str, folder: str):
@@ -45,7 +82,7 @@ def read_table(path: Path, signals: tuple[str, ...], axes: tuple[str, ...], kind
         if len(recordings) != 1 or "" in recordings:
             raise ValueError(f"{path}: selected signals must come from one recording")
         rows = np.genfromtxt(stream, delimiter="\t", usecols=(0, *columns), ndmin=2)
-    if len(rows) < 2 or not np.array_equal(rows[:, 0], np.arange(1, len(rows) + 1)):
+    if len(rows) < 1 or not np.array_equal(rows[:, 0], np.arange(1, len(rows) + 1)):
         raise ValueError(f"{path}: expected consecutive ITEM numbers starting at one")
     return source[columns[0]], rows[:, 1:].reshape(len(rows), len(signals), len(axes))
 
@@ -85,10 +122,15 @@ def cluster_motion(static: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, 
 
 
 def project_shod(
-    root_pos: np.ndarray, root_body_quat: np.ndarray, reference: np.ndarray, foot_pos: np.ndarray, foot_rot: np.ndarray
+    root_pos: np.ndarray,
+    root_body_quat: np.ndarray,
+    reference: np.ndarray,
+    foot_pos: np.ndarray,
+    foot_rot: np.ndarray,
+    subject_scale: SubjectScale | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[str], dict]:
     """Solve both locked-MTP foot poses together with a regularized pelvis translation."""
-    model = mshuman700.compiled_model(locomotion=True, digital_shoes=True)
+    model = mshuman700.compiled_model(locomotion=True, digital_shoes=True, subject_scale=subject_scale)
     info = ModelInfo(model)
     data = mujoco.MjData(model)
     feet = [model.body(f"calcn_{side}").id for side in ("r", "l")]
@@ -96,33 +138,71 @@ def project_shod(
     joints = np.empty_like(reference)
     position_error = np.empty_like(foot_pos)
     rotation_error = np.empty(foot_pos.shape[:2])
-    prior = np.array([0.0, 0.0, 0.045])
+    prior = np.array([0.0, 0.0, 0.0 if subject_scale is not None else 0.045])
     lo = np.r_[[-0.045, -0.045, -0.04], info.q_lo]
     hi = np.r_[[0.045, 0.045, 0.135], info.q_hi]
-    previous = np.r_[prior, reference[0]]
+    previous = np.clip(np.r_[prior, reference[0]], lo, hi)
+    margin = 0.01 * (hi - lo)
+    if np.linalg.norm(previous) < 1e-6:
+        # An all-neutral seed with knees at their limits gives TRF a near-zero initial trust region.
+        previous = np.clip(previous, lo + margin, hi - margin)
+    position_weight = np.array([2.0, 2.0, 6.0])
+    pelvis_weight = np.array([0.45, 0.45, 0.28])
+    basis = np.eye(len(info.indep_ids))
+    dofs = model.jnt_dofadr[info.joint_ids]
+    jacp, jacr = np.empty((3, model.nv)), np.empty((3, model.nv))
 
-    def residual(x: np.ndarray, root: np.ndarray, angles: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray:
+    def pose(x: np.ndarray, root: np.ndarray) -> None:
         data.qpos[:3] = root + x[:3]
         data.qpos[7:] = info.full_joint_pos(x[3:])[0]
         mujoco.mj_kinematics(model, data)
+
+    def residual(x: np.ndarray, root: np.ndarray, angles: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray:
+        pose(x, root)
         current_rot = data.xmat[feet].reshape(2, 3, 3)
         return np.r_[
-            ((data.xpos[feet] - target_pos) * np.array([2.0, 2.0, 6.0])).ravel(),
+            ((data.xpos[feet] - target_pos) * position_weight).ravel(),
             (0.22 * (current_rot - target_rot)).ravel(),
-            (x[:3] - prior) * np.array([0.45, 0.45, 0.28]),
+            (x[:3] - prior) * pelvis_weight,
             0.018 * (x[3:] - angles),
         ]
 
+    def jacobian(x: np.ndarray, root: np.ndarray, *_targets: np.ndarray) -> np.ndarray:
+        pose(x, root)
+        mujoco.mj_comPos(model, data)
+        # Map the MuJoCo Jacobians through the same knee couplers used for the pose.
+        _, joint_rates = info.full_joint_pos(np.broadcast_to(x[3:], basis.shape), basis)
+        jac = np.zeros((27 + len(basis), len(x)))
+        for side, foot in enumerate(feet):
+            mujoco.mj_jacBody(model, data, jacp, jacr, int(foot))
+            rows = slice(side * 3, (side + 1) * 3)
+            jac[rows, :3] = np.diag(position_weight)
+            jac[rows, 3:] = position_weight[:, None] * (jacp[:, dofs] @ joint_rates.T)
+            omega = jacr[:, dofs] @ joint_rates.T
+            axes = data.xmat[foot].reshape(3, 3).T
+            d_rot = np.cross(omega.T[:, None, :], axes[None, :, :]).transpose(2, 1, 0)
+            jac[6 + side * 9:15 + side * 9, 3:] = 0.22 * d_rot.reshape(9, -1)
+        jac[24:27, :3] = np.diag(pelvis_weight)
+        jac[27:, 3:] = 0.018 * basis
+        return jac
+
+    retries = 0
     for i, (root, quat, angles, target_pos, target_rot) in enumerate(
         zip(root_pos, root_body_quat, reference, foot_pos, foot_rot, strict=True)
     ):
         data.qpos[3:7] = quat
         args = (root, angles, target_pos, target_rot)
-        result = least_squares(residual, np.clip(previous, lo, hi), args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=55)
+        result = least_squares(residual, previous, jac=jacobian, args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=55)
+        if result.status == 0:
+            retries += 1
+            restart = np.clip(np.r_[prior, angles], lo + margin, hi - margin)
+            if np.linalg.norm(residual(result.x, *args)) <= np.linalg.norm(residual(restart, *args)):
+                restart = result.x
+            result = least_squares(residual, restart, jac=jacobian, args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=300)
         if not result.success:
             raise RuntimeError(f"Shod pose fit failed at clip frame {i}: {result.message}")
         previous = result.x
-        residual(previous, *args)
+        pose(previous, root)
         positions[i] = data.qpos[:3]
         joints[i] = previous[3:]
         position_error[i] = data.xpos[feet] - target_pos
@@ -130,7 +210,9 @@ def project_shod(
         rotation_error[i] = np.rad2deg(Rotation.from_matrix(delta).magnitude())
 
     quality = {
+        "solver_retries": retries,
         "position_p95_absolute_error_mm": (1000 * np.percentile(np.abs(position_error), 95, axis=0)).tolist(),
+        "position_max_absolute_error_mm": (1000 * np.max(np.abs(position_error), axis=0)).tolist(),
         "rotation_p95_error_deg": np.percentile(rotation_error, 95, axis=0).tolist(),
         "pelvis_translation_delta_m_p05_p50_p95": np.percentile(positions - root_pos, [5, 50, 95], axis=0).tolist(),
         "joint_limit_fraction": dict(zip(info.indep_names, np.mean(
@@ -143,9 +225,15 @@ def project_shod(
 def import_clip(
     trial: Path, output: Path, start: int, frames: int | None, speed: float | None,
     shoe_artifacts: tuple[Path, Path] | None = None, shoe_height_offset: float = 0.0,
+    zero_slip: bool = False, subject_scale: SubjectScale | str | Path | None = None,
+    *, shoe_mounts: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
 ) -> dict:
     if not np.isfinite(shoe_height_offset) or (shoe_artifacts is None and shoe_height_offset != 0.0):
         raise ValueError("A finite shoe height offset requires both shoe artifacts")
+    if shoe_mounts is not None and (shoe_artifacts is None or len(shoe_mounts) != 2 or any(
+        len(mount) != 6 or not np.isfinite(mount).all() for mount in shoe_mounts
+    )):
+        raise ValueError("Calibrated mounts require two shoes and finite XYZ, pitch, roll and yaw")
     manifest_path = trial / "visual3d_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     if manifest.get("schema") != "visual3d_export_manifest_1":
@@ -216,7 +304,12 @@ def import_clip(
         rms.append(error)
         column += len(cluster)
 
-    model = mshuman700.compiled_model(locomotion=True)
+    resolved_scale = (
+        estimate_subject_scale(trial, manifest)
+        if isinstance(subject_scale, str) and subject_scale.lower() == "auto"
+        else resolve_subject_scale(subject_scale)
+    )
+    model = mshuman700.compiled_model(locomotion=True, subject_scale=resolved_scale)
     info = ModelInfo(model)
     data = mujoco.MjData(model)
     rest = model.qpos0.copy()
@@ -250,7 +343,9 @@ def import_clip(
         shank = segment_frame(sign * (lat_ankle - med_ankle), knee - ankle)
         foot_cols = [dynamic_names.index(SIDES[i] + label) for label in FOOT]
         foot = static[foot_cols]
-        foot_forward = foot[3:].mean(axis=0) - foot[:3].mean(axis=0)
+        heel_markers = LOWER_HEEL if shoe_artifacts is not None else slice(0, 3)
+        heel = foot[heel_markers].mean(axis=0)
+        foot_forward = foot[3:].mean(axis=0) - heel
         foot_frame = segment_frame(np.cross(up, foot_forward), up)
         rest_hip, rest_knee, rest_ankle = rest_centers[i]
         frames_at_rest = np.stack((
@@ -263,11 +358,13 @@ def import_clip(
         if shoe_artifacts is not None:
             side = SIDES[i].lower()
             shoe = load_foot_shoe(shoe_artifacts[i], side)
-            anchors = mounted_anchors(shoe, side, (0.0, 0.0, 0.0))
+            mount = (0.,) * 6 if shoe_mounts is None else shoe_mounts[i]
+            anchors = mounted_anchors(shoe, side, mount[:3], *mount[3:], model=model)
             static_rotation = static_targets[i, 2]
             static_calcn = ankle + foot_frame @ (data.xpos[segment_ids[i, 2]] - rest_ankle)
             sole_z = float((anchors @ static_rotation.T)[:, 2].min() + static_calcn[2])
-            foot_pos = dynamic[:, foot_cols].mean(axis=1) + rotations[3 + 3 * i] @ (static_calcn - foot.mean(axis=0))
+            heel_pos = dynamic[:, foot_cols[LOWER_HEEL]].mean(axis=1)
+            foot_pos = heel_pos + rotations[3 + 3 * i] @ (static_calcn - heel)
             foot_pos[:, 2] -= sole_z
             shoe_targets.append((foot_pos, sole_z))
 
@@ -349,10 +446,33 @@ def import_clip(
         foot_pos[:, :, 2] += ground_offset
         root_pos, joint_pos, joint_names, quality = project_shod(
             root_pos, Rotation.from_matrix(root_rotation @ rest_body).as_quat(scalar_first=True),
-            joint_pos[:, fit], foot_pos, targets[:, :, 2],
+            joint_pos[:, fit], foot_pos, targets[:, :, 2], subject_scale=resolved_scale,
         )
         root_pos[:, 2] += shoe_height_offset
+        if zero_slip:
+            from muscle_supermimic.tasks.tracking.scripts.calibrate_shoe import zero_slip_reference
+
+            shod_model = mshuman700.compiled_model(locomotion=True, digital_shoes=True, subject_scale=resolved_scale)
+            shoes_map = {s: load_foot_shoe(p, s) for s, p in zip(("r", "l"), shoe_artifacts, strict=True)}
+            angles = shoe_mounts if shoe_mounts is not None else ((0.,) * 6,) * 2
+            mounts_map = {side: (mount[:3], *mount[3:]) for side, mount in zip(("r", "l"), angles, strict=True)}
+            fixed, slip_report = zero_slip_reference(
+                {
+                    "fps": fps,
+                    "root_pos": root_pos,
+                    "root_quat": root_quat,
+                    "joint_pos": joint_pos,
+                    "joint_names": np.asarray(joint_names),
+                },
+                shoes_map,
+                mounts_map,
+                model=shod_model,
+            )
+            root_pos = fixed["root_pos"]
+            quality["zero_slip"] = slip_report
         report["model"] = "MS-Human-700 Locomotion Digital Shoe"
+        if resolved_scale is not None:
+            report["subject_scale"] = resolved_scale.to_dict()
         report["pre_projection_qc"] = {
             key: report.pop(key) for key in (
                 "segment_median_error_deg", "segment_p95_error_deg", "joint_center_p95_error_mm_hip_knee_ankle_right_then_left",
@@ -362,12 +482,15 @@ def import_clip(
         report["shod_projection"] = {
             **quality,
             "standing_sole_z_in_lab_m_right_then_left": [z for _, z in shoe_targets],
+            "position_anchor_markers": list(FOOT[LOWER_HEEL]),
             "uniform_reference_height_offset_m": shoe_height_offset,
             "shoe_sha256_right_then_left": {
                 str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest() for path in shoe_artifacts
             },
             "joint_velocity_abs_p99_rad_s": float(np.percentile(np.abs(np.gradient(joint_pos, 1 / fps, axis=0)), 99)),
         }
+        if shoe_mounts is not None:
+            report["shod_projection"]["fixed_mounts_xyz_pitch_roll_yaw_right_then_left"] = shoe_mounts
     report_path = output.with_suffix(".qc.json")
     report_json = json.dumps(report, indent=2, allow_nan=False) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -390,12 +513,16 @@ def main() -> None:
                         help="Use standing shoe markers to project a clip onto the locked-MTP model")
     parser.add_argument("--shoe-height-offset", type=float, default=0.0,
                         help="Add a calibrated uniform vertical offset to the shod reference in metres")
+    parser.add_argument("--zero-slip", action="store_true",
+                        help="Remove residual stance sole sliding in world XY after shod projection")
+    parser.add_argument("--subject-scale", help="SubjectScale JSON path, inline JSON, or 'auto'")
     args = parser.parse_args()
     if args.output.suffix != ".npz" or args.output.exists() or args.output.with_suffix(".qc.json").exists():
         parser.error("output must be a new .npz path with no existing .qc.json sidecar")
     report = import_clip(
         args.trial, args.output, args.start_frame, args.frames, args.belt_speed,
         tuple(args.shoe_artifacts) if args.shoe_artifacts else None, args.shoe_height_offset,
+        zero_slip=args.zero_slip, subject_scale=args.subject_scale,
     )
     print(f"{args.output}: {report['frames']} frames at {report['fps']:g} Hz")
     print(f"QC: {args.output.with_suffix('.qc.json')}")

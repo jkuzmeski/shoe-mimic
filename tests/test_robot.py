@@ -117,6 +117,29 @@ def test_shoe_mount_pitches_about_heel_before_translation():
         np.testing.assert_allclose(pitched, expected, atol=1e-12)
 
 
+def test_shoe_mount_rotates_about_all_three_neutral_axes():
+    from scipy.spatial.transform import Rotation
+
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import mounted_anchors
+
+    shoe = SimpleNamespace(column_bed=SimpleNamespace(
+        anchor_bottom_m=np.array([[-0.11, 0.02, 0.0], [0.12, -0.01, 0.01], [0.05, 0.04, -0.02]]),
+        rest_length_m=np.array([0.04, 0.03, 0.03]),
+        top_bonded=np.ones(3, dtype=bool),
+    ))
+    model = compiled_model(locomotion=True, digital_shoes=True)
+    data = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, data)
+    offset = (0.003, -0.002, 0.005)
+    angles = (8.0, -5.0, 11.0)
+    rotation = Rotation.from_euler("xyz", [angles[1], -angles[0], angles[2]], degrees=True)
+    for side in ("r", "l"):
+        neutral = data.body(f"calcn_{side}").xmat.reshape(3, 3)
+        anchors = mounted_anchors(shoe, side, (0.0, 0.0, 0.0), model=model)
+        rotated = mounted_anchors(shoe, side, offset, *angles, model=model)
+        np.testing.assert_allclose(rotated @ neutral.T, rotation.apply(anchors @ neutral.T) + offset, atol=1e-12)
+
+
 def test_shoe_impulse_mobility_matches_reduced_mujoco_dynamics():
     import torch
 
@@ -156,3 +179,183 @@ def test_shoe_impulse_mobility_matches_reduced_mujoco_dynamics():
     np.testing.assert_allclose(mobility[0].detach().numpy(), np.linalg.solve(reduced_mass, reduced_jt), atol=1e-7, rtol=1e-8)
     (grad,) = torch.autograd.grad(mobility.square().sum(), q)
     assert torch.isfinite(grad).all() and grad.abs().max() > 0
+
+
+def test_shoe_contact_cfg_exposes_contact_calibration_fields():
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import ShoeContactCfg
+
+    cfg = ShoeContactCfg(normal_damping=0.5, bristle_shear_fraction=0.15, bristle_damping_time_s=0.002)
+    assert cfg.normal_damping == 0.5
+    assert cfg.bristle_shear_fraction == 0.15
+    assert cfg.bristle_damping_time_s == 0.002
+
+
+def test_zero_slip_reference_removes_stance_slide():
+    from muscle_supermimic.tasks.tracking.scripts.calibrate_shoe import zero_slip_reference
+
+    m = compiled_model(locomotion=True, digital_shoes=True)
+    info = ModelInfo(m)
+    shoe = SimpleNamespace(
+        column_bed=SimpleNamespace(
+            anchor_bottom_m=np.array([[-0.08, 0.0, 0.0], [0.08, 0.0, 0.0]]),
+            rest_length_m=np.array([0.03, 0.03]),
+            top_bonded=np.array([True, True]),
+        )
+    )
+    n = 40
+    root_pos = np.zeros((n, 3), dtype=np.float64)
+    root_pos[:, 0] = np.linspace(0.0, 0.04, n)  # artificial +0.2 m/s forward stance slide
+    root_pos[:, 2] = 0.85  # lowers feet slightly into z <= 0 contact
+    root_quat = np.tile([1.0, 0.0, 0.0, 0.0], (n, 1))
+    joint_pos = np.zeros((n, len(info.indep_names)), dtype=np.float64)
+    motion = {
+        "fps": np.array(200.0),
+        "root_pos": root_pos,
+        "root_quat": root_quat,
+        "joint_pos": joint_pos,
+        "joint_names": np.asarray(info.indep_names),
+        "grf_z_valid": np.column_stack((np.ones(n, dtype=bool), np.zeros(n, dtype=bool))),
+    }
+    mounts = {"r": ((0.0, 0.0, -0.05), 0.0), "l": ((0.0, 0.0, -0.05), 0.0)}
+    fixed, rep = zero_slip_reference(motion, {"r": shoe, "l": shoe}, mounts, contact_band_m=0.1, model=m)
+    np.testing.assert_allclose(fixed["joint_pos"], joint_pos)
+    assert rep["before_stance_slip_rms_mps"]["r"][0] > 0.15
+    assert rep["after_stance_slip_rms_mps"]["r"][0] < 0.01
+    shoes = {"r": shoe, "l": shoe}
+    held_out, _ = zero_slip_reference(motion, shoes, mounts, model=m, use_force_stance=False)
+    without_labels = {k: v for k, v in motion.items() if k != "grf_z_valid"}
+    geometry_only, _ = zero_slip_reference(without_labels, shoes, mounts, model=m)
+    np.testing.assert_array_equal(held_out["root_pos"], geometry_only["root_pos"])
+
+
+def test_subject_scale_matches_mass_geometry_and_muscle_geometry():
+    import torch
+
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.tasks.tracking.mdp.muscle_geometry import MuscleGeometry
+
+    scale = SubjectScale(
+        mass_kg=66.5,
+        pelvis_width_scale=1.24,
+        femur_scale=(0.94, 0.95),
+        tibia_scale=(0.96, 0.93),
+    )
+    m = compiled_model(locomotion=True, digital_shoes=True, subject_scale=scale)
+    d = mujoco.MjData(m)
+    mujoco.mj_kinematics(m, d)
+    assert abs(float(m.body_mass.sum()) - 66.5) < 1e-4
+
+    orig = compiled_model(locomotion=True, digital_shoes=True)
+    assert not np.allclose(m.actuator_lengthrange, orig.actuator_lengthrange)
+    assert np.all(m.actuator_lengthrange[:, 0] < m.actuator_lengthrange[:, 1])
+    d_orig = mujoco.MjData(orig)
+    mujoco.mj_kinematics(orig, d_orig)
+    w_orig = np.linalg.norm(d_orig.xpos[orig.body("femur_l").id] - d_orig.xpos[orig.body("femur_r").id])
+    w_sc = np.linalg.norm(d.xpos[m.body("femur_l").id] - d.xpos[m.body("femur_r").id])
+    np.testing.assert_allclose(w_sc / w_orig, 1.24, atol=1e-4)
+    for i, s in enumerate(("r", "l")):
+        th0 = np.linalg.norm(d_orig.xpos[orig.body(f"femur_{s}").id] - d_orig.xpos[orig.body(f"tibia_{s}").id])
+        th1 = np.linalg.norm(d.xpos[m.body(f"femur_{s}").id] - d.xpos[m.body(f"tibia_{s}").id])
+        np.testing.assert_allclose(th1 / th0, scale.femur_scale[i], atol=1e-3)
+        sh0 = np.linalg.norm(d_orig.xpos[orig.body(f"tibia_{s}").id] - d_orig.xpos[orig.body(f"talus_{s}").id])
+        sh1 = np.linalg.norm(d.xpos[m.body(f"tibia_{s}").id] - d.xpos[m.body(f"talus_{s}").id])
+        np.testing.assert_allclose(sh1 / sh0, scale.tibia_scale[i], atol=1e-3)
+
+    info = ModelInfo(m)
+    geo = MuscleGeometry(m, "cpu", torch.float64)
+    q = torch.tensor(m.qpos0[m.jnt_qposadr[info.indep_ids]], dtype=torch.float64)[None]
+    qd = torch.zeros_like(q)
+    act = torch.full((1, m.nu), 0.25, dtype=torch.float64)
+    L, Ld = geo.length_velocity(q, qd)
+    F = geo.force(L, Ld, act)
+    d.qpos[:] = m.qpos0
+    d.qpos[7:] = info.full_joint_pos(q[0].numpy())[0]
+    d.act[:] = act[0].numpy()
+    mujoco.mj_forward(m, d)
+    np.testing.assert_allclose(L[0].numpy(), d.actuator_length, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(F[0].numpy(), d.actuator_force, atol=1e-8, rtol=0)
+
+
+def test_scaled_shod_projection_recovers_coupled_knee_and_foot_poses():
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.tasks.tracking.scripts.import_visual3d import project_shod
+
+    scale = SubjectScale(mass_kg=66.5, femur_scale=(0.94, 0.95), tibia_scale=(0.96, 0.93))
+    m = compiled_model(locomotion=True, digital_shoes=True, subject_scale=scale)
+    info, d = ModelInfo(m), mujoco.MjData(m)
+    feet = [m.body(f"calcn_{side}").id for side in ("r", "l")]
+    roots = np.tile(m.qpos0[:3], (3, 1))
+    rotations = np.tile(m.qpos0[3:7], (3, 1))
+    angles = np.tile(m.qpos0[m.jnt_qposadr[info.indep_ids]], (3, 1))
+    for side, fractions in (("r", [0.2, 0.4, 0.6]), ("l", [0.65, 0.5, 0.3])):
+        i = info.indep_names.index(f"knee_angle_{side}")
+        angles[:, i] = info.q_lo[i] + np.array(fractions) * (info.q_hi[i] - info.q_lo[i])
+    pos, rot = [], []
+    for q in angles:
+        d.qpos[7:] = info.full_joint_pos(q)[0]
+        mujoco.mj_kinematics(m, d)
+        pos.append(d.xpos[feet].copy())
+        rot.append(d.xmat[feet].reshape(2, 3, 3).copy())
+    reference = angles.copy()
+    reference[0] = 0.0  # the uninformative neutral seed that pinned the first frames of FR3_2
+    _, projected, names, qc = project_shod(
+        roots, rotations, reference, np.array(pos), np.array(rot), subject_scale=scale
+    )
+    assert names == info.indep_names
+    assert np.max(qc["position_max_absolute_error_mm"]) < 1.0
+    assert np.max(qc["rotation_p95_error_deg"]) < 0.5
+    np.testing.assert_allclose(projected[1:], angles[1:], atol=0.003, rtol=0)
+
+
+def test_impedance_muscle_mapper_differentiable_and_directional():
+    import torch
+
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.tasks.tracking.mdp.impedance import ImpedanceMuscleMapper
+    from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
+    from muscle_supermimic.tasks.tracking.mdp.muscle_geometry import MuscleGeometry
+
+    scale = SubjectScale(mass_kg=66.5, pelvis_width_scale=1.24, femur_scale=(0.94, 0.95), tibia_scale=(0.96, 0.93))
+    m = compiled_model(locomotion=True, digital_shoes=True, subject_scale=scale)
+    info = ModelInfo(m)
+    kin = SkeletonKinematics(("pelvis",), "cpu", m)
+    geo = MuscleGeometry(m, "cpu")
+    ref_q = torch.zeros(4, kin.num_q)
+    mapper = ImpedanceMuscleMapper(m, kin, geo, ref_q, step_dt=0.01, device="cpu")
+
+    q = torch.zeros(2, kin.num_q, requires_grad=True)
+    qd = torch.zeros_like(q)
+    theta = torch.zeros(2, 3 * kin.num_q, requires_grad=True)
+    # Row 0 asks +0.15 rad equilibrium shift on right ankle (dorsiflexion), row 1 asks -0.15 rad (plantarflexion).
+    ankle_r = info.indep_names.index("ankle_angle_r")
+    with torch.no_grad():
+        theta_val = torch.zeros(2, 3 * kin.num_q)
+        theta_val[0, ankle_r] = 0.4
+        theta_val[1, ankle_r] = -0.4
+    theta = theta_val.clone().requires_grad_()
+    S = (None, None, None, None, q, qd)
+    f1 = torch.zeros(2, dtype=torch.long)
+
+    u = mapper(S, f1, theta)
+    assert u.shape == (2, m.nu)
+    assert bool((u >= 0.0).all() and (u <= 1.0).all()) and bool(torch.isfinite(u).all())
+
+    # Check resulting active muscle torque matches requested sign at right ankle.
+    L, Ld, J_L = geo.length_moment_arms(q.detach(), qd.detach())
+    f_act, f_pass = geo.hill_gains(L, Ld)
+    tau_act = torch.matmul(-J_L.transpose(-1, -2), (f_act * u).unsqueeze(-1)).squeeze(-1)
+    assert float(tau_act[0, ankle_r].detach()) > 10.0 and float(tau_act[1, ankle_r].detach()) < -10.0
+    d = mujoco.MjData(m)
+    d.qpos[7:] = info.full_joint_pos(q[0].detach().numpy())[0]
+    d.act[:] = u[0].detach().numpy()
+    mujoco.mj_forward(m, d)
+    basis = np.eye(kin.num_q)
+    _, rates = info.full_joint_pos(np.broadcast_to(q[0].detach().numpy(), basis.shape), basis)
+    tau_mujoco = rates @ d.qfrc_actuator[m.jnt_dofadr[info.joint_ids]]
+    tau_total = -J_L[0].T @ (f_act[0] * u[0] + f_pass[0])
+    np.testing.assert_allclose(tau_mujoco, tau_total.detach().numpy(), atol=1e-3, rtol=0)
+
+    # Gradients flow back cleanly to both policy parameters theta and joint state q.
+    (u.square().sum()).backward()
+    assert bool(torch.isfinite(theta.grad).all() and theta.grad.abs().sum() > 0)
+    assert bool(torch.isfinite(q.grad).all() and q.grad.abs().sum() > 0)

@@ -133,8 +133,7 @@ class Collector:
         obs, goal = r.obs_policy.assemble(None, ctx), r.obs_goal.assemble(None, ctx)
         self.pi.obs_norm.update(obs)
         self.pi.goal_norm.update(goal)
-        a = self.pi(obs, goal)
-        a = explore(a, c.action_noise, c.action_noise_dist).to(a.dtype)
+        a = r.map_action(self.pi, obs, goal, S, f, noise=c.action_noise)
         extra = {"shoe_state": r.wm_shoe.snapshot()} if r.wm_shoe is not None else {}
         dep_use = torch.zeros_like(f, dtype=torch.bool)
         if self.dep is not None:
@@ -158,6 +157,8 @@ class Collector:
         S1 = cmd.read_state(fresh_touch=True)
         tctx = StepCtx(S1, torch.minimum(f + 1, m.clip_end[m.clip_id[f]]), a, self.a_last)
         tctx.cache.update(cmd._shared_transition(S1))
+        if cmd.shoe_contact is not None:
+            tctx.cache["grf_xyz"] = cmd.shoe_contact.step_force_xyz()
         terms = torch.stack([torch.nan_to_num(w * fn(heads, tctx, **p), nan=0.0, posinf=0.0, neginf=0.0)
                              for fn, w, p in r.reward_terms], -1)  # fmt: skip
         rew = terms.sum(-1)

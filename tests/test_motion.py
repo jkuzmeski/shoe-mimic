@@ -10,7 +10,14 @@ import torch
 
 from muscle_supermimic.assets.robots.myofullbody import compiled_model
 from muscle_supermimic.tasks.tracking.config.myofullbody.env_cfgs import TRACKED_BODIES
-from muscle_supermimic.tasks.tracking.mdp.heads import StepCtx, TrackingHeads, mimic_grf
+from muscle_supermimic.tasks.tracking.mdp.heads import (
+    StepCtx,
+    TrackingHeads,
+    mimic_forward_speed,
+    mimic_grf,
+    mimic_grf_xy,
+    muscle_effort,
+)
 from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
 from muscle_supermimic.tasks.tracking.mdp.motion import MotionLib, motion_files
 
@@ -89,3 +96,73 @@ def test_force_targets_align_to_control_clock_and_mask_unmeasured_feet(tmp_path)
     torch.testing.assert_close(reward, torch.tensor([1.0, 0.5, 1.0]))
     reward.sum().backward()
     assert loads.grad[1, 0] == 0 and loads.grad[1, 2] < 0
+
+
+def test_forward_speed_reward_tracks_signed_travel_and_stationary_clips():
+    motion = SimpleNamespace(clip_id=torch.tensor([0, 0, 0, 1]), clip_velocity_xy=torch.tensor([[0., 3.], [0., 0.]]))
+    velocity = torch.tensor([[0., 2., 0.], [3., 3., -2.], [0., 4., 0.], [1., 0., 0.]], requires_grad=True)
+    reward = mimic_forward_speed(SimpleNamespace(motion=motion), StepCtx((None, None, velocity), torch.arange(4)))
+    torch.testing.assert_close(reward, torch.tensor([0.5, 1., 0.5, 0.5]))
+    reward.sum().backward()
+    torch.testing.assert_close(velocity.grad, torch.tensor([[0., 0.5, 0.], [0., 0., 0.], [0., -0.5, 0.], [-0.5, 0., 0.]]))
+
+
+def test_force_xy_targets_and_mimic_grf_xy(tmp_path):
+    kin = SkeletonKinematics(TRACKED_BODIES, "cpu", compiled_model())
+    clip = tmp_path / "clip3d.npz"
+    pose = dict(
+        fps=200, root_pos=np.zeros((5, 3)), root_quat=np.tile([1, 0, 0, 0], (5, 1)),
+        joint_pos=np.zeros((5, kin.num_q)), joint_names=kin.info.indep_names,
+    )
+    z = np.array([[100, np.nan], [200, 0], [np.nan, 200], [50, 400], [np.nan, 500]])
+    xyz = np.zeros((5, 2, 3), dtype=np.float32)
+    xyz[..., 2] = np.nan_to_num(z, nan=0.0)
+    xyz[:, 0, :2] = [[-100, 20], [-200, 40], [0, 0], [-50, 10], [0, 0]]
+    xyz[:, 1, :2] = [[0, 0], [100, -10], [200, -20], [150, -30], [250, -40]]
+    np.savez(clip, **pose, grf_z_n=z, grf_z_valid=np.isfinite(z), grf_xyz_n=xyz)
+    motion = MotionLib([str(clip)], kin, 0.0075, "cpu", force_targets=True, force_xy_targets=True)
+    torch.testing.assert_close(motion.grf_xy_n[1, 1], torch.tensor([150.0, -15.0]))
+    torch.testing.assert_close(motion.grf_xy_n[2, 0], torch.tensor([-50.0, 10.0]))
+
+    heads = SimpleNamespace(motion=motion, body_weight_n=400.0, grf_xy=lambda ctx: ctx.cache["grf_xy"])
+    # frame 0 (R valid only): exact; frame 1 (L valid only): Fx off by +100 (= 0.25 BW), Fy exact -> err=1/2 -> 2/3
+    forces_xy = torch.tensor(
+        [[[-100, 20], [999, 999]], [[999, 999], [250, -15]], [[-50, 10], [150, -30]]], dtype=torch.float32, requires_grad=True
+    )
+    reward = mimic_grf_xy(heads, StepCtx((None,) * 8, torch.arange(3), cache={"grf_xy": forces_xy}))
+    torch.testing.assert_close(reward, torch.tensor([1.0, 2.0 / 3.0, 1.0]))
+    reward.sum().backward()
+    assert forces_xy.grad[1, 0].abs().max() == 0 and forces_xy.grad[1, 1, 0] < 0
+
+
+def test_step_avg_wide_grf_tail_and_muscle_effort(tmp_path):
+    kin = SkeletonKinematics(TRACKED_BODIES, "cpu", compiled_model())
+    clip = tmp_path / "clip_spike.npz"
+    pose = dict(
+        fps=200, root_pos=np.zeros((3, 3)), root_quat=np.tile([1, 0, 0, 0], (3, 1)),
+        joint_pos=np.zeros((3, kin.num_q)), joint_names=kin.info.indep_names,
+    )
+    z = np.array([[100.0, np.nan], [100.0, np.nan], [100.0, np.nan]], dtype=np.float32)
+    xyz = np.zeros((3, 2, 3), dtype=np.float32)
+    xyz[..., 2] = np.nan_to_num(z, nan=0.0)
+    np.savez(clip, **pose, grf_z_n=z, grf_z_valid=np.isfinite(z), grf_xyz_n=xyz)
+    motion = MotionLib([str(clip)], kin, 0.01, "cpu", force_targets=True, force_xy_targets=True)
+    heads = SimpleNamespace(
+        motion=motion, body_weight_n=500.0,
+        touch=lambda ctx: TrackingHeads.touch(None, ctx),
+        grf_xyz=lambda ctx: TrackingHeads.grf_xyz(None, ctx),
+        grf_z=lambda ctx, step_avg=False: TrackingHeads.grf_z(heads, ctx, step_avg=step_avg),
+    )
+    touch = torch.tensor([[9999.0, 0.0, 0.0, 0.0]])  # unused when step_avg=True
+    grf_xyz = torch.tensor([[[0.0, 0.0, 2100.0], [0.0, 0.0, 0.0]]], requires_grad=True)  # 4 BW error on valid R foot
+    r_pure = mimic_grf(heads, StepCtx((None,) * 7 + (touch,), torch.tensor([1]), cache={"grf_xyz": grf_xyz}), step_avg=True)
+    (g_pure,) = torch.autograd.grad(r_pure.sum(), grf_xyz)
+    r_wide = mimic_grf(
+        heads, StepCtx((None,) * 7 + (touch,), torch.tensor([1]), cache={"grf_xyz": grf_xyz}), wide_bw=2.0, step_avg=True
+    )
+    (g_wide,) = torch.autograd.grad(r_wide.sum(), grf_xyz)
+    assert abs(float(g_wide[0, 0, 2])) > 5.0 * abs(float(g_pure[0, 0, 2]))
+
+    act = torch.tensor([[0.0, 0.0], [0.5, 0.5]])
+    eff = muscle_effort(heads, StepCtx((None,) * 6 + (act, None), torch.tensor([0, 1])))
+    torch.testing.assert_close(eff, torch.tensor([1.0, float(np.exp(-0.5))]))
