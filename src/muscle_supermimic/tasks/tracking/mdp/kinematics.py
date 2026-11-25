@@ -105,6 +105,21 @@ class SkeletonKinematics:
         )
         self.q_lo = torch.tensor(info.q_lo, dtype=dtype, device=device)
         self.q_hi = torch.tensor(info.q_hi, dtype=dtype, device=device)
+        j_col, j_q0, h_j, h_axis = [], [], [], []
+        for js in self.joints:
+            for jt in js:
+                kind, col = jt["src"]
+                jt["j"] = len(j_col)
+                j_col.append(col if kind == "q" else self.num_q + col)
+                j_q0.append(jt["qpos0"])
+                if not jt["slide"]:
+                    jt["h"] = len(h_j)
+                    h_j.append(jt["j"])
+                    h_axis.append(jt["axis"])
+        self.j_col = torch.tensor(j_col, dtype=torch.long, device=device)
+        self.j_q0 = torch.tensor(j_q0, dtype=dtype, device=device)
+        self.h_j = torch.tensor(h_j, dtype=torch.long, device=device)
+        self.h_axis = torch.stack(h_axis) if h_axis else torch.zeros((0, 3), dtype=dtype, device=device)
 
     def coupled(self, q: torch.Tensor, qd: torch.Tensor):
         """Positions and velocities of the coupled joints, (..., 42) each."""
@@ -127,6 +142,13 @@ class SkeletonKinematics:
             q, qd: independent joint positions/velocities (B,37) in ``ModelInfo.indep_names`` order.
         """
         qc, qdc = self.coupled(q, qd)
+        if len(self.j_col):
+            qj_t = torch.cat((q, qc), -1)[..., self.j_col] - self.j_q0
+            qj_all = qj_t.unbind(-1)
+            qdj_all = torch.cat((qd, qdc), -1)[..., self.j_col].unbind(-1)
+            R_hinges = axis_angle_to_mat(self.h_axis, qj_t[..., self.h_j]).unbind(-3) if len(self.h_j) else ()
+        else:
+            qj_all = qdj_all = R_hinges = ()
         n = self.num_bodies
         P, Rs, V, W = [None] * n, [None] * n, [None] * n, [None] * n
         for i in range(n):
@@ -140,9 +162,7 @@ class SkeletonKinematics:
             vi = V[par] + torch.cross(W[par], pi - pp, dim=-1)
             wi = W[par]
             for jt in self.joints[i]:
-                kind, col = jt["src"]
-                qj = (q[..., col] if kind == "q" else qc[..., col]) - jt["qpos0"]
-                qdj = (qd[..., col] if kind == "q" else qdc[..., col]).unsqueeze(-1)
+                qj, qdj = qj_all[jt["j"]], qdj_all[jt["j"]].unsqueeze(-1)
                 axis_w = mv3(Ri, jt["axis"])
                 if jt["slide"]:
                     dp = axis_w * qj.unsqueeze(-1)
@@ -151,12 +171,12 @@ class SkeletonKinematics:
                     continue
                 if jt["pos"] is None:
                     wi = wi + axis_w * qdj
-                    Ri = mm3(Ri, axis_angle_to_mat(jt["axis"], qj))
+                    Ri = mm3(Ri, R_hinges[jt["h"]])
                     continue
                 anchor = pi + mv3(Ri, jt["pos"])
                 va = vi + torch.cross(wi, anchor - pi, dim=-1)
                 wi = wi + axis_w * qdj
-                Ri = mm3(Ri, axis_angle_to_mat(jt["axis"], qj))
+                Ri = mm3(Ri, R_hinges[jt["h"]])
                 pi = anchor - mv3(Ri, jt["pos"])
                 vi = va + torch.cross(wi, pi - anchor, dim=-1)
             P[i], Rs[i], V[i], W[i] = pi, Ri, vi, wi

@@ -53,6 +53,62 @@ def test_world_model_conditions_body_transition_on_shoe_wrench():
     assert grad[:, 0].abs().max() > 0
 
 
+def test_world_model_contact_head_conditions_and_mirror_equivalence(mirror):
+    mr, kin, geo = mirror
+    tracked = [kin.body_names[i] for i in kin.tracked_idx]
+    all_b = not all(n in tracked for n in ("calcn_r", "calcn_l"))
+    names = kin.body_names if all_b else tracked
+    foot_idx = tuple(names.index(n) for n in ("calcn_r", "calcn_l"))
+    probe_r = torch.tensor([[[0.0, -0.02, 0.0], [0.02, -0.02, 0.01], [-0.02, -0.02, -0.01], [0.0, -0.01, 0.01]],
+                            [[0.18, -0.02, 0.0], [0.20, -0.02, 0.01], [0.16, -0.02, -0.01], [0.19, -0.01, 0.01]]])
+    probe_l = probe_r * torch.tensor([1.0, 1.0, -1.0])
+    probes = torch.stack((probe_r, probe_l))
+    foot_kin = (kin, foot_idx, probes, all_b)
+
+    nq, nm = kin.num_q, geo.num_muscles
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        baseline = WorldModel(nq, nm, 4, hidden=(8,))
+        torch.manual_seed(0)
+        head = WorldModel(nq, nm, 4, hidden=(8,), contact_head=True, contact_hidden=(16,), foot_kin=foot_kin)
+
+    torch.testing.assert_close(head.net[0].weight[:, :-8], baseline.net[0].weight)
+    assert head.net[0].weight[:, -8:].count_nonzero() == 0
+    assert head.contact_net[-1].weight.count_nonzero() == 0
+    assert head.contact_net[-1].bias.count_nonzero() == 0
+
+    gen = torch.Generator().manual_seed(2)
+    body_s = _state(4, nq, gen)
+    act = torch.rand(4, nm, generator=gen)
+    touch = torch.rand(4, 4, generator=gen) * 200.0
+    S = body_s + (act, touch)
+    with torch.no_grad():
+        head.net[0].weight[0, -8:] = 1.0
+        head.net[-1].weight[0, 0] = 1.0
+        head.contact_net[-1].weight[:, 0] = 1.0
+    body1, t1, c1 = head.step(S, act, act, return_contact=True)
+    body2, t2 = head.step(S, act, act)
+    for a, b in zip(body1, body2, strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    torch.testing.assert_close(t1, t2, atol=0, rtol=0)
+    assert c1.shape == (4, 8) and head.contact(c1).shape == (4, 8)
+
+    grads = torch.autograd.grad(body1[0].square().sum(), list(head.contact_net.parameters()))
+    assert all(torch.isfinite(g).all() for g in grads)
+    assert any(g.abs().max() > 0 for g in grads)
+
+    # Mirror symmetry: swapping body, muscles, and touch swaps R/L features in contact_inputs
+    if mr.residuals["positions"] < 1e-4:
+        Sm = mr.body(body_s) + (mr.muscles(act), mr.touch(touch))
+        ci = head.contact_inputs(S, act, act)
+        cim = head.contact_inputs(Sm, mr.muscles(act), mr.muscles(act))
+        # clearances (0:2 vs 2:4), vel (4:8 vs 8:12), pitch (12 vs 13), recent touch (14 vs 15)
+        torch.testing.assert_close(cim[:, 0:2], ci[:, 2:4], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(cim[:, 4:8], ci[:, 8:12], atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(cim[:, 12], ci[:, 13], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(cim[:, 14], ci[:, 15], atol=1e-4, rtol=1e-4)
+
+
 def test_drift_is_the_semi_implicit_euler_position_update():
     """n substeps p += h v_k with v linear from v0 to vn give dt ((1 - W) v0 + W vn), W = (n + 1) / (2 n)."""
     gen = torch.Generator().manual_seed(1)

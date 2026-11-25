@@ -112,6 +112,19 @@ def _write_wrench(
     applied[world, body] = wrench[world]
 
 
+def _sole_probes(anchors: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Four lowest sole anchors spanning the masked region's x quartiles (shape (4, 3))."""
+    pts = anchors[mask]
+    edges = np.quantile(pts[:, 0], np.linspace(0.0, 1.0, 5))
+    out = []
+    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+        band = pts[(pts[:, 0] >= lo - 1.0e-6) & (pts[:, 0] <= hi + 1.0e-6)]
+        if len(band) == 0:
+            band = pts
+        out.append(band[int(np.argmin(band[:, 2]))])
+    return np.asarray(out, dtype=np.float32)
+
+
 class ShoeContact:
     def __init__(self, cfg: ShoeContactCfg, env, robot):
         try:
@@ -136,12 +149,17 @@ class ShoeContact:
         if terrain is None or terrain.terrain_type != "plane" or torch.any(env.scene.env_origins[:, 2] != 0):
             raise ValueError("Digital Shoe requires a flat ground plane at z=0")
         self.nworld = env.num_envs
+        self.dt = env.physics_dt
         self.root = robot.indexing.root_body_id
         self.feet = []
         self.reset_mask = torch.zeros(self.nworld, dtype=torch.bool, device=env.device)
         self.reset_mask_wp = wp.from_torch(self.reset_mask, dtype=wp.bool)
         self.touch = torch.zeros((self.nworld, 4), device=env.device)
+        self.impulse = torch.zeros((self.nworld, 2, 3), device=env.device)
+        self.heel_forefoot = torch.zeros((self.nworld, 4), device=env.device)
         self.applied_wrenches = wp.to_torch(self.sim.wp_data.xfrc_applied)
+        self._body_f, self._reaction, self._fore_mask = [], [], []
+        probes = []
         for side, path, offset, pitch in (
             ("r", right, cfg.right_offset_m, cfg.right_pitch_deg),
             ("l", left, cfg.left_offset_m, cfg.left_pitch_deg),
@@ -149,9 +167,14 @@ class ShoeContact:
             shoe = load_foot_shoe(path, side)
             body = int(robot.indexing.body_ids[robot.body_names.index(f"calcn_{side}")])
             geometry = shoe.column_bed
+            anchors = mounted_anchors(shoe, side, offset, pitch)
+            bonded = anchors[geometry.top_bonded]
+            x_split = float(0.5 * (bonded[:, 0].min() + bonded[:, 0].max()))
+            fore_mask = anchors[:, 0] >= x_split
+            probes.append(np.stack((_sole_probes(anchors, ~fore_mask), _sole_probes(anchors, fore_mask))))
             com_local = np.broadcast_to(self.sim.mj_model.body_ipos[body], (self.nworld, 3)).copy()
             bed = ColumnBed(
-                mounted_anchors(shoe, side, offset, pitch),
+                anchors,
                 geometry.rest_length_m,
                 geometry.area_m2,
                 geometry.neighbors,
@@ -170,6 +193,19 @@ class ShoeContact:
                 body_f=wp.zeros(self.nworld, dtype=wp.spatial_vector, device=device),
             )
             self.feet.append((body, bed, carrier, wp.to_torch(bed.bed.normal_force)))
+            self._body_f.append(wp.to_torch(carrier.body_f))
+            self._reaction.append(wp.to_torch(bed.bed.reaction).view(self.nworld, -1))
+            self._fore_mask.append(torch.as_tensor(fore_mask, dtype=torch.float32, device=env.device).unsqueeze(-1))
+        self.sole_probes = torch.as_tensor(np.stack(probes), dtype=torch.float32, device=env.device)
+
+    def begin_step(self) -> None:
+        self.impulse.zero_()
+
+    def heading_contact_targets(self, root_R: torch.Tensor) -> torch.Tensor:
+        """[R_Jx, R_Jz, L_Jx, L_Jz, R_heel, R_fore, L_heel, L_fore] in the pelvis heading frame."""
+        to_heading = yaw_mat(root_R).transpose(-1, -2)[:, None]
+        imp_h = mv3(to_heading, self.impulse)[..., ::2].flatten(1)
+        return torch.cat((imp_h, self.heel_forefoot), dim=-1)
 
     def apply(self, *, scoped: bool = False) -> None:
         m, d = self.sim.wp_model, self.sim.wp_data
@@ -203,6 +239,10 @@ class ShoeContact:
                 bed.apply(carrier)
                 wp.launch(_write_wrench, self.nworld, inputs=[body, carrier.body_f, d.xfrc_applied], device=device)
                 self.touch[:, 2 * i].copy_(normal)
+                self.impulse[:, i].add_(self._body_f[i][:, :3], alpha=self.dt)
+                fore = (self._reaction[i] @ self._fore_mask[i]).squeeze(-1)
+                self.heel_forefoot[:, 2 * i].copy_(normal - fore)
+                self.heel_forefoot[:, 2 * i + 1].copy_(fore)
 
     def reset(self, ids: torch.Tensor, *, masked: bool = False) -> None:
         if masked:
@@ -218,6 +258,8 @@ class ShoeContact:
                 bed.reset(self.reset_mask_wp)
                 self.applied_wrenches[:, body].masked_fill_(self.reset_mask[:, None], 0.0)
         self.touch.masked_fill_(self.reset_mask[:, None], 0.0)
+        self.impulse.masked_fill_(self.reset_mask[:, None, None], 0.0)
+        self.heel_forefoot.masked_fill_(self.reset_mask[:, None], 0.0)
 
 
 class WorldModelShoeContact:

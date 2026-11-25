@@ -10,7 +10,8 @@ import torch
 
 
 class ReplayBuffer:
-    def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str, *, shoe_state_dim: int = 0):
+    def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str, *,
+                 shoe_state_dim: int = 0, contact_target_dim: int = 0):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         f16 = torch.float16
         self.fields = {
@@ -27,6 +28,8 @@ class ReplayBuffer:
         }
         if shoe_state_dim:
             self.fields["shoe_state"] = ((shoe_state_dim,), torch.float32)
+        if contact_target_dim:
+            self.fields["contact"] = ((contact_target_dim,), torch.float32)
         self.data = {k: torch.zeros((T, N) + shape, dtype=dt, device=device) for k, (shape, dt) in self.fields.items()}
         self.ptr, self.size = 0, 0
         # cuda_graph (BlinkMimic): device copies of ptr and size, so that sampling captured in a CUDA graph follows the
@@ -114,9 +117,12 @@ class ReplayBuffer:
         t0 = self._randint(0, self._size() - k + 1, B)
         env = torch.randint(0, self.N, (B,), device=self.device)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
-        out = self._get(ages, env.unsqueeze(-1).expand_as(ages), ("s", "act", "a", "s1", "touch1", "done"))
+        keys = ("s", "act", "a", "s1", "touch1", "done") + (("contact",) if "contact" in self.fields else ())
+        out = self._get(ages, env.unsqueeze(-1).expand_as(ages), keys)
         if "shoe_state" in self.fields:
             out["shoe_state"] = self.data["shoe_state"][self._row(t0), env]
+        if "contact" in self.fields:
+            out["touch"] = self.data["touch"][self._row(t0), env]
         # transition j is valid if no episode ended at transitions 0..j-1
         d = out["done"].float()
         out["mask"] = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)

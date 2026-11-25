@@ -121,8 +121,10 @@ class WorldModel(nn.Module):
     physics substeps."""
 
     def __init__(self, nq: int, num_muscles: int, num_touch: int, hidden=(2048, 2048, 2048), structured: bool = False,
-                 dt: float = 0.01, substeps: int = 5, *, shoe_contact: bool = False):  # fmt: skip
+                 dt: float = 0.01, substeps: int = 5, *, shoe_contact: bool = False,
+                 contact_head: bool = False, contact_hidden=(256, 256), foot_kin: tuple | None = None):  # fmt: skip
         super().__init__()
+        assert not (shoe_contact and contact_head), "Choose either differentiable shoe_contact or learned contact_head"
         self.nq, self.num_touch = nq, num_touch
         self.structured, self.dt = structured, dt
         # weight of the new velocity in the position drift: n semi-implicit substeps with a linearly changing velocity
@@ -131,10 +133,11 @@ class WorldModel(nn.Module):
         self.in_dim = 1 + 6 + 3 + 3 + 2 * nq + 2 * num_muscles
         self.out_dim = 3 + 3 + 3 + 3 + 2 * nq
         self.net = mlp(self.in_dim, list(hidden), self.out_dim + num_touch, act=nn.SiLU, layer_norm=True)
-        if shoe_contact:
+        extra_in = 12 if shoe_contact else 8 if contact_head else 0
+        if extra_in:
             first = self.net[0]
-            first.weight = nn.Parameter(nn.functional.pad(first.weight.detach(), (0, 12)))
-            first.in_features += 12
+            first.weight = nn.Parameter(nn.functional.pad(first.weight.detach(), (0, extra_in)))
+            first.in_features += extra_in
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
         self.in_norm = RunningNorm(self.in_dim)
@@ -142,6 +145,37 @@ class WorldModel(nn.Module):
         # of the plain frame-local increments, the loss normalization (equal to out_norm unless structured)
         self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
         self.touch_norm = RunningNorm(num_touch)
+        self.contact_head = contact_head
+        if contact_head:
+            assert foot_kin is not None, "contact_head requires foot_kin=(kin, foot_idx, sole_probes, all_bodies)"
+            kin, foot_idx, sole_probes, all_bodies = foot_kin
+            self._foot_kin, self._foot_idx, self._foot_all = kin, tuple(int(i) for i in foot_idx), all_bodies
+            self.register_buffer("sole_probes", sole_probes.clone())
+            c_in_dim = 14 + 2 + 2 * num_muscles
+            self.contact_in_norm = RunningNorm(c_in_dim)
+            self.contact_norm = RunningNorm(8)
+            self.contact_net = mlp(c_in_dim, list(contact_hidden), 8, act=nn.SiLU, layer_norm=True)
+            nn.init.zeros_(self.contact_net[-1].weight)
+            nn.init.zeros_(self.contact_net[-1].bias)
+
+    def contact_inputs(self, S, act, act1, fk=None):
+        """Current heel/forefoot clearances and heading velocities, foot pitch, recent loading, and activations."""
+        P_b, R_b, V_b, W_b = self._foot_kin.forward(*S[:6], all_bodies=self._foot_all) if fk is None else fk
+        r, l = self._foot_idx
+        Pf, Rf, Vf, Wf = (torch.stack((X[:, r], X[:, l]), 1) for X in (P_b, R_b, V_b, W_b))
+        H_t = yaw_mat(S[1]).transpose(-1, -2)
+        off_w = mv3(Rf[:, :, None, None], self.sole_probes[None])
+        z_min, idx_min = (Pf[:, :, None, None, 2] + off_w[..., 2]).min(dim=-1)
+        off_min = off_w.gather(-2, idx_min[..., None, None].expand(*idx_min.shape, 1, 3)).squeeze(-2)
+        vel_w = Vf[:, :, None] + torch.cross(Wf[:, :, None], off_min, dim=-1)
+        vel_h = mv3(H_t[:, None, None], vel_w)[..., ::2]
+        pitch = mm3(H_t[:, None], Rf)[..., 2, 0]
+        recent = S[7][..., ::2]
+        return torch.cat((z_min.flatten(1), vel_h.flatten(1), pitch, recent, act, act1), dim=-1)
+
+    def contact(self, contact_n: torch.Tensor) -> torch.Tensor:
+        """Normalized contact-head prediction -> [R_Jx, R_Jz, L_Jx, L_Jz, R_heel, R_fore, L_heel, L_fore]."""
+        return contact_n * self.contact_norm.std() + self.contact_norm.mean
 
     def inputs(self, S, act, act1):
         return torch.cat((invariant_features(S), act, act1), -1)
@@ -197,16 +231,22 @@ class WorldModel(nn.Module):
             dp, dth, dq = dp + gp, dth + gth, dq + gq
         return (p + mv3(H, dp), mm3(R, so3_exp(dth)), v1, w1, q + dq, qd1)
 
-    def step(self, S, act, act1, wrench=None, *, residual=False):
-        """-> (body state of S_{t+1}, its normalized touch prediction)."""
+    def step(self, S, act, act1, wrench=None, *, residual=False, return_contact=False, fk=None):
+        """-> (body state of S_{t+1}, its normalized touch prediction[, normalized contact prediction])."""
         x = self.in_norm(self.inputs(S, act, act1))
+        contact_n = None
         if wrench is not None:
             x = torch.cat((x, wrench), dim=-1)
+        elif self.contact_head:
+            contact_n = run_mlp(self.contact_net, self.contact_in_norm(self.contact_inputs(S, act, act1, fk=fk)))
+            x = torch.cat((x, contact_n), dim=-1)
         y = run_mlp(self.net, x)
         d = y[..., : self.out_dim] * self.out_norm.std()
         if not residual:
             d = d + self.out_norm.mean
-        return self.integrate(S, d), y[..., self.out_dim :]
+        body = self.integrate(S, d)
+        touch_n = y[..., self.out_dim :]
+        return (body, touch_n, contact_n) if return_contact else (body, touch_n)
 
     def touch(self, touch_n: torch.Tensor) -> torch.Tensor:
         """Normalized touch prediction -> touch (non-negative)."""

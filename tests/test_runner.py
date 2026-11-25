@@ -19,3 +19,29 @@ def test_clip_row_grad_bounds_each_row_over_the_group():
     torch.testing.assert_close(norm, torch.tensor([1.0, 2 * 0.01 * 8**0.5, 1.0]))
     torch.testing.assert_close(a.grad[1], torch.full((4,), 0.01))  # unclipped row untouched
     assert len(stats) == 1 and abs(float(stats[0]) - 2 / 3) < 1e-6
+
+
+def test_replay_buffer_contact_head_windows_and_mirror_perm():
+    from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
+
+    buf = ReplayBuffer(T=8, N=2, body_dim=6, num_muscles=3, num_touch=4, device="cpu", contact_target_dim=8)
+    for t in range(6):
+        buf.add({
+            "s": torch.full((2, 6), float(t)),
+            "act": torch.full((2, 3), 0.1 * t),
+            "touch": torch.arange(4, dtype=torch.float32)[None].expand(2, 4) + 10.0 * t,
+            "a": torch.full((2, 3), 0.2 * t),
+            "s1": torch.full((2, 6), float(t + 1)),
+            "touch1": torch.zeros(2, 4),
+            "contact": torch.arange(8, dtype=torch.float32)[None].expand(2, 8) + 100.0 * t,
+            "r": torch.zeros(2),
+            "f": torch.full((2,), t, dtype=torch.long),
+            "ep_step": torch.full((2,), t, dtype=torch.long),
+            "done": torch.zeros(2, dtype=torch.bool),
+        })
+    w = buf.sample_windows(4, 3)
+    assert w["contact"].shape == (4, 3, 8) and w["touch"].shape == (4, 4)
+    torch.testing.assert_close(w["touch"][:, 0], (w["contact"][:, 0, 0] / 100.0) * 10.0)
+    c = torch.tensor([[[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]]])
+    mir = c.view(*c.shape[:-1], 2, 2, 2).flip(-2).flatten(-3)
+    torch.testing.assert_close(mir, torch.tensor([[[3.0, 4.0, 1.0, 2.0, 30.0, 40.0, 10.0, 20.0]]]))

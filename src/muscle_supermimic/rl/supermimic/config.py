@@ -49,6 +49,11 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     """Condition the world model on differentiable Digital Shoe wrenches, using one contact update per control step."""
     wm_shoe_impulse: bool = False
     """Apply differentiable Digital Shoe impulses to the articulated body and learn the remaining transition."""
+    wm_contact_head: bool = False
+    """Predict per-foot step impulse and final heel/forefoot loads with a small contact head and condition the world
+    model transition on them."""
+    contact_head_hidden: tuple[int, ...] = (256, 256)
+    contact_loss_weight: float = 1.0
 
     # policy and critic
     enc_hidden: tuple[int, ...] = (2048, 1024, 512, 256)

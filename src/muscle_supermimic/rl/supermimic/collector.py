@@ -81,6 +81,8 @@ class Collector:
         self.overlap = overlap
         assert not overlap or self.cuda, "overlap_collect needs a GPU"
         names = ("in_norm", "out_norm", "inc_norm", "touch_norm")
+        if c.wm_contact_head:
+            names += ("contact_in_norm", "contact_norm")
         self.pi = copy.deepcopy(r.pi) if overlap else r.pi
         self.norms = {k: copy.deepcopy(getattr(r.wm, k)) if overlap else getattr(r.wm, k) for k in names}
         if overlap:
@@ -144,6 +146,8 @@ class Collector:
             self.dep_left.copy_(left)
             a = torch.where(dep_use.unsqueeze(-1), excitation(y).to(a.dtype), a)
         self.ctrl[:, self.ctrl_ids] = a  # the muscle excitation action: excitation j is the ctrl of actuator j
+        if cmd.shoe_contact is not None:
+            cmd.shoe_contact.begin_step()
         for _ in range(u.cfg.decimation):
             if cmd.shoe_contact is not None:
                 cmd.shoe_contact.apply(scoped=True)
@@ -173,9 +177,14 @@ class Collector:
         cmd.ep_ret.add_(rew)
         cmd.f.add_(1)
 
+        wm, nm = r.wm, self.norms
+        if c.wm_contact_head:
+            contact = cmd.shoe_contact.heading_contact_targets(S[1])
+            extra["contact"] = contact
+            nm["contact_in_norm"].update(wm.contact_inputs(S, S[6], S1[6], fk=None if wm._foot_all else ctx.cache.get("fk")))
+            nm["contact_norm"].update(contact)
         r.buffer.add_device({"s": flatten_body(S), "act": S[6], "touch": S[7], "a": a, "s1": flatten_body(S1), "touch1": S1[7],
                              "r": rew, "f": f, "ep_step": ep_step, "done": done, **extra})  # fmt: skip
-        wm, nm = r.wm, self.norms
         nm["in_norm"].update(wm.inputs(S, S[6], S1[6]))
         nm["out_norm"].update(wm.targets(S, S1))
         nm["inc_norm"].update(WorldModel.increments(S, S1))
