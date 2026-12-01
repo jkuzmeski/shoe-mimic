@@ -48,3 +48,12 @@ def test_replay_buffer_contact_head_windows_and_mirror_perm():
     hf = c[..., 6:].view(*c.shape[:-1], 2, 2).flip(-2).flatten(-2)
     mir = torch.cat((imp.flatten(-2), hf), -1)
     torch.testing.assert_close(mir, torch.tensor([[[4.0, -5.0, 6.0, 1.0, -2.0, 3.0, 30.0, 40.0, 10.0, 20.0]]]))
+
+    # 16D force+moment impulse targets: force (1,-1,1) and moment (-1,1,-1)
+    c16 = torch.arange(1, 17, dtype=torch.float32).view(1, 1, 16)
+    w_sign = c16.new_tensor([1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    imp16 = (c16[..., :12].view(1, 1, 2, 6).flip(-2) * w_sign).flatten(-2)
+    hf16 = c16[..., 12:].view(1, 1, 2, 2).flip(-2).flatten(-2)
+    mir16 = torch.cat((imp16, hf16), -1)
+    expected16 = torch.tensor([[[7., -8., 9., -10., 11., -12., 1., -2., 3., -4., 5., -6., 15., 16., 13., 14.]]])
+    torch.testing.assert_close(mir16, expected16)

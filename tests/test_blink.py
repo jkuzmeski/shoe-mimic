@@ -367,3 +367,93 @@ def test_replay_samples_shoe_state_only_at_rollout_start():
     torch.testing.assert_close(windows["shoe_state"], windows["s"][:, 0, :1] + torch.tensor([1, 2]))
     torch.testing.assert_close(starts["shoe_state"], starts["s"][:, :1] + torch.tensor([1, 2]))
     assert "shoe_state" not in history
+
+
+def test_grf_curriculum_and_impedance_smoothing_buffer():
+    from types import SimpleNamespace
+
+    from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
+    from muscle_supermimic.rl.supermimic.config import SuperMimicRunnerCfg
+    from muscle_supermimic.rl.supermimic.runner import SuperMimicRunner
+
+    buf = ReplayBuffer(4, 2, body_dim=4, num_muscles=2, num_touch=1, device="cpu", imp_state_dim=6)
+    tr = {k: torch.zeros((buf.N,) + shape, dtype=dt) for k, (shape, dt) in buf.fields.items()}
+    for step in range(5):
+        tr["imp_state"][:] = float(step)
+        buf.add(tr)
+    starts, history = buf.sample_starts(8, 1)
+    assert starts["imp_state"].shape == (8, 6) and "imp_state" not in history
+
+    stub = SimpleNamespace(
+        cfg=SuperMimicRunnerCfg(grf_warmup_iters=10, grf_curriculum_iters=20, grf_init_scale=0.25),
+        reward_w0=torch.tensor([1.0, 2.0, 4.0]),
+        reward_w=torch.tensor([1.0, 2.0, 4.0]),
+        _grf_mask=torch.tensor([False, True, True]),
+        reward_scale=1.0,
+        collector=object(),
+    )
+    SuperMimicRunner.update_reward_curriculum(stub, 0)
+    torch.testing.assert_close(stub.reward_w, torch.tensor([1.0, 0.5, 1.0]))
+    SuperMimicRunner.update_reward_curriculum(stub, 20)
+    torch.testing.assert_close(stub.reward_w, torch.tensor([1.0, 1.25, 2.5]))
+    SuperMimicRunner.update_reward_curriculum(stub, 40)
+    torch.testing.assert_close(stub.reward_w, torch.tensor([1.0, 2.0, 4.0]))
+
+
+def test_wm_shoe_memory_offload_and_substep_checkpoint_parity():
+    from types import SimpleNamespace
+
+    import pytest
+
+    from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import WorldModelShoeContact
+
+    buf = ReplayBuffer(4, 2, body_dim=4, num_muscles=2, num_touch=1, device="cpu",
+                       shoe_state_dim=3, cpu_fields=("shoe_state",))
+    assert buf.data["shoe_state"].device.type == "cpu"
+    with pytest.raises(AssertionError, match="collect_graph"):
+        buf.use_device_ptr()
+    tr = {k: torch.zeros((buf.N,) + shape, dtype=dt) for k, (shape, dt) in buf.fields.items()}
+    for step in range(5):
+        tr["s"][:, 0] = float(step)
+        tr["shoe_state"][:] = float(step + 10)
+        buf.add(tr)
+    w = buf.sample_windows(8, 2)
+    s, _ = buf.sample_starts(8, 1)
+    torch.testing.assert_close(w["shoe_state"][:, 0], w["s"][:, 0, 0] + 10.0)
+    torch.testing.assert_close(s["shoe_state"][:, 0], s["s"][:, 0] + 10.0)
+
+    B, nq = 2, 3
+    dyn = SimpleNamespace(mobility=lambda R, q: torch.ones(B, 6 + nq, 12) * 0.05)
+
+    def make_wm(chunk: int):
+        obj = SimpleNamespace(
+            substeps=5, dt=0.002, ckpt_chunk=chunk, dynamics=dyn,
+            contact_step=lambda S, st: (
+                torch.cat((S[2][:, None, :].expand(-1, 2, 3) + st[..., :3], -S[5][:, None, :3].expand(-1, 2, 3)), -1),
+                st * 0.9 + 0.1 * S[0][:, None, :1].expand_as(st) + 0.05 * S[4][:, None, :1].expand_as(st),
+            ),
+        )
+        obj._advance_chunk = WorldModelShoeContact._advance_chunk.__get__(obj)
+        obj.advance_impulse = WorldModelShoeContact.advance_impulse.__get__(obj)
+        return obj
+
+    def run_case(chunk: int):
+        torch.manual_seed(0)
+        p = torch.randn(B, 3, requires_grad=True)
+        R = torch.eye(3).expand(B, 3, 3).clone().requires_grad_(True)
+        v = torch.randn(B, 3, requires_grad=True)
+        w0 = torch.randn(B, 3, requires_grad=True)
+        q = torch.randn(B, nq, requires_grad=True)
+        qd = torch.randn(B, nq, requires_grad=True)
+        free = tuple(x + 0.02 * torch.randn_like(x) for x in (p, R, v, w0, q, qd))
+        st0 = torch.randn(B, 2, 6, requires_grad=True)
+        out, st1, grf = make_wm(chunk).advance_impulse((p, R, v, w0, q, qd), free, st0, return_grf=True)
+        loss = sum(x.square().sum() for x in (*out, st1, grf))
+        loss.backward()
+        return (*out, st1, grf, p.grad, v.grad, q.grad, qd.grad, st0.grad)
+
+    ref = run_case(0)
+    chk = run_case(2)
+    for a, b in zip(ref, chk, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)

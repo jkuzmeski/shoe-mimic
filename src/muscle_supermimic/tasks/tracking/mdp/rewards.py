@@ -69,14 +69,17 @@ def mimic_rvel_lin(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> t
 
 @analytic(H.mimic_grf)
 def mimic_grf(
-    env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False
+    env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False,
+    flight_zero: bool = False,
 ) -> torch.Tensor:
-    return H.mimic_grf(*_ctx(env, command_name), scale_bw=scale_bw, wide_bw=wide_bw, step_avg=step_avg)
+    return H.mimic_grf(*_ctx(env, command_name), scale_bw=scale_bw, wide_bw=wide_bw, step_avg=step_avg, flight_zero=flight_zero)
 
 
 @analytic(H.mimic_grf_xy)
-def mimic_grf_xy(env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.25, wide_bw: float = 0.0) -> torch.Tensor:
-    return H.mimic_grf_xy(*_ctx(env, command_name), scale_bw=scale_bw, wide_bw=wide_bw)
+def mimic_grf_xy(
+    env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.25, wide_bw: float = 0.0, flight_zero: bool = False,
+) -> torch.Tensor:
+    return H.mimic_grf_xy(*_ctx(env, command_name), scale_bw=scale_bw, wide_bw=wide_bw, flight_zero=flight_zero)
 
 
 @analytic(H.muscle_effort)

@@ -61,3 +61,38 @@ def test_frame_helpers_of_the_error_metrics():
     G, t = rz(1.1) @ rx(-0.3), torch.tensor([1.0, -2.0, 0.5])
     assert torch.allclose(_in_frame(R, P), _in_frame(G @ R, P @ G.T + t), atol=1e-5)
     assert torch.allclose(_in_frame(_yaw(R), P), _in_frame(_yaw(rz(1.1) @ R), P @ rz(1.1).T + t), atol=1e-5)
+
+
+def test_grf_step_errors_and_metrics_handle_masks_and_pooling():
+    """GRF evaluation masks unmeasured foot-frames, excludes done worlds, and pools per-sample vs per-clip."""
+    import math
+    from types import SimpleNamespace
+    from muscle_supermimic.tasks.tracking.scripts.evaluate import _grf_metrics, _grf_step_errors
+
+    motion = SimpleNamespace(
+        grf_z_n=torch.tensor([[800.0, 0.0], [1000.0, 600.0]]),
+        grf_z_valid=torch.tensor([[True, False], [True, True]]),
+        grf_xy_n=torch.tensor([[[10.0, -5.0], [99.0, 99.0]], [[-20.0, 10.0], [30.0, -10.0]]]),
+    )
+    forces = torch.tensor([[[13.0, -5.0, 810.0], [50.0, 50.0, 1200.0]], [[-20.0, 14.0, 980.0], [26.0, -10.0, 620.0]]])
+    cmd = SimpleNamespace(
+        motion=motion,
+        f=torch.tensor([0, 1]),
+        shoe_contact=SimpleNamespace(step_force_xyz=lambda: forces),
+    )
+    g = _grf_step_errors(cmd)
+    # World 0: valid right only (err +10 N -> sq=100, fx err +3 -> sq=9, fy 0); left unmeasured (1200 N still counts in peak_fz).
+    assert float(g["n_grf"][0]) == 1.0
+    assert float(g["fz_sq"][0]) == pytest.approx(100.0)
+    assert float(g["fx_sq"][0]) == pytest.approx(9.0)
+    assert float(g["peak_fz"][0]) == pytest.approx(1200.0)
+    # World 1: both valid (fz err -20 and +20 -> sq=800, pred_sum=1600, ref_sum=1600, fx_sq=16, fy_sq=16).
+    assert float(g["n_grf"][1]) == 2.0
+    assert float(g["fz_sq"][1]) == pytest.approx(800.0)
+    out = _grf_metrics(g, ["clip_a", "clip_b"])
+    assert out["fz_rmse_n"] == pytest.approx(math.sqrt(900.0 / 3.0))
+    assert out["fz_rmse_n_clip"] == pytest.approx(0.5 * (10.0 + math.sqrt(400.0)))
+    assert out["fz_mean_err_n"] == pytest.approx(10.0 / 3.0)
+    assert out["peak_fz_n"] == pytest.approx(1200.0)
+    assert out["fx_rmse_n"] == pytest.approx(math.sqrt(25.0 / 3.0))
+    assert out["fy_rmse_n"] == pytest.approx(math.sqrt(16.0 / 3.0))

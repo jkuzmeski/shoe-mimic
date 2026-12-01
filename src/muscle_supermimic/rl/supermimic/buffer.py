@@ -11,7 +11,8 @@ import torch
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str, *,
-                 shoe_state_dim: int = 0, contact_target_dim: int = 0):  # fmt: skip
+                 shoe_state_dim: int = 0, contact_target_dim: int = 0, imp_state_dim: int = 0,
+                 cpu_fields: tuple[str, ...] = ()):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         f16 = torch.float16
         self.fields = {
@@ -30,7 +31,15 @@ class ReplayBuffer:
             self.fields["shoe_state"] = ((shoe_state_dim,), torch.float32)
         if contact_target_dim:
             self.fields["contact"] = ((contact_target_dim,), torch.float32)
-        self.data = {k: torch.zeros((T, N) + shape, dtype=dt, device=device) for k, (shape, dt) in self.fields.items()}
+        if imp_state_dim:
+            self.fields["imp_state"] = ((imp_state_dim,), torch.float32)
+        self.cpu_fields = frozenset(cpu_fields) & self.fields.keys()
+        pin = bool(self.cpu_fields) and str(device).startswith("cuda")
+        self.data = {
+            k: torch.zeros((T, N) + shape, dtype=dt, device="cpu" if k in self.cpu_fields else device,
+                           **({"pin_memory": True} if pin and k in self.cpu_fields else {}))
+            for k, (shape, dt) in self.fields.items()
+        }
         self.ptr, self.size = 0, 0
         # cuda_graph (BlinkMimic): device copies of ptr and size, so that sampling captured in a CUDA graph follows the
         # write head and the fill level (uniform draws scaled by them instead of randint with host bounds: the same
@@ -43,6 +52,7 @@ class ReplayBuffer:
         self.reserve = 0
 
     def use_device_ptr(self):
+        assert not self.cpu_fields, "collect_graph add_device requires all replay fields on the simulator device"
         self.ptr_t = torch.full((), self.ptr, dtype=torch.long, device=self.device)
         self.size_t = torch.full((), self.size, dtype=torch.long, device=self.device)
 
@@ -61,7 +71,10 @@ class ReplayBuffer:
 
     def add(self, tr: dict):
         for k in self.fields:
-            self.data[k][self.ptr] = tr[k]
+            if k in self.cpu_fields:
+                self.data[k][self.ptr].copy_(tr[k], non_blocking=False)
+            else:
+                self.data[k][self.ptr] = tr[k]
         self.ptr = (self.ptr + 1) % self.T
         self.size = min(self.size + 1, self.T)
         if self.ptr_t is not None:
@@ -98,9 +111,14 @@ class ReplayBuffer:
         ptr = self.sample_ptr_t if self.sample_ptr_t is not None else self.ptr_t if self.ptr_t is not None else self.ptr
         return (ptr - self._size() + age) % self.T
 
-    def _get(self, age: torch.Tensor, env: torch.Tensor, keys) -> dict:
+    def _get_field(self, k: str, age: torch.Tensor, env: torch.Tensor) -> torch.Tensor:
         rows = self._row(age)
-        out = {k: self.data[k][rows, env] for k in keys}
+        if k in self.cpu_fields:
+            return self.data[k][rows.cpu(), env.cpu()].to(self.device, non_blocking=True)
+        return self.data[k][rows, env]
+
+    def _get(self, age: torch.Tensor, env: torch.Tensor, keys) -> dict:
+        out = {k: self._get_field(k, age, env) for k in keys}
         for k in ("act", "a"):
             if k in out:
                 out[k] = out[k].float()
@@ -120,7 +138,7 @@ class ReplayBuffer:
         keys = ("s", "act", "a", "s1", "touch1", "done") + (("contact",) if "contact" in self.fields else ())
         out = self._get(ages, env.unsqueeze(-1).expand_as(ages), keys)
         if "shoe_state" in self.fields:
-            out["shoe_state"] = self.data["shoe_state"][self._row(t0), env]
+            out["shoe_state"] = self._get_field("shoe_state", t0, env)
         if "contact" in self.fields:
             out["touch"] = self.data["touch"][self._row(t0), env]
         # transition j is valid if no episode ended at transitions 0..j-1
@@ -135,7 +153,9 @@ class ReplayBuffer:
         keys = ("s", "act", "touch", "f", "ep_step")
         start = self._get(age, env, keys)
         if "shoe_state" in self.fields:
-            start["shoe_state"] = self.data["shoe_state"][self._row(age), env]
+            start["shoe_state"] = self._get_field("shoe_state", age, env)
+        if "imp_state" in self.fields:
+            start["imp_state"] = self.data["imp_state"][self._row(age), env]
         start["last_a"] = self._last_action(age, env)
         back = torch.arange(hist - 1, -1, -1, device=self.device)  # hist-1 ... 0
         back = torch.minimum(back.unsqueeze(0), start["ep_step"].long().unsqueeze(-1))  # stay inside the episode

@@ -49,11 +49,25 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     """Condition the world model on differentiable Digital Shoe wrenches, using one contact update per control step."""
     wm_shoe_impulse: bool = False
     """Apply differentiable Digital Shoe impulses to the articulated body and learn the remaining transition."""
+    wm_shoe_cpu: bool = False
+    """Store replay buffer ``shoe_state`` snapshots in pinned host RAM (requires ``collect_graph=False``)."""
+    wm_shoe_substeps: int = 0
+    """Substeps per control step inside ``wm_shoe_impulse`` (0: env decimation; smaller values save Warp tape VRAM)."""
+    wm_shoe_ckpt_chunk: int = 0
+    """If > 0, checkpoint every this many substeps inside ``advance_impulse`` to bound peak Warp tape memory."""
+    wm_shoe_diff_sweeps: int = 0
+    """If > 0, warm-start differentiable contact column ends with the tiled solver before running this many diff sweeps (0: all)."""
     wm_contact_head: bool = False
     """Predict per-foot step impulse and final heel/forefoot loads with a small contact head and condition the world
     model transition on them."""
     contact_head_hidden: tuple[int, ...] = (256, 256)
     contact_loss_weight: float = 1.0
+    wm_shoe_prior: bool = True
+    """Condition the learned contact head on analytical Digital Shoe footprint mechanics and supervise 6D (force + torque) foot impulses."""
+    wm_contact_residual: bool = True
+    """Predict residual contact impulses on top of the analytical Digital Shoe force/moment prior."""
+    wm_contact_drift: bool = True
+    """Apply exact articulated-body contact impulse drift M(q)^-1 J(q)^T J_imp inside the world model."""
 
     # policy and critic
     enc_hidden: tuple[int, ...] = (2048, 1024, 512, 256)
@@ -64,6 +78,20 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     """Initial policy output: every muscle at this excitation (sigmoid of the decoder's output bias)."""
     impedance_action: bool = False
     """Layer a differentiable per-joint impedance controller (delta_q, kp, kd) onto the Hill muscle solver."""
+    impedance_tau_act: float = 0.05
+    """First-order lag time constant [s] smoothing impedance parameters across steps (ImpedanceMimic: 50 ms; 0: off)."""
+    impedance_zeta: float = 0.9
+    """Nominal damping ratio prior in ``ImpedanceMuscleMapper``."""
+    impedance_tau_cap_frac: float = 0.12
+    """Minimum stiffness prior as a fraction of joint isometric torque capacity."""
+    impedance_act_aware: bool = True
+    """Solve impedance muscle allocation in step-mean activation bounds ``[a_min, a_max]`` instead of raw excitations."""
+    grf_warmup_iters: int = 0
+    """Hold ``mimic_grf*`` weights at ``grf_init_scale`` for this many iterations before annealing up."""
+    grf_curriculum_iters: int = 0
+    """Linearly ramp ``mimic_grf*`` reward weights from ``grf_init_scale`` to ``1.0`` over this many iterations (0: off)."""
+    grf_init_scale: float = 0.25
+    """Initial GRF reward multiplier during ``grf_curriculum_iters`` (ImpedanceMimic staged annealing)."""
     horizon: int = 32
     pi_batch: int = 4096
     gamma: float = 0.99

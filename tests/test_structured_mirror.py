@@ -112,6 +112,97 @@ def test_world_model_contact_head_conditions_and_mirror_equivalence(mirror):
         torch.testing.assert_close(cim[:, 18], ci[:, 19], atol=1e-4, rtol=1e-4)
 
 
+def test_world_model_contact_head_shoe_prior_physics_grads_and_mirror(mirror):
+    from digital_shoe.material import hyperfoam_pressure_numpy
+
+    mr, kin, geo = mirror
+    tracked = [kin.body_names[i] for i in kin.tracked_idx]
+    all_b = not all(n in tracked for n in ("calcn_r", "calcn_l"))
+    names = kin.body_names if all_b else tracked
+    foot_idx = tuple(names.index(n) for n in ("calcn_r", "calcn_l"))
+    probe_r = torch.tensor([[[0.0, -0.02, 0.0], [0.02, -0.02, 0.01], [-0.02, -0.02, -0.01], [0.0, -0.01, 0.01]],
+                            [[0.18, -0.02, 0.0], [0.20, -0.02, 0.01], [0.16, -0.02, -0.01], [0.19, -0.01, 0.01]]])
+    probe_l = probe_r * torch.tensor([1.0, 1.0, -1.0])
+    probes = torch.stack((probe_r, probe_l))
+    foot_kin = (kin, foot_idx, probes, all_b)
+
+    # Synthetic symmetric L/R 2-column shoe beds (mirrored in calcn local Z axis)
+    anc_r = torch.tensor([[-0.05, -0.05, -0.10], [0.15, -0.05, -0.10], [0.0, 0.0, 0.0]])
+    anc_l = anc_r * torch.tensor([1.0, 1.0, -1.0])
+    anchors = torch.stack((anc_r, anc_l))
+    rest = torch.full((2, 3), 0.02)
+    area = torch.tensor([[1e-3, 1e-3, 0.0], [1e-3, 1e-3, 0.0]])  # 3rd slot padded with area=0
+    fore = torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+    com = torch.tensor([[0.05, 0.0, 0.0], [0.05, 0.0, 0.0]])
+    ground_h = torch.zeros(2)
+    # (g_eq, alpha, g_eq2, alpha2, beta, 1-2nu, stretch_floor, onset_stretch, onset_pressure)
+    params = torch.tensor([[1.5e5, 8.0, 2.0e4, -0.5, 0.0, 1.0, 0.05, -1.0, 0.0]]).expand(2, 9).clone()
+    shoe_prior = (anchors, rest, area, fore, com, ground_h, params)
+
+    nq, nm = kin.num_q, geo.num_muscles
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        baseline = WorldModel(nq, nm, 4, hidden=(8,))
+        torch.manual_seed(0)
+        head = WorldModel(
+            nq, nm, 4, hidden=(8,), contact_head=True, contact_hidden=(16,), foot_kin=foot_kin, shoe_prior=shoe_prior
+        )
+
+    assert head.contact_dim == 16
+    torch.testing.assert_close(head.net[0].weight[:, :-16], baseline.net[0].weight)
+    assert head.net[0].weight[:, -16:].count_nonzero() == 0
+
+    # Analytic Hyperfoam prior matches digital_shoe.material.hyperfoam_pressure_numpy
+    Pf = torch.tensor([[[0.0, 0.0, 0.095], [0.0, 0.0, 0.12]]])  # only R penetrates by 5 mm -> strain=0.25
+    Rf = torch.eye(3).expand(1, 2, 3, 3).clone()
+    Vf = torch.zeros(1, 2, 3)
+    Wf = torch.zeros(1, 2, 3)
+    H_t = torch.eye(3).unsqueeze(0)
+    prior = head._shoe_prior_features(Pf, Rf, Vf, Wf, H_t)
+    assert prior.shape == (1, 28)
+    expected_p = float(hyperfoam_pressure_numpy(0.25, 1.5e5, 8.0, 2.0e4, -0.5, 0.0, 1.0, 0.05))
+    expected_fn = expected_p * 1e-3
+    torch.testing.assert_close(prior[0, 0], torch.tensor(2.0 * expected_fn / 1000.0), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(prior[0, 1], torch.tensor(expected_fn / 1000.0), atol=1e-5, rtol=1e-5)  # heel
+    torch.testing.assert_close(prior[0, 2], torch.tensor(expected_fn / 1000.0), atol=1e-5, rtol=1e-5)  # fore
+    torch.testing.assert_close(prior[0, 5], torch.tensor(1.0), atol=1e-5, rtol=1e-5)  # padded slot ignored in area_frac
+    torch.testing.assert_close(prior[0, 7:14], torch.zeros(7), atol=1e-6, rtol=1e-6)  # L is airborne
+
+    # Gradients flow back through body state (via shoe_prior) and contact_net
+    gen = torch.Generator().manual_seed(3)
+    body_s = _state(4, nq, gen)
+    # Place pelvis low enough that some feet hit ground
+    body_s = (body_s[0] * torch.tensor([1.0, 1.0, 0.1]), *body_s[1:])
+    act = torch.rand(4, nm, generator=gen)
+    touch = torch.rand(4, 4, generator=gen) * 200.0
+    S = body_s + (act, touch)
+    with torch.no_grad():
+        head.net[0].weight[0, -16:] = 1.0
+        head.net[-1].weight[0, 0] = 1.0
+        head.contact_net[-1].weight[:, 0] = 1.0
+        head.contact_net[0].weight[:, :20 + 28] = 0.1
+    S_req = (S[0].detach().requires_grad_(True), *S[1:])
+    body1, _, c1 = head.step(S_req, act, act, return_contact=True)
+    assert c1.shape == (4, 16)
+    fxyz = head.contact_force_xyz(S_req, c1)
+    assert fxyz.shape == (4, 2, 3)
+    grads = torch.autograd.grad(
+        body1[0].square().sum() + fxyz.square().sum(), [S_req[0], *head.contact_net.parameters()]
+    )
+    assert all(torch.isfinite(g).all() for g in grads)
+    assert all(g.abs().max() > 0 for g in grads[:2])
+
+    # Mirror symmetry over the 28 shoe-prior features: Fz/F_heel/F_fore/My_h/area/strain swap R<->L, Mx_h flips sign
+    if mr.residuals["positions"] < 1e-4:
+        Sm = mr.body(body_s) + (mr.muscles(act), mr.touch(touch))
+        ci = head.contact_inputs(S, act, act)
+        cim = head.contact_inputs(Sm, mr.muscles(act), mr.muscles(act))
+        sp = ci[:, 20 : 20 + 28].view(4, 2, 2, 7)
+        spm = cim[:, 20 : 20 + 28].view(4, 2, 2, 7)
+        sign = torch.tensor([1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0])
+        torch.testing.assert_close(spm, sp.flip(-2) * sign, atol=1e-3, rtol=1e-3)
+
+
 def test_drift_is_the_semi_implicit_euler_position_update():
     """n substeps p += h v_k with v linear from v0 to vn give dt ((1 - W) v0 + W vn), W = (n + 1) / (2 n)."""
     gen = torch.Generator().manual_seed(1)
@@ -203,3 +294,104 @@ def test_mirror_maps_are_symmetric_involutions(mirror):
         q[names.index(name)] += 0.3
         qm = mr.joints(q)
         assert torch.isclose(qm[names.index(partner_name(name))] - q0[names.index(partner_name(name))], torch.tensor(sign * 0.3)), name
+
+
+def test_world_model_contact_residual_and_mobility_drift(mirror):
+    from muscle_supermimic.tasks.tracking.mdp.kinematics import ShoeImpulseDynamics
+
+    mr, kin, geo = mirror
+    tracked = [kin.body_names[i] for i in kin.tracked_idx]
+    all_b = not all(n in tracked for n in ("calcn_r", "calcn_l"))
+    names = kin.body_names if all_b else tracked
+    foot_idx = tuple(names.index(n) for n in ("calcn_r", "calcn_l"))
+    probe_r = torch.tensor([[[0.0, -0.05, -0.10], [0.02, -0.05, -0.10], [-0.02, -0.05, -0.10], [0.0, -0.04, -0.10]],
+                            [[0.18, -0.05, -0.10], [0.20, -0.05, -0.10], [0.16, -0.05, -0.10], [0.19, -0.04, -0.10]]])
+    probes = torch.stack((probe_r, probe_r * torch.tensor([1.0, 1.0, -1.0])))
+    anc_r = torch.tensor([[-0.05, -0.05, -0.10], [0.15, -0.05, -0.10]])
+    shoe_prior = (
+        torch.stack((anc_r, anc_r * torch.tensor([1.0, 1.0, -1.0]))),
+        torch.full((2, 2), 0.02),
+        torch.full((2, 2), 1e-3),
+        torch.tensor([[0.0, 1.0], [0.0, 1.0]]),
+        torch.zeros(2, 3),
+        torch.zeros(2),
+        torch.tensor([[1.5e5, 8.0, 2.0e4, -0.5, 0.0, 1.0, 0.05, -1.0, 0.0]]).expand(2, 9).clone(),
+    )
+    dyn = ShoeImpulseDynamics(kin.info.m, "cpu")
+    nq, nm = kin.num_q, geo.num_muscles
+    wm = WorldModel(
+        nq, nm, 4, hidden=(8,), structured=True, dt=0.01, substeps=5,
+        contact_head=True, contact_hidden=(16,), foot_kin=(kin, foot_idx, probes, all_b),
+        shoe_prior=shoe_prior, contact_residual=True, contact_dyn=dyn,
+    )
+    assert wm.contact_residual and wm.has_contact_drift
+
+    gen = torch.Generator().manual_seed(5)
+    S = _state(4, nq, gen)
+    S1 = _state(4, nq, gen)
+    imp_h = torch.randn(4, 12, generator=gen) * 5.0
+    t = wm.targets(S, S1, contact_impulse_h=imp_h)
+    S1_hat = wm.integrate(S, t, contact_impulse_h=imp_h)
+    for a, b in zip(S1_hat, S1, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
+
+    # Zero-init contact_net: physical contact output equals analytical prior (+ residual mean) and drives drift
+    act = torch.rand(4, nm, generator=gen)
+    touch = torch.zeros(4, 4)
+    S_hit = ((S[0] * torch.tensor([1.0, 1.0, 0.01])).detach().requires_grad_(True), *S[1:], act, touch)
+    body1, _, c_phys = wm.step(S_hit, act, act, return_contact=True)
+    _, prior_16 = wm.contact_inputs_and_prior(S_hit, act, act)
+    torch.testing.assert_close(c_phys, prior_16, atol=1e-5, rtol=1e-5)
+    with torch.no_grad():
+        wm.net[0].weight[0, -16:] = 0.5
+        wm.contact_net[-1].weight[:, 0] = 0.2
+    body2, _, c2 = wm.step(S_hit, act, act, return_contact=True)
+    fxyz = wm.contact_force_xyz(S_hit, c2)
+    grads = torch.autograd.grad(body2[2].square().sum() + fxyz.square().sum(), [S_hit[0], *wm.contact_net.parameters()])
+    assert all(torch.isfinite(g).all() for g in grads)
+    assert all(g.abs().max() > 0 for g in grads[:2])
+
+
+def test_shoe_prior_warp_matches_torch_and_gradients():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Warp shoe_prior test")
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import shoe_prior_warp
+
+    torch.manual_seed(7)
+    B, C = 8, 12
+    Pf_cpu = 0.01 * torch.randn(B, 2, 3) - torch.tensor([0.0, 0.0, 0.008])
+    Rf_cpu = quat_to_mat(torch.randn(B, 2, 4))
+    Vf_cpu = torch.randn(B, 2, 3)
+    Wf_cpu = torch.randn(B, 2, 3)
+    Ht_cpu = quat_to_mat(torch.randn(B, 4))
+    anc = torch.randn(2, C, 3) * 0.04
+    rest = torch.full((2, C), 0.02)
+    area = torch.full((2, C), 2e-4)
+    area[:, -2:] = 0.0  # test padded slots
+    fore = (anc[..., 0] >= 0.0).float()
+    com = torch.tensor([[0.03, 0.0, 0.01], [0.03, 0.0, 0.01]])
+    gh = torch.zeros(2)
+    params = torch.tensor([[1.8e5, 12.0, 1.5e4, -0.6, 0.0, 1.0, 0.05, -1.0, 0.0]]).expand(2, 9).clone()
+    tot_a = area.sum(-1)
+
+    wm_cpu = WorldModel(
+        2, 1, 4, hidden=(8,), dt=0.01, contact_head=True,
+        foot_kin=(None, (0, 1), torch.zeros(2, 2, 4, 3), True),
+        shoe_prior=(anc, rest, area, fore, com, gh, params),
+    )
+    ins_cpu = [x.clone().requires_grad_(True) for x in (Pf_cpu, Rf_cpu, Vf_cpu, Wf_cpu, Ht_cpu)]
+    out_cpu = wm_cpu._shoe_prior_grid(*ins_cpu)
+    w_loss = torch.randn_like(out_cpu)
+    g_cpu = torch.autograd.grad((out_cpu * w_loss).sum(), ins_cpu)
+
+    dev = "cuda:0"
+    ins_gpu = [x.to(dev).clone().requires_grad_(True) for x in (Pf_cpu, Rf_cpu, Vf_cpu, Wf_cpu, Ht_cpu)]
+    out_gpu = shoe_prior_warp(
+        *ins_gpu, anc.to(dev), rest.to(dev), area.to(dev), fore.to(dev),
+        com.to(dev), gh.to(dev), params.to(dev), tot_a.to(dev), 0.005, wm_cpu._solid_modulus_pa,
+    )
+    g_gpu = torch.autograd.grad((out_gpu * w_loss.to(dev)).sum(), ins_gpu)
+
+    torch.testing.assert_close(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-3)
+    for gg, gc in zip(g_gpu, g_cpu, strict=True):
+        torch.testing.assert_close(gg.cpu(), gc, atol=1e-3, rtol=1e-3)

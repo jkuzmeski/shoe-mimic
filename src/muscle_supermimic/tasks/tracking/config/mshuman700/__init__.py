@@ -78,10 +78,10 @@ register_mjlab_task(
 
 _shod_3d_speed_env = deepcopy(_shod_speed_env)
 _shod_3d_speed_env.rewards["mimic_grf"] = RewardTermCfg(
-    func=mimic_grf, weight=0.5, params={**CMD, "scale_bw": 0.5, "wide_bw": 0.0, "step_avg": False}
+    func=mimic_grf, weight=0.5, params={**CMD, "scale_bw": 0.5, "wide_bw": 0.0, "step_avg": False, "flight_zero": False}
 )
 _shod_3d_speed_env.rewards["mimic_grf_xy"] = RewardTermCfg(
-    func=mimic_grf_xy, weight=0.5, params={**CMD, "scale_bw": 0.25, "wide_bw": 0.0}
+    func=mimic_grf_xy, weight=0.5, params={**CMD, "scale_bw": 0.25, "wide_bw": 0.0, "flight_zero": False}
 )
 _shod_3d_speed_env.rewards["muscle_effort"] = RewardTermCfg(func=muscle_effort, weight=0.0, params={**CMD, "w_exp": 2.0})
 register_mjlab_task(

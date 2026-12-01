@@ -358,4 +358,57 @@ def test_impedance_muscle_mapper_differentiable_and_directional():
     # Gradients flow back cleanly to both policy parameters theta and joint state q.
     (u.square().sum()).backward()
     assert bool(torch.isfinite(theta.grad).all() and theta.grad.abs().sum() > 0)
+
+
+def test_impedance_muscle_mapper_act_aware_and_smoothed():
+    import torch
+
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.tasks.tracking.mdp.impedance import ImpedanceMuscleMapper
+    from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
+    from muscle_supermimic.tasks.tracking.mdp.muscle import MuscleActivation
+    from muscle_supermimic.tasks.tracking.mdp.muscle_geometry import MuscleGeometry
+
+    scale = SubjectScale(mass_kg=66.5, pelvis_width_scale=1.24, femur_scale=(0.94, 0.95), tibia_scale=(0.96, 0.93))
+    m = compiled_model(locomotion=True, digital_shoes=True, subject_scale=scale)
+    info = ModelInfo(m)
+    kin = SkeletonKinematics(("pelvis",), "cpu", m)
+    geo = MuscleGeometry(m, "cpu")
+    muscle = MuscleActivation(m, substeps=20, dt=0.0005, device="cpu")
+    ref_q = torch.zeros(4, kin.num_q)
+    ref_qd = torch.zeros(4, kin.num_q)
+    mapper_raw = ImpedanceMuscleMapper(m, kin, geo, ref_q, step_dt=0.01, device="cpu", ref_qd=ref_qd, tau_act=0.05)
+    mapper_act = ImpedanceMuscleMapper(
+        m, kin, geo, ref_q, step_dt=0.01, device="cpu", ref_qd=ref_qd, muscle=muscle, tau_act=0.05
+    )
+
+    ankle_r = info.indep_names.index("ankle_angle_r")
+    q = torch.zeros(1, kin.num_q)
+    qd = torch.zeros_like(q)
+    L, Ld, J_L = geo.length_moment_arms(q, qd)
+    f_act, f_pass = geo.hill_gains(L, Ld)
+    R = -J_L.transpose(-1, -2)
+    # Pre-activate right ankle dorsiflexors so deactivation lag leaves residual +tau unless plantarflexors compensate.
+    act0 = torch.zeros(1, m.nu)
+    act0[0, R[0, ankle_r] > 1e-2] = 0.8
+
+    theta = torch.zeros(1, 3 * kin.num_q, requires_grad=True)
+    prev_theta = torch.zeros_like(theta)
+    q = q.clone().requires_grad_(True)
+    S = (None, None, None, None, q, qd, act0)
+    f1 = torch.zeros(1, dtype=torch.long)
+
+    filt = mapper_act.filter_theta(theta, prev_theta)
+    torch.testing.assert_close(filt, theta * (0.01 / 0.06))
+
+    u_raw = mapper_raw(S, f1, theta)
+    u_act = mapper_act(S, f1, theta)
+    _, mean_raw = muscle.step(act0, u_raw)
+    _, mean_act = muscle.step(act0, u_act)
+    tau_raw = torch.matmul(R, (f_act * mean_raw + f_pass).unsqueeze(-1)).squeeze(-1).detach()
+    tau_act = torch.matmul(R, (f_act * mean_act + f_pass).unsqueeze(-1)).squeeze(-1).detach()
+    # At neutral theta=0, q=0, qd=0, tau_des=0: activation-aware mapping counters residual antagonist torque better.
+    assert abs(float(tau_act[0, ankle_r])) < abs(float(tau_raw[0, ankle_r])) * 0.5
+    u_act.square().sum().backward()
+    assert bool(torch.isfinite(theta.grad).all() and theta.grad.abs().sum() > 0)
     assert bool(torch.isfinite(q.grad).all() and q.grad.abs().sum() > 0)

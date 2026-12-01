@@ -48,7 +48,7 @@ import torch
 from tensordict import TensorDict
 
 from muscle_supermimic.assets.robots.mshuman700 import SUBJECT_SCALE_ENV, SubjectScale
-from muscle_supermimic.tasks.tracking.mdp.motion import motion_files
+from muscle_supermimic.tasks.tracking.mdp.motion import load_force_targets, motion_files
 from muscle_supermimic.utils.rotations import mat_to_quat
 
 
@@ -98,7 +98,24 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
     cfg.auto_reset = False
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=device))
     runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device=device)
+    _attach_grf_targets(runner.cmd, motion_path)
     return env, runner
+
+
+def _attach_grf_targets(cmd, motion_path: str) -> None:
+    """Attach reference GRF arrays onto ``cmd.motion`` for evaluation when shoe clips supply them."""
+    if cmd.shoe_contact is None or cmd.motion.grf_z_n is not None:
+        return
+    files = motion_files(motion_path)
+    has_xy = True
+    for path in files:
+        with np.load(path, allow_pickle=False) as archive:
+            keys = set(archive.files)
+        if not {"grf_z_n", "grf_z_valid"} <= keys:
+            return
+        has_xy &= "grf_xyz_n" in keys
+    m = cmd.motion
+    m.grf_z_n, m.grf_z_valid, m.grf_xy_n = load_force_targets(files, m.dt, str(m.device), require_xy=has_xy)
 
 
 def _yaw(R: torch.Tensor) -> torch.Tensor:
@@ -157,7 +174,70 @@ METRICS = {  # name: (the per-state error it averages, the transform of that ave
 CSV_HEAD = "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed"
 
 
-def _metrics(acc: dict, n: torch.Tensor, names) -> dict:
+def _grf_step_errors(cmd) -> dict[str, torch.Tensor] | None:
+    """Per world, step-averaged GRF sums, valid stance sample counts, and step peak vertical load."""
+    m = cmd.motion
+    if cmd.shoe_contact is None or m.grf_z_n is None or m.grf_z_valid is None:
+        return None
+    f = cmd.f
+    pred = cmd.shoe_contact.step_force_xyz()
+    measured = m.grf_z_valid[f]
+    mask = measured.float()
+    ref_z = m.grf_z_n[f]
+    fz = pred[..., 2]
+    out = {
+        "fz_sq": (torch.where(measured, fz - ref_z, 0.0) ** 2).sum(-1),
+        "fz_pred": (fz * mask).sum(-1),
+        "fz_ref": (ref_z * mask).sum(-1),
+        "n_grf": mask.sum(-1),
+        "peak_fz": fz.amax(-1),
+    }
+    if m.grf_xy_n is not None:
+        diff_xy = torch.where(measured.unsqueeze(-1), pred[..., :2] - m.grf_xy_n[f], 0.0)
+        out["fx_sq"] = (diff_xy[..., 0] ** 2).sum(-1)
+        out["fy_sq"] = (diff_xy[..., 1] ** 2).sum(-1)
+    return out
+
+
+def _accumulate_step(acc: dict | None, n_ok: torch.Tensor, grf_acc: dict | None, cmd, ok: torch.Tensor):
+    errs = _track_errors(cmd)
+    acc = {k: e * ok if acc is None else acc[k] + e * ok for k, e in errs.items()}
+    n_ok += ok
+    grf = _grf_step_errors(cmd)
+    if grf is not None:
+        if grf_acc is None:
+            grf_acc = {k: (torch.where(ok.bool(), v, 0.0) if k == "peak_fz" else v * ok) for k, v in grf.items()}
+        else:
+            for k, v in grf.items():
+                grf_acc[k] = torch.maximum(grf_acc[k], torch.where(ok.bool(), v, 0.0)) if k == "peak_fz" else grf_acc[k] + v * ok
+    return acc, n_ok, grf_acc
+
+
+def _grf_metrics(grf_acc: dict | None, names) -> dict:
+    if grf_acc is None:
+        return {}
+    g = {k: v.double().cpu() for k, v in grf_acc.items()}
+    n = g["n_grf"]
+    counted = (n > 0).nonzero().flatten().tolist()
+    specs = {
+        "fz_rmse_n": (lambda idx: math.sqrt(float(g["fz_sq"][idx].sum() / n[idx].sum().clamp(min=1)))),
+        "fz_mean_err_n": (lambda idx: float((g["fz_pred"][idx] - g["fz_ref"][idx]).sum() / n[idx].sum().clamp(min=1))),
+        "peak_fz_n": (lambda idx: float(g["peak_fz"][idx].max())),
+    }
+    if "fx_sq" in g:
+        specs["fx_rmse_n"] = lambda idx: math.sqrt(float(g["fx_sq"][idx].sum() / n[idx].sum().clamp(min=1)))
+        specs["fy_rmse_n"] = lambda idx: math.sqrt(float(g["fy_sq"][idx].sum() / n[idx].sum().clamp(min=1)))
+    out, per = {}, {names[i]: {} for i in counted}
+    for key, fn in specs.items():
+        out[key] = fn(slice(None)) if counted else float("nan")
+        vals = [fn(i) for i in counted]
+        out[key + "_clip"] = sum(vals) / len(vals) if vals else float("nan")
+        for i, v in zip(counted, vals):
+            per[names[i]][key] = round(v, 5)
+    return {**out, "_grf_per_clip": per}
+
+
+def _metrics(acc: dict, n: torch.Tensor, names, grf_acc: dict | None = None) -> dict:
     """``METRICS`` pooled over the counted states, per clip first (``_clip``), and each clip's (``per_clip_err``)."""
     acc, n = {k: v.double().cpu() for k, v in acc.items()}, n.double().cpu()
     counted = (n > 0).nonzero().flatten().tolist()
@@ -168,7 +248,10 @@ def _metrics(acc: dict, n: torch.Tensor, names) -> dict:
         out[name + "_clip"] = sum(vals) / len(vals) if vals else float("nan")
         for i, v in zip(counted, vals):
             per[names[i]][name] = round(v, 5)
-    return {**out, "per_clip_err": per}
+    grf_out = _grf_metrics(grf_acc, names)
+    for clip_name, vals in grf_out.pop("_grf_per_clip", {}).items():
+        per.setdefault(clip_name, {}).update(vals)
+    return {**out, **grf_out, "per_clip_err": per}
 
 
 @torch.no_grad()
@@ -186,7 +269,7 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
     traj = {"qpos": [], "f": [], "alive": [], "act": []}
     if record and cmd.shoe_contact is not None:
         traj["sim_grf_z_n"] = []  # right, left; frames match the recorded poses
-    acc, n_ok = None, torch.zeros(C, device=u.device)
+    acc, n_ok, grf_acc = None, torch.zeros(C, device=u.device), None
     while not bool(done_eval.all()):
         alive = ~done_eval
         if record:
@@ -203,16 +286,14 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
         obs, rew, dones, _ = env.step(a)
         ret += torch.where(alive, rew, 0.0)
         ok = (alive & ~dones.bool()).float()  # states reached without a termination (the error metrics' frames)
-        errs = _track_errors(cmd)
-        acc = {k: e * ok if acc is None else acc[k] + e * ok for k, e in errs.items()}
-        n_ok += ok
+        acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
         failed |= u.reset_terminated & alive
         done_eval |= dones.bool()
         reset_ids = dones.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_ids) > 0:  # finished clips restart but no longer count
             obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[C])
     norm = ret / ((m.clip_len - 1).float() * cmd.max_step_reward)
-    errs = _metrics(acc, n_ok, m.names)
+    errs = _metrics(acc, n_ok, m.names, grf_acc)
     res = {
         "norm_return": norm.mean().item(),
         "norm_return_framew": (ret.sum() / ((m.clip_len - 1).sum() * cmd.max_step_reward)).item(),
@@ -245,8 +326,9 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
     ret = torch.zeros(N, device=u.device)
     done_eval = torch.zeros(N, dtype=torch.bool, device=u.device)
     failed = torch.zeros_like(done_eval)
-    acc, n_ok = None, torch.zeros(N, device=u.device)
+    acc, n_ok, grf_acc = None, torch.zeros(N, device=u.device), None
     needs_state = any(p.raw_output for p in pols)
+    imp_states = [torch.zeros(C, runner.imp_state_dim, device=u.device) for _ in pols] if runner.imp_state_dim else None
     while not bool(done_eval.all()):
         alive = ~done_eval
         S = cmd.read_state() if needs_state else ()
@@ -254,25 +336,35 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
         for k, policy in enumerate(pols):
             worlds = slice(k * C, (k + 1) * C)
             state = tuple(value[worlds] for value in S) if policy.raw_output else None
-            actions.append(runner.map_action(policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds]))
+            if imp_states is not None and policy.raw_output:
+                act_k, imp_states[k] = runner.map_action(
+                    policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds],
+                    imp_state=imp_states[k], return_imp_state=True,
+                )
+            else:
+                act_k = runner.map_action(policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds])
+            actions.append(act_k)
         a = torch.cat(actions)
         if action_noise > 0:
             a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
         obs, rew, dones, _ = env.step(a)
         ret += torch.where(alive, rew, 0.0)
         ok = (alive & ~dones.bool()).float()
-        errs = _track_errors(cmd)
-        acc = {k: e * ok if acc is None else acc[k] + e * ok for k, e in errs.items()}
-        n_ok += ok
+        acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
         failed |= u.reset_terminated & alive
         done_eval |= dones.bool()
         reset_ids = dones.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_ids) > 0:  # finished clips restart but no longer count
+            if imp_states is not None:
+                done_mat = dones.bool().view(K, C)
+                for k in range(K):
+                    imp_states[k].masked_fill_(done_mat[k].unsqueeze(-1), 0.0)
             obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[N])
     out = []
     for k in range(len(policies)):
         rk, fk = ret[k * C:(k + 1) * C], failed[k * C:(k + 1) * C]
-        errs = _metrics({key: a_[k * C:(k + 1) * C] for key, a_ in acc.items()}, n_ok[k * C:(k + 1) * C], m.names)
+        gk = {key: val[k * C:(k + 1) * C] for key, val in grf_acc.items()} if grf_acc is not None else None
+        errs = _metrics({key: a_[k * C:(k + 1) * C] for key, a_ in acc.items()}, n_ok[k * C:(k + 1) * C], m.names, gk)
         norm = rk / ((m.clip_len - 1).float() * cmd.max_step_reward)
         out.append({
             "norm_return": norm.mean().item(),
@@ -330,7 +422,12 @@ def main():
         done = {int(line.split(",")[0]) for line in lines[1:]}
         err_cols = lines[0].split(",")[len(CSV_HEAD.split(",")):]
     else:
-        err_cols = [*METRICS, *(k + "_clip" for k in METRICS)]
+        metric_keys = [*METRICS]
+        if runner.cmd.shoe_contact is not None and runner.cmd.motion.grf_z_n is not None:
+            metric_keys.extend(("fz_rmse_n", "fz_mean_err_n", "peak_fz_n"))
+            if runner.cmd.motion.grf_xy_n is not None:
+                metric_keys.extend(("fx_rmse_n", "fy_rmse_n"))
+        err_cols = [*metric_keys, *(k + "_clip" for k in metric_keys)]
         open(out_csv, "w").write(",".join([CSV_HEAD, *err_cols]) + "\n")
     pending = []  # (iteration, path, checkpoint dict, policy): evaluated K at a time
 
@@ -346,9 +443,10 @@ def main():
                     + "\n")  # fmt: skip
             open(out_csv, "a").write(line)
             json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)
+            grf_msg = f", Fz RMSE {res['fz_rmse_n']:.1f} N (peak {res['peak_fz_n']:.0f} N)" if "fz_rmse_n" in res else ""
             print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, "
                   f"failed {res['n_failed']}/{C}, joint RMSE {res['joint_rmse_deg']:.2f} deg (MAE {res['joint_mae_deg']:.2f}), body RMSE {res['body_rmse_cm']:.2f} cm, "
-                  f"MPJPE {res['mpjpe_mm']:.1f} mm (global {res['g_mpjpe_mm']:.1f}) "
+                  f"MPJPE {res['mpjpe_mm']:.1f} mm (global {res['g_mpjpe_mm']:.1f}){grf_msg} "
                   f"({(time.time() - t0) / len(pending):.0f}s, {len(pending)} at once)", flush=True)  # fmt: skip
             done.add(it)
         pending.clear()

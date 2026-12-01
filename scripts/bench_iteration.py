@@ -44,10 +44,22 @@ def main():
     ap.add_argument("--env-set", nargs="*", default=[], metavar="KEY=VALUE", help="motion command cfg overrides, e.g. bin_fix=true")
     ap.add_argument("--sim-set", nargs="*", default=[], metavar="KEY=VALUE", help="MuJoCo solver cfg overrides, e.g. iterations=50")
     ap.add_argument("--decimation", type=int, default=None, help="physics substeps per control step (task: 5, i.e. 100 Hz; 10: 50 Hz)")
+    ap.add_argument("--shoe-calibration", default=None, help="summary.json with Digital Shoe mounts & subject_scale")
     ap.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--profile", type=int, default=0,
                     help="after the timing, profile this many more iterations (best without CUDA graphs) and print the top CUDA kernels")
     args = ap.parse_args()
+
+    import json
+    from pathlib import Path
+
+    if args.shoe_calibration:
+        cal = json.loads(Path(args.shoe_calibration).read_text(encoding="utf-8"))
+        from muscle_supermimic.tasks.tracking.scripts.evaluate import _apply_subject_scale_env
+
+        _apply_subject_scale_env(cal.get("subject_scale"))
+    else:
+        cal = None
 
     import mjlab.tasks  # noqa: F401  (registers the tasks, ours included via the entry point)
     from mjlab.envs import ManagerBasedRlEnv
@@ -59,12 +71,39 @@ def main():
     cfg = load_env_cfg(args.task)
     cmd_cfg = cfg.commands["motion"]
     cmd_cfg.motion_file = args.motion_file
+    if cal is not None and cmd_cfg.shoes is not None:
+        mount = cal["shoe_mount"]
+        for side in ("right", "left"):
+            for key in ("artifact", "pitch_deg", "offset_m"):
+                attr = f"{side}_{key}"
+                val = mount[attr]
+                setattr(cmd_cfg.shoes, attr, tuple(val) if key == "offset_m" else val)
+            for axis in ("roll", "yaw"):
+                attr = f"{side}_{axis}_deg"
+                setattr(cmd_cfg.shoes, attr, float(mount.get(attr, 0.0)))
+        for key in ("friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s"):
+            if key in mount and mount[key] is not None:
+                setattr(cmd_cfg.shoes, key, float(mount[key]))
     for kv in args.env_set:
         k, v = kv.split("=", 1)
-        setattr(cmd_cfg, k, parse_override(getattr(cmd_cfg, k), v))
+        if k.startswith("rewards."):
+            _, rname, rest = k.split(".", 2)
+            rc = cfg.rewards[rname]
+            if rest.startswith("params."):
+                pkey = rest.split(".", 1)[1]
+                rc.params[pkey] = parse_override(rc.params[pkey], v)
+            else:
+                setattr(rc, rest, parse_override(getattr(rc, rest), v))
+        elif "." in k:
+            head, tail = k.split(".", 1)
+            sub = getattr(cmd_cfg, head)
+            setattr(sub, tail, parse_override(getattr(sub, tail), v))
+        else:
+            setattr(cmd_cfg, k, parse_override(getattr(cmd_cfg, k), v))
     for kv in args.sim_set:
         k, v = kv.split("=", 1)
-        setattr(cfg.sim.mujoco, k, parse_override(getattr(cfg.sim.mujoco, k), v))
+        target = cfg.sim if hasattr(cfg.sim, k) else cfg.sim.mujoco
+        setattr(target, k, parse_override(getattr(target, k), v))
     if args.decimation:
         cfg.decimation = args.decimation
     cfg.scene.num_envs = N = args.num_envs

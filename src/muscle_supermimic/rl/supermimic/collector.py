@@ -67,6 +67,7 @@ class Collector:
         self.ctrl_ids = cmd.robot.indexing.ctrl_ids.long()
         am = u.action_manager
         self.a_last, self.a_prev = am.action.clone(), am.prev_action.clone()  # the action history the observation reads
+        self.imp_state = torch.zeros(u.num_envs, r.imp_state_dim, device=r.device) if r.imp_state_dim else None
         self.fail_terms = [(fn, {k: v for k, v in p.items() if k != "soft_width"}) for fn, p in r.fail_terms]  # hard
         tm = u.termination_manager
         self.time_outs = [(tc.func, tc.params) for tc in tm._term_cfgs if tc.time_out]
@@ -82,7 +83,7 @@ class Collector:
         assert not overlap or self.cuda, "overlap_collect needs a GPU"
         names = ("in_norm", "out_norm", "inc_norm", "touch_norm")
         if c.wm_contact_head:
-            names += ("contact_in_norm", "contact_norm")
+            names += ("contact_in_norm", "contact_norm") + (("contact_res_norm",) if r.wm.contact_residual else ())
         self.pi = copy.deepcopy(r.pi) if overlap else r.pi
         self.norms = {k: copy.deepcopy(getattr(r.wm, k)) if overlap else getattr(r.wm, k) for k in names}
         if overlap:
@@ -133,8 +134,14 @@ class Collector:
         obs, goal = r.obs_policy.assemble(None, ctx), r.obs_goal.assemble(None, ctx)
         self.pi.obs_norm.update(obs)
         self.pi.goal_norm.update(goal)
-        a = r.map_action(self.pi, obs, goal, S, f, noise=c.action_noise)
         extra = {"shoe_state": r.wm_shoe.snapshot()} if r.wm_shoe is not None else {}
+        if self.imp_state is not None:
+            extra["imp_state"] = self.imp_state.clone()
+            a, next_imp = r.map_action(
+                self.pi, obs, goal, S, f, noise=c.action_noise, imp_state=self.imp_state, return_imp_state=True
+            )
+        else:
+            a = r.map_action(self.pi, obs, goal, S, f, noise=c.action_noise)
         dep_use = torch.zeros_like(f, dtype=torch.bool)
         if self.dep is not None:
             from muscle_supermimic.rl.supermimic.dep import excitation, switch
@@ -147,10 +154,13 @@ class Collector:
         self.ctrl[:, self.ctrl_ids] = a  # the muscle excitation action: excitation j is the ctrl of actuator j
         if cmd.shoe_contact is not None:
             cmd.shoe_contact.begin_step()
-        for _ in range(u.cfg.decimation):
-            if cmd.shoe_contact is not None:
-                cmd.shoe_contact.apply(scoped=True)
-            mjwarp.step(sim.wp_model, sim.wp_data)
+            for _ in range(u.cfg.decimation):
+                mjwarp.step1(sim.wp_model, sim.wp_data)
+                cmd.shoe_contact.apply(scoped=True, sync_kinematics=False)
+                mjwarp.step2(sim.wp_model, sim.wp_data)
+        else:
+            for _ in range(u.cfg.decimation):
+                mjwarp.step(sim.wp_model, sim.wp_data)
         u.episode_length_buf.add_(1)
 
         # rewards and terminations: the post-step state against frame f + 1, before forward() as in the env
@@ -159,8 +169,8 @@ class Collector:
         tctx.cache.update(cmd._shared_transition(S1))
         if cmd.shoe_contact is not None:
             tctx.cache["grf_xyz"] = cmd.shoe_contact.step_force_xyz()
-        terms = torch.stack([torch.nan_to_num(w * fn(heads, tctx, **p), nan=0.0, posinf=0.0, neginf=0.0)
-                             for fn, w, p in r.reward_terms], -1)  # fmt: skip
+        terms = torch.stack([torch.nan_to_num(r.reward_w[i] * fn(heads, tctx, **p), nan=0.0, posinf=0.0, neginf=0.0)
+                             for i, (fn, _, p) in enumerate(r.reward_terms)], -1)  # fmt: skip
         rew = terms.sum(-1)
         fail = torch.zeros_like(f, dtype=torch.bool)
         for fn, p in self.fail_terms:
@@ -179,17 +189,13 @@ class Collector:
         cmd.f.add_(1)
 
         wm, nm = r.wm, self.norms
+        contact = None
         if c.wm_contact_head:
-            contact = cmd.shoe_contact.heading_contact_targets(S[1])
+            contact = cmd.shoe_contact.heading_contact_targets(S[1], include_moments=wm.contact_dim == 16)
             extra["contact"] = contact
-            nm["contact_in_norm"].update(wm.contact_inputs(S, S[6], S1[6], fk=None if wm._foot_all else ctx.cache.get("fk")))
-            nm["contact_norm"].update(contact)
         r.buffer.add_device({"s": flatten_body(S), "act": S[6], "touch": S[7], "a": a, "s1": flatten_body(S1), "touch1": S1[7],
                              "r": rew, "f": f, "ep_step": ep_step, "done": done, **extra})  # fmt: skip
-        nm["in_norm"].update(wm.inputs(S, S[6], S1[6]))
-        nm["out_norm"].update(wm.targets(S, S1))
-        nm["inc_norm"].update(WorldModel.increments(S, S1))
-        nm["touch_norm"].update(S1[7])
+        wm.update_norms(S, S1, contact, norms=nm, fk=None if (wm.contact_head and wm._foot_all) else ctx.cache.get("fk"))
         r.ep_ret.add_(rew)
 
         # step statistics (the means over this step's ended episodes are NaN if none ended; the log skips them)
@@ -216,6 +222,8 @@ class Collector:
         dm = done.unsqueeze(-1)
         self.a_prev.copy_(torch.where(dm, 0.0, self.a_last))
         self.a_last.copy_(torch.where(dm, 0.0, a))
+        if self.imp_state is not None:
+            self.imp_state.copy_(torch.where(dm, 0.0, next_imp))
         mjwarp.forward(sim.wp_model, sim.wp_data)
         fresh = cmd.read_state(fresh_touch=True)[7]
         self.touch.copy_(torch.where(done.any(), fresh, S1[7]))
