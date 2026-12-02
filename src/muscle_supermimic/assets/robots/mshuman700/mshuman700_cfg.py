@@ -256,11 +256,14 @@ def get_spec(
     locomotion: bool = False,
     digital_shoes: bool = False,
     subject_scale: SubjectScale | str | Path | dict | None = None,
+    passive_mtp: bool = False,
 ) -> mujoco.MjSpec:
     if locomotion and lock_hands:
         raise ValueError("The locomotion model already has fixed hands")
     if digital_shoes and not locomotion:
         raise ValueError("Digital Shoe contact requires the locomotion model")
+    if passive_mtp and not digital_shoes:
+        raise ValueError("Passive MTP requires the Digital Shoe locomotion model")
     xml = (
         require_mshuman700_xml(MSHUMAN700_ROOT / "MS-Human-700-Locomotion.xml")
         if locomotion
@@ -282,8 +285,35 @@ def get_spec(
     if lock_hands:
         _lock_hands(spec)
     if digital_shoes:
+        if passive_mtp:
+            # Freeze the toe flexor/extensor tendon attachments in their
+            # neutral heel-relative positions. Keep their ankle moment arms.
+            neutral_model = spec.compile()
+            neutral = mujoco.MjData(neutral_model)
+            mujoco.mj_kinematics(neutral_model, neutral)
         for side in ("r", "l"):
-            spec.delete(spec.joint(f"mtp_angle_{side}"))
+            joint = spec.joint(f"mtp_angle_{side}")
+            if not passive_mtp:
+                spec.delete(joint)
+            else:
+                joint.stiffness[0] = 30.0
+                joint.damping[0] = 0.5
+                # Smooth limit stop over ~10 substeps to prevent bounce when exploration hits the extension bound.
+                joint.solref_limit[0] = 0.005
+                heel = spec.body(f"calcn_{side}")
+                heel_id = neutral_model.body(heel.name).id
+                basis = neutral.xmat[heel_id].reshape(3, 3)
+                for site in list(spec.body(f"toes_{side}").sites):
+                    if not site.name.startswith(("edl_", "ehl_", "fdl_", "fhl_")):
+                        continue
+                    site_id = neutral_model.site(site.name).id
+                    pos = basis.T @ (neutral.site_xpos[site_id] - neutral.xpos[heel_id])
+                    quat = np.empty(4)
+                    mujoco.mju_mat2Quat(quat, (basis.T @ neutral.site_xmat[site_id].reshape(3, 3)).ravel())
+                    attrs = dict(name=site.name, pos=pos, quat=quat, type=site.type, size=site.size.copy(),
+                                 rgba=site.rgba.copy(), group=site.group)
+                    spec.delete(site)
+                    heel.add_site(**attrs)
             for name in ("calcn", "toes"):
                 for geom in spec.body(f"{name}_{side}").geoms:
                     geom.contype, geom.conaffinity = 0, 0
@@ -384,6 +414,7 @@ def get_mshuman700_cfg(
     locomotion: bool = False,
     digital_shoes: bool = False,
     subject_scale: SubjectScale | str | Path | dict | None = None,
+    passive_mtp: bool = False,
 ) -> EntityCfg:
     """Free-floating MS-Human-700. A muscle's ``ctrl`` is its excitation in [0, 1], written as the
     effort target of the muscle's tendon (see the task's muscle excitation action).
@@ -402,6 +433,7 @@ def get_mshuman700_cfg(
             locomotion=locomotion,
             digital_shoes=digital_shoes,
             subject_scale=subject_scale,
+            passive_mtp=passive_mtp,
         ),
         articulation=EntityArticulationInfoCfg(
             actuators=(

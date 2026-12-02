@@ -40,6 +40,13 @@ def bad_root_ori_dev(env: ManagerBasedRlEnv, command_name: str, threshold: float
     return H.bad_root_ori_dev(*_ctx(env, command_name), threshold=threshold)
 
 
+@analytic(H.bad_passive_shoe_state)
+def bad_passive_shoe_state(env: ManagerBasedRlEnv, command_name: str, soft_width: float) -> torch.Tensor:
+    del soft_width
+    cmd = env.command_manager.get_term(command_name)
+    return cmd.shoe_contact.invalid | H.bad_passive_shoe_state(cmd.heads, cmd.transition_ctx())
+
+
 def motion_end(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
     """The step reached the clip's last frame (a time-out, not a failure)."""
     cmd: MotionCommand = env.command_manager.get_term(command_name)

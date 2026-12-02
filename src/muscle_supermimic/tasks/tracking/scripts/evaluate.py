@@ -45,6 +45,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import yaml
 from tensordict import TensorDict
 
 from muscle_supermimic.assets.robots.mshuman700 import SUBJECT_SCALE_ENV, SubjectScale
@@ -59,9 +60,43 @@ def _apply_subject_scale_env(subject_scale: dict | str | Path | None) -> None:
     os.environ[SUBJECT_SCALE_ENV] = json.dumps(scale.to_dict())
 
 
+def _clips_have_force_targets(motion_path: str) -> tuple[bool, bool]:
+    """Return ``(has_grf_z, has_grf_xy)`` across all clips in ``motion_path``."""
+    files = motion_files(motion_path)
+    if not files:
+        return False, False
+    has_xy = True
+    for path in files:
+        with np.load(path, allow_pickle=False) as archive:
+            keys = set(archive.files)
+        if not {"grf_z_n", "grf_z_valid"} <= keys:
+            return False, False
+        has_xy &= "grf_xyz_n" in keys
+    return True, has_xy
+
+
+def _apply_env_yaml_rewards(cfg, env_yaml: str | Path | None) -> None:
+    """Apply saved training reward weights and params from a run's ``params/env.yaml``."""
+    if env_yaml is None:
+        return
+    path = Path(env_yaml)
+    if not path.is_file():
+        return
+    saved = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader) or {}
+    saved_rewards = saved.get("rewards") or {}
+    for name, reward in cfg.rewards.items():
+        if name not in saved_rewards:
+            continue
+        spec = saved_rewards[name]
+        if "weight" in spec:
+            reward.weight = float(spec["weight"])
+        if isinstance(spec.get("params"), dict):
+            reward.params = {key: yaml.safe_load(value) for key, value in spec["params"].items()}
+
+
 def build(task: str, motion_path: str, device: str, copies: int = 1, decimation: int | None = None,
           stride: int | None = None, *, shoe_mount: dict | None = None,
-          subject_scale: dict | str | Path | None = None):
+          subject_scale: dict | str | Path | None = None, env_yaml: str | Path | None = None):
     _apply_subject_scale_env(subject_scale)
     import mjlab.tasks  # noqa: F401  (registers the tasks, ours included via the entry point)
     from mjlab.envs import ManagerBasedRlEnv
@@ -69,25 +104,21 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
     from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 
     cfg = load_env_cfg(task)
-    cfg.rewards.pop("mimic_grf", None)  # inference and motion metrics use the reference poses alone
-    cfg.rewards.pop("mimic_grf_xy", None)
+    _apply_env_yaml_rewards(cfg, env_yaml)
     cmd = cfg.commands["motion"]
+    has_grf_z, has_grf_xy = _clips_have_force_targets(motion_path)
+    if cmd.shoes is None or not has_grf_z:
+        cfg.rewards.pop("mimic_grf", None)
+    if cmd.shoes is None or not (has_grf_z and has_grf_xy):
+        cfg.rewards.pop("mimic_grf_xy", None)
     cmd.motion_file = motion_path
     cmd.sampling_mode = "start"
     if shoe_mount is not None:
         if cmd.shoes is None:
             raise ValueError("--shoe-calibration requires a Digital Shoe task")
-        for side in ("right", "left"):
-            for key in ("artifact", "pitch_deg", "offset_m"):
-                attr = f"{side}_{key}"
-                value = shoe_mount[attr]
-                setattr(cmd.shoes, attr, tuple(value) if key == "offset_m" else value)
-            for axis in ("roll", "yaw"):
-                attr = f"{side}_{axis}_deg"
-                setattr(cmd.shoes, attr, float(shoe_mount.get(attr, 0.0)))
-        for key in ("friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s"):
-            if key in shoe_mount and shoe_mount[key] is not None:
-                setattr(cmd.shoes, key, float(shoe_mount[key]))
+        from muscle_supermimic.tasks.tracking.mdp.shoe_contact import apply_shoe_mount
+
+        apply_shoe_mount(cmd.shoes, shoe_mount)
     if decimation:  # the control rate the policy was trained at (--env.decimation; the task's 5 is 100 Hz)
         cfg.decimation = decimation
     if stride:  # the goal's frame spacing it was trained with (--env.commands.motion.stride)
@@ -394,6 +425,7 @@ def main():
     ap.add_argument("--stride", type=int, default=None, help="goal frame spacing in control steps, as trained (--env.commands.motion.stride)")
     ap.add_argument("--shoe-calibration", type=Path, help="summary.json with the fitted Digital Shoe mounts")
     ap.add_argument("--subject-scale", type=Path, help="SubjectScale JSON path (defaults to --shoe-calibration or checkpoint)")
+    ap.add_argument("--env-yaml", type=Path, default=None, help="Training params/env.yaml for reward weights (auto-detected from run dir)")
     ap.add_argument("--skip-before-min", type=float, default=0.0,
                     help="--run-dir: skip checkpoints saved before this many minutes of training (not written to eval.csv)")
     args = ap.parse_args()
@@ -407,8 +439,15 @@ def main():
         ckpts = sorted(glob.glob(os.path.join(args.run_dir, "model_*.pt")))
         if ckpts:
             scale_src = torch.load(ckpts[0], map_location="cpu", weights_only=False).get("subject_scale")
+    env_yaml = args.env_yaml
+    if env_yaml is None:
+        run_root = Path(args.checkpoint).resolve().parent if args.checkpoint else Path(args.run_dir).resolve()
+        candidate = run_root / "params" / "env.yaml"
+        if candidate.is_file():
+            env_yaml = candidate
     env, runner = build(args.task, args.motion_file, args.device, copies=1 if args.checkpoint else max(1, args.batch),
-                        decimation=args.decimation, stride=args.stride, shoe_mount=mount, subject_scale=scale_src)
+                        decimation=args.decimation, stride=args.stride, shoe_mount=mount, subject_scale=scale_src,
+                        env_yaml=env_yaml)
     C = len(runner.motion.names)
     if args.checkpoint:
         runner.load(args.checkpoint, load_cfg={"actor": True})

@@ -64,6 +64,8 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     contact_loss_weight: float = 1.0
     wm_shoe_prior: bool = True
     """Condition the learned contact head on analytical Digital Shoe footprint mechanics and supervise 6D (force + torque) foot impulses."""
+    wm_shoe_material: bool = False
+    """Condition the contact head on normalized per-shoe constitutive and contact properties (auto-enabled for multi-shoe runs)."""
     wm_contact_residual: bool = True
     """Predict residual contact impulses on top of the analytical Digital Shoe force/moment prior."""
     wm_contact_drift: bool = True

@@ -1,11 +1,14 @@
 """MS-Human-700 flat-ground tracking environment configurations."""
 
 from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.managers.metrics_manager import MetricsTermCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
 from muscle_supermimic.assets.robots import get_mshuman700_cfg
 from muscle_supermimic.tasks.tracking.mdp import MotionCommandCfg
-from muscle_supermimic.tasks.tracking.mdp.shoe_contact import ShoeContactCfg
+from muscle_supermimic.tasks.tracking.mdp.shoe_contact import ShoeContactCfg, passive_mtp_stop
+from muscle_supermimic.tasks.tracking.mdp.terminations import bad_passive_shoe_state
 from muscle_supermimic.tasks.tracking.tracking_env_cfg import make_tracking_env_cfg
 
 # MuscleMimic's 17 mimic sites (pelvis first: the main site) as body frames, whose origins sit at the joints the sites
@@ -23,7 +26,7 @@ FOOT_BODIES: tuple[str, ...] = ("calcn_r", "toes_r", "calcn_l", "toes_l")
 
 def mshuman700_flat_tracking_env_cfg(
     play: bool = False, lock_hands: bool = False, muscle_obs: bool = True, locomotion: bool = False,
-    digital_shoes: bool = False,
+    digital_shoes: bool = False, passive_mtp: bool = False,
 ) -> ManagerBasedRlEnvCfg:
     """Args:
       play: auto-reset, one env, every clip from its first frame (mjlab's ``play``).
@@ -34,11 +37,22 @@ def mshuman700_flat_tracking_env_cfg(
     """
     cfg = make_tracking_env_cfg(muscle_obs=muscle_obs)
     cfg.scene.entities = {
-        "robot": get_mshuman700_cfg(lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes)
+        "robot": get_mshuman700_cfg(
+            lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes, passive_mtp=passive_mtp,
+        )
     }
     motion_cmd = cfg.commands["motion"]
     assert isinstance(motion_cmd, MotionCommandCfg)
     motion_cmd.body_names = TRACKED_BODIES[:9] if locomotion else TRACKED_BODIES
+    if passive_mtp:
+        motion_cmd.passive_joints = ("mtp_angle_r", "mtp_angle_l")
+        motion_cmd.body_names = tuple(name for name in motion_cmd.body_names if not name.startswith("toes_"))
+        cfg.metrics["mtp_stop"] = MetricsTermCfg(
+            func=passive_mtp_stop, params={"command_name": "motion"}, per_substep=True, reduce="max",
+        )
+        cfg.terminations["bad_passive_shoe_state"] = TerminationTermCfg(
+            func=bad_passive_shoe_state, params={"command_name": "motion", "soft_width": 0.05},
+        )
     cfg.viewer.body_name = "pelvis"
     # MyoFullBody's four foot touch sensors: heel and toes per side, as the ground's net force on those bodies
     cfg.scene.sensors = (

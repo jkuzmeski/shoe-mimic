@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -14,14 +15,103 @@ import torch
 import warp as wp
 
 from muscle_supermimic.assets.robots import mshuman700
+from muscle_supermimic.tasks.tracking.mdp.heads import passive_shoe_state_error
 from muscle_supermimic.tasks.tracking.mdp.kinematics import ShoeImpulseDynamics
 from muscle_supermimic.utils.rotations import mat_to_quat, mm3, mv3, so3_exp, yaw_mat
+
+SHOE_MATERIAL_DIM = 14
+_SHOE_MASS_FIELDS = (
+    "body_mass", "body_ipos", "body_inertia", "body_iquat",
+    "body_subtreemass", "dof_invweight0", "body_invweight0",
+    "tendon_length0", "tendon_invweight0", "actuator_acc0",
+)
+
+
+def _combine_body_with_shoe_mass(
+    mj_model: mujoco.MjModel,
+    body_id: int,
+    anchors: np.ndarray,
+    rest_len: np.ndarray | float,
+    up_local: np.ndarray,
+    shoe_mass_kg: float,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """Combine a foot body's mass/COM/inertia with a rigid shoe mass distributed over the mounted midsole.
+
+    The Digital Shoe columns remain massless ideal springs; only the carrier body's inertial properties change.
+    """
+    m_foot = float(mj_model.body_mass[body_id])
+    c_foot = np.asarray(mj_model.body_ipos[body_id], dtype=np.float64)
+    i_foot_diag = np.asarray(mj_model.body_inertia[body_id], dtype=np.float64)
+    q_foot = np.asarray(mj_model.body_iquat[body_id], dtype=np.float64)
+    if shoe_mass_kg <= 0.0:
+        return m_foot, c_foot, i_foot_diag, q_foot
+
+    r_foot = np.empty(9, dtype=np.float64)
+    mujoco.mju_quat2Mat(r_foot, q_foot)
+    r_foot = r_foot.reshape(3, 3)
+    i_foot = r_foot @ np.diag(i_foot_diag) @ r_foot.T
+
+    rest = np.broadcast_to(np.asarray(rest_len, dtype=np.float64), (len(anchors),))
+    w = np.maximum(rest, 1e-6)
+    m_i = shoe_mass_kg * (w / w.sum())
+    pts = np.asarray(anchors, dtype=np.float64) + 0.5 * rest[:, None] * np.asarray(up_local, dtype=np.float64)[None, :]
+    c_shoe = (m_i[:, None] * pts).sum(axis=0) / shoe_mass_kg
+    dp = pts - c_shoe[None, :]
+    i_shoe = (
+        np.sum(m_i * np.sum(dp * dp, axis=1)) * np.eye(3, dtype=np.float64)
+        - (dp * m_i[:, None]).T @ dp
+    )
+
+    m_tot = m_foot + shoe_mass_kg
+    c_tot = (m_foot * c_foot + shoe_mass_kg * c_shoe) / m_tot
+    df, ds = c_foot - c_tot, c_shoe - c_tot
+    eye = np.eye(3, dtype=np.float64)
+    i_tot = (
+        i_foot + m_foot * (float(df @ df) * eye - np.outer(df, df))
+        + i_shoe + shoe_mass_kg * (float(ds @ ds) * eye - np.outer(ds, ds))
+    )
+    i_tot = 0.5 * (i_tot + i_tot.T)
+    eigvals, eigvecs = np.linalg.eigh(i_tot)
+    if np.linalg.det(eigvecs) < 0.0:
+        eigvecs[:, 2] *= -1.0
+    q_tot = np.empty(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(q_tot, eigvecs.ravel())
+    return m_tot, c_tot, np.maximum(eigvals, 1e-9), q_tot
+
+
+@dataclass(kw_only=True)
+class ShoeProfileCfg:
+    """One mounted Digital Shoe pair plus optional clip matching pattern and contact overrides."""
+
+    name: str = ""
+    clip_pattern: str = ""
+    right_artifact: str = ""
+    left_artifact: str = ""
+    right_plantar_mesh: str = ""
+    left_plantar_mesh: str = ""
+    right_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    left_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    right_pitch_deg: float = 0.0
+    left_pitch_deg: float = 0.0
+    right_roll_deg: float = 0.0
+    left_roll_deg: float = 0.0
+    right_yaw_deg: float = 0.0
+    left_yaw_deg: float = 0.0
+    friction: float | None = None
+    normal_damping: float | None = None
+    bristle_shear_fraction: float | None = None
+    bristle_damping_time_s: float | None = None
+    right_mass_kg: float | None = None
+    left_mass_kg: float | None = None
 
 
 @dataclass(kw_only=True)
 class ShoeContactCfg:
     right_artifact: str = ""
     left_artifact: str = ""
+    # Registered plantar triangles and common axis in the heel body frame.
+    right_plantar_mesh: str = ""
+    left_plantar_mesh: str = ""
     right_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     left_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     right_pitch_deg: float = 0.0
@@ -34,6 +124,109 @@ class ShoeContactCfg:
     normal_damping: float = 0.0
     bristle_shear_fraction: float = 1.0
     bristle_damping_time_s: float | None = None
+    right_mass_kg: float | None = None
+    left_mass_kg: float | None = None
+    shoes: tuple[ShoeProfileCfg, ...] = ()
+    env_weights: tuple[float, ...] = ()
+
+    def profiles(self) -> tuple[ShoeProfileCfg, ...]:
+        """Return resolved per-shoe profiles (1 for single-shoe cfg, N for multi-shoe cfg)."""
+        if not self.shoes:
+            return (
+                ShoeProfileCfg(
+                    name="default",
+                    right_artifact=self.right_artifact,
+                    left_artifact=self.left_artifact,
+                    right_plantar_mesh=self.right_plantar_mesh,
+                    left_plantar_mesh=self.left_plantar_mesh,
+                    right_offset_m=self.right_offset_m,
+                    left_offset_m=self.left_offset_m,
+                    right_pitch_deg=self.right_pitch_deg,
+                    left_pitch_deg=self.left_pitch_deg,
+                    right_roll_deg=self.right_roll_deg,
+                    left_roll_deg=self.left_roll_deg,
+                    right_yaw_deg=self.right_yaw_deg,
+                    left_yaw_deg=self.left_yaw_deg,
+                    friction=self.friction,
+                    normal_damping=self.normal_damping,
+                    bristle_shear_fraction=self.bristle_shear_fraction,
+                    bristle_damping_time_s=self.bristle_damping_time_s,
+                    right_mass_kg=self.right_mass_kg,
+                    left_mass_kg=self.left_mass_kg,
+                ),
+            )
+        return tuple(
+            replace(
+                p,
+                friction=self.friction if p.friction is None else p.friction,
+                normal_damping=self.normal_damping if p.normal_damping is None else p.normal_damping,
+                bristle_shear_fraction=(
+                    self.bristle_shear_fraction if p.bristle_shear_fraction is None else p.bristle_shear_fraction
+                ),
+                bristle_damping_time_s=(
+                    self.bristle_damping_time_s if p.bristle_damping_time_s is None else p.bristle_damping_time_s
+                ),
+                right_mass_kg=self.right_mass_kg if p.right_mass_kg is None else p.right_mass_kg,
+                left_mass_kg=self.left_mass_kg if p.left_mass_kg is None else p.left_mass_kg,
+            )
+            for p in self.shoes
+        )
+
+
+def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
+    """Populate a single- or multi-shoe ``ShoeContactCfg`` from a calibration mount dict."""
+    if "shoes" in shoe_mount:
+        profiles = []
+        for entry in shoe_mount["shoes"]:
+            kwargs = {
+                k: (tuple(v) if k.endswith("_offset_m") else v)
+                for k, v in entry.items()
+                if k in ShoeProfileCfg.__dataclass_fields__
+            }
+            profiles.append(ShoeProfileCfg(**kwargs))
+        cfg.shoes = tuple(profiles)
+        if "env_weights" in shoe_mount:
+            cfg.env_weights = tuple(float(w) for w in shoe_mount["env_weights"])
+        for key in ("friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s"):
+            if key in shoe_mount and shoe_mount[key] is not None:
+                setattr(cfg, key, float(shoe_mount[key]))
+        return
+    for side in ("right", "left"):
+        for key in ("artifact", "pitch_deg", "offset_m"):
+            attr = f"{side}_{key}"
+            value = shoe_mount[attr]
+            setattr(cfg, attr, tuple(value) if key == "offset_m" else value)
+        for axis in ("roll", "yaw"):
+            attr = f"{side}_{axis}_deg"
+            setattr(cfg, attr, float(shoe_mount.get(attr, 0.0)))
+        mesh_key = f"{side}_plantar_mesh"
+        if mesh_key in shoe_mount:
+            setattr(cfg, mesh_key, str(shoe_mount[mesh_key]))
+    for key in ("friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s", "right_mass_kg", "left_mass_kg"):
+        if key in shoe_mount and shoe_mount[key] is not None:
+            setattr(cfg, key, float(shoe_mount[key]))
+
+
+def material_feature_vector(mat, cfg) -> list[float]:
+    """Scale-conditioned 14D constitutive & contact material descriptor for one foot."""
+    g1 = max(float(mat.instantaneous_shear_modulus_pa), 1.0)
+    g2 = max(float(mat.instantaneous_shear_modulus_2_pa), 1.0)
+    return [
+        math.log10(g1 / 1.0e5),
+        float(mat.hyperfoam_exponent) / 20.0,
+        float(mat.equilibrium_fraction),
+        math.log10(g2 / 1.0e4),
+        float(mat.hyperfoam_exponent_2) / 5.0,
+        math.log10(max(float(mat.maxwell_relaxation_time_s), 1.0e-5) / 1.0e-2),
+        math.log10(max(float(mat.pasternak_n_per_m), 1.0) / 100.0),
+        float(mat.shear_layer_fraction),
+        math.log10(max(float(mat.slider_modulus_pa), 1.0) / max(g1 + g2, 1.0)),
+        math.log10(max(float(mat.slider_yield_pa), 1.0) / 1000.0),
+        float(mat.effective_poisson_ratio),
+        float(cfg.mu),
+        float(cfg.normal_damping),
+        float(cfg.bristle_shear_fraction),
+    ]
 
 
 def load_foot_shoe(path, side: str):
@@ -97,6 +290,7 @@ def mounted_anchors(
 
 @wp.kernel
 def _read_carrier(
+    env_ids: wp.array[int],
     body: int,
     root: int,
     xpos: wp.array2d[wp.vec3],
@@ -108,26 +302,137 @@ def _read_carrier(
     twist: wp.array[wp.spatial_vector],
 ):
     world = wp.tid()
+    env = env_ids[world]
     # MuJoCo stores wxyz and angular:linear, with linear velocity referenced
     # to the root subtree COM. Digital Shoe takes xyzw and linear:angular at
     # the carrier body's own COM.
-    q = xquat[world, body]
-    vel = cvel[world, body]
+    q = xquat[env, body]
+    vel = cvel[env, body]
     omega = wp.spatial_top(vel)
-    linear = wp.spatial_bottom(vel) + wp.cross(omega, xipos[world, body] - subtree_com[world, root])
-    pose[world] = wp.transform(xpos[world, body], wp.quat(q[1], q[2], q[3], q[0]))
+    linear = wp.spatial_bottom(vel) + wp.cross(omega, xipos[env, body] - subtree_com[env, root])
+    pose[world] = wp.transform(xpos[env, body], wp.quat(q[1], q[2], q[3], q[0]))
     twist[world] = wp.spatial_vector(linear, omega)
 
 
 @wp.kernel
 def _write_wrench(
+    env_ids: wp.array[int],
     body: int,
     wrench: wp.array[wp.spatial_vector],
     applied: wp.array2d[wp.spatial_vector],
 ):
     world = wp.tid()
     # Both runtimes use world force:torque about the body's own COM.
-    applied[world, body] = wrench[world]
+    applied[env_ids[world], body] = wrench[world]
+
+
+@wp.struct
+class _ToeSurface:
+    mesh: wp.uint64
+    center: wp.vec3
+    radius: float
+    pivot: wp.vec3
+    axis: wp.vec3
+    qadr: int
+    vadr: int
+    q0: float
+    cutoff: float
+    free: int
+    pressed: int
+    spring: float
+    damping: float
+    inertia_over_dt: float
+    max_rate: float
+    min_angle: float
+    max_angle: float
+    dt: float
+
+
+@wp.kernel
+def _moving_plantar_rays(
+    env_ids: wp.array[int], toe: _ToeSurface, qpos: wp.array2d[float], up: wp.vec3, ncols: int,
+    anchors: wp.array[wp.vec3], rest: wp.array[float],
+    heel_connection: wp.array[int], heel_gap: wp.array[float],
+    connection: wp.array[int], gap: wp.array[float], on_toe: wp.array[wp.bool],
+):
+    w, column = wp.tid()
+    env = env_ids[w]
+    i = w * ncols + column
+    connection[i] = heel_connection[column]
+    gap[i] = heel_gap[column]
+    on_toe[i] = False
+    q = wp.quat_from_axis_angle(toe.axis, qpos[env, toe.qadr] - toe.q0)
+    anchor = wp.quat_rotate_inv(q, anchors[column] - toe.pivot) + toe.pivot
+    ray = wp.quat_rotate_inv(q, up)
+    start = wp.dot(toe.center - anchor, ray) - toe.radius
+    limit = wp.min(2.0 * toe.radius, rest[column] + toe.cutoff - start)
+    if limit > 0.0:
+        hit = wp.mesh_query_ray(toe.mesh, anchor + start * ray, ray, limit)
+        if hit.result and wp.dot(hit.normal, ray) < 0.0:
+            distance = start + hit.t - rest[column]
+            if heel_connection[column] == toe.free or distance < heel_gap[column]:
+                connection[i] = toe.pressed
+                gap[i] = distance
+                on_toe[i] = True
+
+
+@wp.kernel
+def _apply_toe_torque(
+    env_ids: wp.array[int], toe: _ToeSurface, ncols: int, on_toe: wp.array[wp.bool], moment_arm: wp.array[float],
+    qpos: wp.array2d[float], qvel: wp.array2d[float],
+    carried: wp.array[float], total_carried: wp.array[float], effort: wp.array2d[float],
+):
+    w, lane = wp.tid()
+    env = env_ids[w]
+    torque = float(0.0)
+    if total_carried[w] > 0.0:
+        for column in range(lane, ncols, 128):
+            i = w * ncols + column
+            if on_toe[i]:
+                torque += carried[i] * moment_arm[column]
+    total = wp.tile_sum(wp.tile(torque))[0]
+    if lane == 0:
+        # The toe reaction and the opposite shoe reaction act at the same
+        # point. Their only net generalized load is on the MTP hinge.
+        # Resolve stiff contact at the column-grid scale: one explicit
+        # contact impulse may move the distal tip by at most a fifth cell.
+        direction = wp.sign(total)
+        angle = qpos[env, toe.qadr] - toe.q0
+        velocity = qvel[env, toe.vadr] * direction
+        stop = toe.max_angle if direction > 0.0 else toe.min_angle
+        rate = wp.clamp((stop - angle) * direction / toe.dt, 0.0, toe.max_rate)
+        torque_limit = (toe.inertia_over_dt + toe.damping) * rate - toe.inertia_over_dt * velocity
+        torque_limit = wp.max(torque_limit + toe.spring * angle * direction, 0.0)
+        effort[env, toe.vadr] = direction * wp.min(wp.abs(total), torque_limit)
+
+
+@wp.kernel
+def _project_toe_stop(
+    env_ids: wp.array[int], toe: _ToeSurface, qpos: wp.array2d[float], qvel: wp.array2d[float],
+    invalid: wp.array[wp.bool], stop_hit: wp.array[float],
+):
+    w = wp.tid()
+    env = env_ids[w]
+    angle = qpos[env, toe.qadr] - toe.q0
+    rate = qvel[env, toe.vadr]
+    lo, hi = toe.min_angle, toe.max_angle
+    if not wp.isfinite(angle) or not wp.isfinite(rate):
+        invalid[env] = True
+        angle = 0.0
+        rate = 0.0
+    if (angle <= lo and rate < 0.0) or (angle >= hi and rate > 0.0):
+        rate = 0.0
+    if angle < lo or angle > hi:
+        stop_hit[env] = 1.0
+    qpos[env, toe.qadr] = toe.q0 + wp.clamp(angle, lo, hi)
+    qvel[env, toe.vadr] = wp.clamp(rate, -toe.max_rate, toe.max_rate)
+
+
+def passive_mtp_stop(env, command_name: str):
+    """Apply the passive hinge stop and record which worlds reached it."""
+    shoe = env.command_manager.get_term(command_name).shoe_contact
+    shoe.finish_substep()
+    return shoe.stop_hit
 
 
 def _sole_probes(anchors: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -144,20 +449,13 @@ def _sole_probes(anchors: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 class ShoeContact:
-    def __init__(self, cfg: ShoeContactCfg, env, robot, *, model: mujoco.MjModel | None = None):
+    def __init__(self, cfg: ShoeContactCfg, env, robot, *, model: mujoco.MjModel | None = None,
+                 env_shoe_id: torch.Tensor | np.ndarray | None = None):
         try:
-            from digital_shoe.column_bed import TOP_BONDED, TOP_FREE, ColumnBed
+            from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M, TOP_BONDED, TOP_FREE, TOP_PRESSED, ColumnBed
             from digital_shoe.runtime import FoundationConfig
         except ModuleNotFoundError as error:
             raise RuntimeError("Install the sibling checkout with uv pip install --no-deps -e ../digital-shoe") from error
-        right = cfg.right_artifact or os.environ.get("SHOEMIMIC_RIGHT_SHOE")
-        left = cfg.left_artifact or os.environ.get("SHOEMIMIC_LEFT_SHOE")
-        if not right or not left:
-            raise ValueError("Set both Digital Shoe artifact paths or use SHOEMIMIC_RIGHT_SHOE and SHOEMIMIC_LEFT_SHOE")
-        values = (cfg.friction, cfg.right_pitch_deg, cfg.left_pitch_deg, cfg.right_roll_deg, cfg.left_roll_deg,
-                  cfg.right_yaw_deg, cfg.left_yaw_deg, *cfg.right_offset_m, *cfg.left_offset_m)
-        if not np.isfinite(values).all() or cfg.friction < 0:
-            raise ValueError("Shoe mount values must be finite and friction must be finite and nonnegative")
         if env.physics_dt > 0.0005:
             raise ValueError("Digital Shoe requires a physics timestep at or below 0.5 ms")
         self.sim = env.sim
@@ -171,7 +469,21 @@ class ShoeContact:
         self.dt = env.physics_dt
         self.step_dt = float(env.step_dt)
         self.root = robot.indexing.root_body_id
-        self.feet = []
+
+        profiles = cfg.profiles()
+        self.num_shoes = len(profiles)
+        if env_shoe_id is None:
+            if self.num_shoes != 1:
+                raise ValueError("Multi-shoe ShoeContact requires env_shoe_id per world")
+            env_shoe_np = np.zeros(self.nworld, dtype=np.int32)
+        else:
+            env_shoe_np = (
+                env_shoe_id.detach().cpu().numpy() if torch.is_tensor(env_shoe_id) else np.asarray(env_shoe_id)
+            ).astype(np.int32)
+            if env_shoe_np.shape != (self.nworld,) or np.any((env_shoe_np < 0) | (env_shoe_np >= self.num_shoes)):
+                raise ValueError(f"env_shoe_id must have shape ({self.nworld},) with values in 0..{self.num_shoes - 1}")
+        self.env_shoe_id = torch.as_tensor(env_shoe_np, dtype=torch.long, device=env.device)
+
         self.reset_mask = torch.zeros(self.nworld, dtype=torch.bool, device=env.device)
         self.reset_mask_wp = wp.from_torch(self.reset_mask, dtype=wp.bool)
         self.touch = torch.zeros((self.nworld, 4), device=env.device)
@@ -179,11 +491,82 @@ class ShoeContact:
         self.impulse = self.wrench_impulse[..., :3]
         self.heel_forefoot = torch.zeros((self.nworld, 4), device=env.device)
         self.applied_wrenches = wp.to_torch(self.sim.wp_data.xfrc_applied)
-        self._body_f, self._reaction, self._fore_mask = [], [], []
-        probes, coms = [], []
-        for side, path, offset, angles in (
-            ("r", right, cfg.right_offset_m, (cfg.right_pitch_deg, cfg.right_roll_deg, cfg.right_yaw_deg)),
-            ("l", left, cfg.left_offset_m, (cfg.left_pitch_deg, cfg.left_roll_deg, cfg.left_yaw_deg)),
+        self.applied_effort = wp.to_torch(self.sim.wp_data.qfrc_applied)
+        self.invalid = torch.zeros(self.nworld, dtype=torch.bool, device=env.device)
+        self.force_limited = torch.zeros_like(self.invalid)
+        self.stop_hit = torch.zeros(self.nworld, device=env.device)
+        self._invalid_wp = wp.from_torch(self.invalid, dtype=wp.bool)
+        self._stop_hit_wp = wp.from_torch(self.stop_hit)
+
+        self._groups = []
+        self.uses_plantar_mesh = False
+        self.has_moving_toes = False
+        for shoe_idx, prof in enumerate(profiles):
+            envs_np = np.flatnonzero(env_shoe_np == shoe_idx).astype(np.int32)
+            if not len(envs_np):
+                raise ValueError(f"Shoe profile {prof.name or shoe_idx!r} was assigned 0 environments")
+            group = self._build_shoe_group(
+                prof, shoe_idx, envs_np, env, robot, model, ColumnBed, FoundationConfig,
+                TOP_BONDED, TOP_FREE, TOP_PRESSED, PLANTAR_RAY_MAX_GAP_M,
+            )
+            self._groups.append(group)
+            self.uses_plantar_mesh |= group.uses_plantar_mesh
+            self.has_moving_toes |= any(t is not None for t in group.moving_toes)
+
+        if any(g.body_inertia_updates for g in self._groups):
+            missing = tuple(f for f in _SHOE_MASS_FIELDS if f not in self.sim._expanded_fields)
+            if missing:
+                self.sim.expand_model_fields(missing)
+            for g in self._groups:
+                for body_id, m_tot, c_tot, i_tot, q_tot in g.body_inertia_updates:
+                    self.sim.model.body_mass[g.envs_t, body_id] = float(m_tot)
+                    self.sim.model.body_ipos[g.envs_t, body_id] = torch.as_tensor(c_tot, dtype=torch.float32, device=env.device)
+                    self.sim.model.body_inertia[g.envs_t, body_id] = torch.as_tensor(i_tot, dtype=torch.float32, device=env.device)
+                    self.sim.model.body_iquat[g.envs_t, body_id] = torch.as_tensor(q_tot, dtype=torch.float32, device=env.device)
+            mjwarp.set_const(self.sim.wp_model, self.sim.wp_data)
+
+        # Keep single-group attributes directly reachable for scripts/tests using one shoe pair.
+        self.feet = self._groups[0].feet
+        self._moving_toes = self._groups[0].moving_toes
+        self.sole_probes = self._groups[0].probes_t
+        self.sole_probes_by_shoe = torch.stack([g.probes_t for g in self._groups])
+        self.mat_props = torch.stack([g.mat_props for g in self._groups])
+        self._com = self._groups[0].com
+
+    def _build_shoe_group(
+        self, prof: ShoeProfileCfg, shoe_idx: int, envs_np: np.ndarray, env, robot, model,
+        ColumnBed, FoundationConfig, TOP_BONDED: int, TOP_FREE: int, TOP_PRESSED: int, PLANTAR_RAY_MAX_GAP_M: float,
+    ) -> SimpleNamespace:
+        device = self.sim.wp_device
+        right = prof.right_artifact or os.environ.get("SHOEMIMIC_RIGHT_SHOE")
+        left = prof.left_artifact or os.environ.get("SHOEMIMIC_LEFT_SHOE")
+        if not right or not left:
+            raise ValueError("Set both Digital Shoe artifact paths or use SHOEMIMIC_RIGHT_SHOE and SHOEMIMIC_LEFT_SHOE")
+        values = (prof.friction, prof.right_pitch_deg, prof.left_pitch_deg, prof.right_roll_deg, prof.left_roll_deg,
+                  prof.right_yaw_deg, prof.left_yaw_deg, *prof.right_offset_m, *prof.left_offset_m)
+        if not np.isfinite(values).all() or prof.friction < 0:
+            raise ValueError("Shoe mount values must be finite and friction must be finite and nonnegative")
+
+        n_s = len(envs_np)
+        envs_t = torch.as_tensor(envs_np, dtype=torch.long, device=env.device)
+        envs_wp = wp.array(envs_np, dtype=wp.int32, device=device)
+        is_contig = bool(np.array_equal(envs_np, np.arange(envs_np[0], envs_np[0] + n_s, dtype=np.int32)))
+        sel = slice(int(envs_np[0]), int(envs_np[-1]) + 1) if is_contig else envs_t
+        global_mask = self.env_shoe_id == shoe_idx
+        group_reset = torch.zeros(n_s, dtype=torch.bool, device=env.device)
+        group_reset_wp = wp.from_torch(group_reset, dtype=wp.bool)
+
+        feet, moving_toes, body_f, reaction, fore_mask = [], [], [], [], []
+        probes, coms, mat_props, body_inertia_updates = [], [], [], []
+        uses_plantar = False
+        damping_time_s = 4 * env.physics_dt if prof.bristle_damping_time_s is None else prof.bristle_damping_time_s
+        neutral_kin = mujoco.MjData(self.sim.mj_model)
+        mujoco.mj_kinematics(self.sim.mj_model, neutral_kin)
+        for side, path, mesh_path, offset, angles, mass_override in (
+            ("r", right, prof.right_plantar_mesh, prof.right_offset_m,
+             (prof.right_pitch_deg, prof.right_roll_deg, prof.right_yaw_deg), prof.right_mass_kg),
+            ("l", left, prof.left_plantar_mesh, prof.left_offset_m,
+             (prof.left_pitch_deg, prof.left_roll_deg, prof.left_yaw_deg), prof.left_mass_kg),
         ):
             shoe = load_foot_shoe(path, side)
             body = int(robot.indexing.body_ids[robot.body_names.index(f"calcn_{side}")])
@@ -192,73 +575,225 @@ class ShoeContact:
             connection = np.where(geometry.top_bonded, TOP_BONDED, TOP_FREE)
             bonded = anchors[geometry.top_bonded]
             x_split = float(0.5 * (bonded[:, 0].min() + bonded[:, 0].max()))
-            fore_mask = anchors[:, 0] >= x_split
-            probes.append(np.stack((_sole_probes(anchors, ~fore_mask), _sole_probes(anchors, fore_mask))))
-            com_local = np.broadcast_to(self.sim.mj_model.body_ipos[body], (self.nworld, 3)).copy()
-            coms.append(self.sim.mj_model.body_ipos[body].astype(np.float32))
-            damping_time_s = 4 * env.physics_dt if cfg.bristle_damping_time_s is None else cfg.bristle_damping_time_s
+            fmask = anchors[:, 0] >= x_split
+            probes.append(np.stack((_sole_probes(anchors, ~fmask), _sole_probes(anchors, fmask))))
+            shoe_mass_kg = float(shoe.mass_kg if mass_override is None else mass_override)
+            if not np.isfinite(shoe_mass_kg) or shoe_mass_kg < 0.0:
+                raise ValueError(f"Shoe mass must be finite and nonnegative, got {shoe_mass_kg}")
+            up_local = neutral_kin.xmat[body].reshape(3, 3)[2, :]
+            m_tot, c_tot, i_tot, q_tot = _combine_body_with_shoe_mass(
+                self.sim.mj_model, body, anchors, geometry.rest_length_m, up_local, shoe_mass_kg,
+            )
+            if shoe_mass_kg > 0.0:
+                body_inertia_updates.append((body, m_tot, c_tot, i_tot, q_tot))
+            com_local = np.broadcast_to(c_tot, (n_s, 3)).astype(np.float32).copy()
+            coms.append(c_tot.astype(np.float32))
+            fcfg = FoundationConfig(
+                ground_height_m=0.0,
+                mu=prof.friction,
+                normal_damping=prof.normal_damping,
+                bristle_shear_fraction=prof.bristle_shear_fraction,
+                bristle_damping_time_s=damping_time_s,
+            )
+            mat_props.append(material_feature_vector(shoe.material, fcfg))
+            plantar_kwargs = {}
+            toe = None
+            toe_joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"mtp_angle_{side}") if model is not None else -1
+            if toe_joint >= 0 and not mesh_path:
+                raise ValueError("An unlocked MTP joint requires a registered plantar hull on each shoe")
+            if mesh_path:
+                uses_plantar = True
+                with np.load(mesh_path, allow_pickle=False) as mesh:
+                    if mesh["side"].item() != side:
+                        raise ValueError(f"{mesh_path}: plantar mesh side must be {side!r}")
+                    plantar_kwargs["plantar_surface"] = (mesh["vertices_m"], mesh["triangles"])
+                    plantar_kwargs["plantar_axis_local"] = tuple(mesh["axis_local"])
+                if toe_joint >= 0:
+                    import trimesh
+
+                    neutral = mujoco.MjData(model)
+                    mujoco.mj_forward(model, neutral)
+                    heel = model.body(f"calcn_{side}").id
+                    heel_basis = neutral.xmat[heel].reshape(3, 3)
+                    pivot = (neutral.xanchor[toe_joint] - neutral.xpos[heel]) @ heel_basis
+                    axis = neutral.xaxis[toe_joint] @ heel_basis
+                    up = np.asarray(plantar_kwargs["plantar_axis_local"])
+                    normal = np.cross(axis, up)
+                    verts, faces = plantar_kwargs["plantar_surface"]
+                    heel_v, heel_f, _ = trimesh.intersections.slice_faces_plane(verts, faces, -normal, pivot)
+                    toe_v, toe_f, _ = trimesh.intersections.slice_faces_plane(verts, faces, normal, pivot)
+                    if not len(heel_f) or not len(toe_f):
+                        raise ValueError(f"{mesh_path}: plantar patch must cross the MTP axis")
+                    plantar_kwargs.update(plantar_surface=(heel_v, heel_f), per_world_plantar=True)
+                    plantar_kwargs["ground_force_limit_n"] = 8.0 * float(model.body_mass.sum() * abs(model.opt.gravity[2]))
+                    toe_v = toe_v.astype(np.float32)
+                    toe_mesh = wp.Mesh(
+                        points=wp.array(toe_v, dtype=wp.vec3, device=device),
+                        indices=wp.array(toe_f.astype(np.int32).ravel(), device=device),
+                    )
+                    mtp = _ToeSurface()
+                    mtp.mesh = toe_mesh.id
+                    center = (toe_v.max(axis=0) + toe_v.min(axis=0)) * 0.5
+                    mtp.center = wp.vec3(*center)
+                    mtp.radius = float(np.linalg.norm(toe_v - center, axis=1).max() + 0.001)
+                    mtp.pivot = wp.vec3(*pivot)
+                    mtp.axis = wp.vec3(*axis)
+                    local_id = robot.joint_names.index(f"mtp_angle_{side}")
+                    mtp.qadr = int(robot.indexing.joint_q_adr[local_id])
+                    mtp.vadr = int(robot.indexing.joint_v_adr[local_id])
+                    mtp.q0 = float(model.qpos0[model.jnt_qposadr[toe_joint]])
+                    mtp.cutoff = PLANTAR_RAY_MAX_GAP_M
+                    mtp.free = TOP_FREE
+                    mtp.pressed = TOP_PRESSED
+                    local_dof = model.jnt_dofadr[toe_joint]
+                    inertia = np.empty((model.nv, model.nv))
+                    mujoco.mj_fullM(model, neutral, inertia)
+                    moment_arm = np.cross(anchors - pivot, up) @ axis
+                    distal = (anchors - pivot) @ normal > 0.0
+                    mtp.dt = self.dt
+                    mtp.inertia_over_dt = float(inertia[local_dof, local_dof]) / self.dt
+                    mtp.damping = float(model.dof_damping[local_dof])
+                    mtp.spring = float(model.jnt_stiffness[toe_joint])
+                    mtp.min_angle, mtp.max_angle = (float(x) - mtp.q0 for x in model.jnt_range[toe_joint])
+                    mtp.max_rate = 0.2 * geometry.spacing_m / (self.dt * float(np.abs(moment_arm[distal]).max()))
+                    toe = SimpleNamespace(
+                        surface=mtp, mesh=toe_mesh, up=wp.vec3(*up),
+                        moment_arm=wp.array(moment_arm.astype(np.float32), device=device),
+                    )
             bed = ColumnBed(
-                anchors,
-                geometry.rest_length_m,
-                geometry.area_m2,
-                geometry.neighbors,
-                geometry.spacing_m,
-                connection,
-                shoe.material,
-                FoundationConfig(
-                    ground_height_m=0.0,
-                    mu=cfg.friction,
-                    normal_damping=cfg.normal_damping,
-                    bristle_shear_fraction=cfg.bristle_shear_fraction,
-                    bristle_damping_time_s=damping_time_s,
-                ),
-                np.arange(self.nworld, dtype=np.int32),
-                wp.array(com_local, dtype=wp.vec3, device=device),
-                device=device,
+                anchors, geometry.rest_length_m, geometry.area_m2, geometry.neighbors, geometry.spacing_m,
+                connection, shoe.material, fcfg, np.arange(n_s, dtype=np.int32),
+                wp.array(com_local, dtype=wp.vec3, device=device), device=device, **plantar_kwargs,
             )
             bed.set_timesteps(env.physics_dt)
+            if toe is not None:
+                n = bed.column_count
+                toe.heel_connection = wp.clone(bed.bed.connection[:n])
+                toe.heel_gap = wp.clone(bed.bed.top_gap[:n])
+                toe.on_toe = wp.zeros(n_s * n, dtype=wp.bool, device=device)
+                toe.force_invalid = wp.to_torch(bed.bed.force_invalid)
+                toe.force_limited = wp.to_torch(bed.bed.force_limited)
+            moving_toes.append(toe)
             carrier = SimpleNamespace(
-                body_q=wp.zeros(self.nworld, dtype=wp.transform, device=device),
-                body_qd=wp.zeros(self.nworld, dtype=wp.spatial_vector, device=device),
-                body_f=wp.zeros(self.nworld, dtype=wp.spatial_vector, device=device),
+                body_q=wp.zeros(n_s, dtype=wp.transform, device=device),
+                body_qd=wp.zeros(n_s, dtype=wp.spatial_vector, device=device),
+                body_f=wp.zeros(n_s, dtype=wp.spatial_vector, device=device),
             )
-            self.feet.append((body, bed, carrier, wp.to_torch(bed.bed.normal_force)))
-            self._body_f.append(wp.to_torch(carrier.body_f))
-            self._reaction.append(wp.to_torch(bed.bed.reaction).view(self.nworld, -1))
-            self._fore_mask.append(torch.as_tensor(fore_mask, dtype=torch.float32, device=env.device).unsqueeze(-1))
-        self.sole_probes = torch.as_tensor(np.stack(probes), dtype=torch.float32, device=env.device)
-        self._com = np.stack(coms).astype(np.float32)
+            feet.append((body, bed, carrier, wp.to_torch(bed.bed.normal_force)))
+            body_f.append(wp.to_torch(carrier.body_f))
+            reaction.append(wp.to_torch(bed.bed.reaction).view(n_s, -1))
+            fore_mask.append(torch.as_tensor(fmask, dtype=torch.float32, device=env.device).unsqueeze(-1))
+        return SimpleNamespace(
+            nworld=n_s, envs_np=envs_np, envs_t=envs_t, envs_wp=envs_wp, slice=slice(int(envs_np[0]), int(envs_np[-1]) + 1) if is_contig else None,
+            sel=sel, global_mask=global_mask, reset_mask=group_reset, reset_mask_wp=group_reset_wp,
+            feet=feet, moving_toes=moving_toes, body_f=body_f, reaction=reaction, fore_mask=fore_mask,
+            probes_t=torch.as_tensor(np.stack(probes), dtype=torch.float32, device=env.device),
+            com=np.stack(coms).astype(np.float32),
+            mat_props=torch.tensor(mat_props, dtype=torch.float32, device=env.device),
+            uses_plantar_mesh=uses_plantar,
+            body_inertia_updates=body_inertia_updates,
+        )
 
-    def shoe_prior_data(self) -> tuple[torch.Tensor, ...]:
-        """Static mounted shoe column geometry and Hyperfoam parameters for the learned world-model contact head."""
-        from digital_shoe.column_bed import TOP_BONDED
+    def shoe_prior_data(self, include_material: bool = False) -> tuple[torch.Tensor, ...]:
+        """Mounted shoe geometry, neutral plantar clearance, MTP lever arms, and Hyperfoam params for the world model."""
+        from digital_shoe.column_bed import TOP_BONDED, TOP_PRESSED
 
         dev = self.touch.device
-        max_cols = max(bed.column_count for _, bed, _, _ in self.feet)
-        anchors = torch.zeros((2, max_cols, 3), dtype=torch.float32, device=dev)
-        rest = torch.ones((2, max_cols), dtype=torch.float32, device=dev)
-        area = torch.zeros((2, max_cols), dtype=torch.float32, device=dev)
-        fore = torch.zeros((2, max_cols), dtype=torch.float32, device=dev)
-        ground_h = torch.zeros((2,), dtype=torch.float32, device=dev)
-        params = torch.zeros((2, 9), dtype=torch.float32, device=dev)
+        S = self.num_shoes
+        max_cols = max(bed.column_count for g in self._groups for _, bed, _, _ in g.feet)
+        anchors = torch.zeros((S, 2, max_cols, 3), dtype=torch.float32, device=dev)
+        rest = torch.ones((S, 2, max_cols), dtype=torch.float32, device=dev)
+        area = torch.zeros((S, 2, max_cols), dtype=torch.float32, device=dev)
+        fore = torch.zeros((S, 2, max_cols), dtype=torch.float32, device=dev)
+        gap0 = torch.zeros((S, 2, max_cols), dtype=torch.float32, device=dev)
+        arm_mtp = torch.zeros((S, 2, max_cols), dtype=torch.float32, device=dev)
+        p_axis = torch.zeros((S, 2, 3), dtype=torch.float32, device=dev)
+        p_axis[..., 2] = 1.0
+        tilted = torch.zeros((S, 2), dtype=torch.float32, device=dev)
+        ground_h = torch.zeros((S, 2), dtype=torch.float32, device=dev)
+        params = torch.zeros((S, 2, 9), dtype=torch.float32, device=dev)
+        com = torch.zeros((S, 2, 3), dtype=torch.float32, device=dev)
         param_keys = ("g_eq", "alpha", "g_eq2", "alpha2", "beta", "one_minus_two_poisson",
                       "stretch_floor", "onset_stretch", "onset_pressure")
-        for i, (_, bed, _, _) in enumerate(self.feet):
-            c = bed.column_count
-            anchors[i, :c] = torch.as_tensor(bed.anchor_local, dtype=torch.float32, device=dev)
-            rest[i, :c] = torch.as_tensor(bed.rest_len, dtype=torch.float32, device=dev)
-            raw_area = np.broadcast_to(np.asarray(bed.area, np.float32), (c,))
-            bonded = np.asarray(bed.connection, np.int32) == TOP_BONDED
-            area[i, :c] = torch.as_tensor(np.where(bonded, raw_area, 0.0).astype(np.float32), device=dev)
-            fore[i, :c] = self._fore_mask[i].squeeze(-1)
-            ground_h[i] = float(bed.config.ground_height_m)
-            p0 = bed.bed.params.numpy()[0]
-            params[i] = torch.tensor([float(p0[k]) for k in param_keys], dtype=torch.float32, device=dev)
-        com = torch.as_tensor(self._com, dtype=torch.float32, device=dev)
-        return (anchors, rest, area, fore, com, ground_h, params)
+        wp_dev = self.sim.wp_device
+        for s_idx, g in enumerate(self._groups):
+            com[s_idx] = torch.as_tensor(g.com, dtype=torch.float32, device=dev)
+            for i, (_, bed, _, _) in enumerate(g.feet):
+                c = bed.column_count
+                anchors[s_idx, i, :c] = torch.as_tensor(bed.anchor_local, dtype=torch.float32, device=dev)
+                rest[s_idx, i, :c] = torch.as_tensor(bed.rest_len, dtype=torch.float32, device=dev)
+                raw_area = np.broadcast_to(np.asarray(bed.area, np.float32), (c,))
+                toe = g.moving_toes[i]
+                if toe is not None:
+                    q_neut = wp.full((1, toe.surface.qadr + 1), toe.surface.q0, dtype=float, device=wp_dev)
+                    env0 = wp.zeros(1, dtype=wp.int32, device=wp_dev)
+                    conn_wp = wp.empty(c, dtype=int, device=wp_dev)
+                    gap_wp = wp.empty(c, dtype=float, device=wp_dev)
+                    on_toe_wp = wp.empty(c, dtype=wp.bool, device=wp_dev)
+                    wp.launch(
+                        _moving_plantar_rays, (1, c),
+                        inputs=[env0, toe.surface, q_neut, toe.up, c, bed.bed.anchor_local, bed.bed.rest_len,
+                                toe.heel_connection, toe.heel_gap],
+                        outputs=[conn_wp, gap_wp, on_toe_wp], device=wp_dev,
+                    )
+                    conn = conn_wp.numpy()
+                    gap_np = gap_wp.numpy()
+                    on_toe = on_toe_wp.numpy()
+                    active = (conn == TOP_PRESSED) | (conn == TOP_BONDED)
+                    gap0[s_idx, i, :c] = torch.as_tensor(np.where(active, gap_np, 0.0), dtype=torch.float32, device=dev)
+                    p_axis[s_idx, i] = torch.as_tensor(bed.plantar_axis_local, dtype=torch.float32, device=dev)
+                    tilted[s_idx, i] = 1.0
+                    arm_mtp[s_idx, i, :c] = torch.where(torch.as_tensor(on_toe, device=dev), wp.to_torch(toe.moment_arm), 0.0)
+                elif bed.tilted_plantar:
+                    conn = bed.bed.connection.numpy()[:c]
+                    active = (conn == TOP_PRESSED) | (conn == TOP_BONDED)
+                    gap0[s_idx, i, :c] = torch.as_tensor(np.where(active, bed.bed.top_gap.numpy()[:c], 0.0), dtype=torch.float32, device=dev)
+                    p_axis[s_idx, i] = torch.as_tensor(bed.plantar_axis_local, dtype=torch.float32, device=dev)
+                    tilted[s_idx, i] = 1.0
+                else:
+                    active = np.asarray(bed.connection, np.int32) == TOP_BONDED
+                area[s_idx, i, :c] = torch.as_tensor(np.where(active, raw_area, 0.0).astype(np.float32), device=dev)
+                fore[s_idx, i, :c] = g.fore_mask[i].squeeze(-1)
+                ground_h[s_idx, i] = float(bed.config.ground_height_m)
+                p0 = bed.bed.params.numpy()[0]
+                params[s_idx, i] = torch.tensor([float(p0[k]) for k in param_keys], dtype=torch.float32, device=dev)
+        out = (anchors, rest, area, fore, com, ground_h, params, gap0, arm_mtp, p_axis, tilted)
+        if S == 1 and not include_material:
+            return tuple(x.squeeze(0) for x in out)
+        return out + ((self.mat_props,) if include_material else ())
 
     def begin_step(self) -> None:
         self.wrench_impulse.zero_()
+        if self.has_moving_toes:
+            self.invalid.zero_()
+            self.force_limited.zero_()
+            self.stop_hit.zero_()
+
+    def finish_substep(self, *, scoped: bool = False) -> None:
+        if not self.has_moving_toes:
+            return
+        stream = nullcontext() if scoped else wp.ScopedStream(
+            wp.stream_from_torch(torch.cuda.current_stream(self.touch.device))
+        )
+        with stream:
+            d = self.sim.wp_data
+            for g in self._groups:
+                for toe in g.moving_toes:
+                    if toe is not None:
+                        wp.launch(
+                            _project_toe_stop, g.nworld,
+                            inputs=[g.envs_wp, toe.surface, d.qpos, d.qvel],
+                            outputs=[self._invalid_wp, self._stop_hit_wp], device=self.sim.wp_device,
+                        )
+
+    def clean_transition(self, state, next_state):
+        """Quarantine numerical failures instead of using them as dynamics targets."""
+        valid = ~(self.invalid | (passive_shoe_state_error(next_state) > 1.0))
+        safe = tuple(
+            torch.where(valid.reshape(-1, *([1] * (x.ndim - 1))), x, x0)
+            for x0, x in zip(state, next_state, strict=True)
+        )
+        return safe, valid
 
     def heading_contact_targets(self, root_R: torch.Tensor, include_moments: bool = False) -> torch.Tensor:
         """Heading-frame contact targets: 10D (linear impulses + heel/forefoot) or 16D (6D wrench impulses + heel/forefoot)."""
@@ -286,30 +821,54 @@ class ShoeContact:
                 mjwarp.kinematics(m, d)
                 mjwarp.com_pos(m, d)
                 mjwarp.com_vel(m, d)
-            for i, (body, bed, carrier, normal) in enumerate(self.feet):
-                wp.launch(
-                    _read_carrier,
-                    self.nworld,
-                    inputs=[
-                        body,
-                        self.root,
-                        d.xpos,
-                        d.xquat,
-                        d.xipos,
-                        d.subtree_com,
-                        d.cvel,
-                        carrier.body_q,
-                        carrier.body_qd,
-                    ],
-                    device=device,
-                )
-                bed.apply(carrier)
-                wp.launch(_write_wrench, self.nworld, inputs=[body, carrier.body_f, d.xfrc_applied], device=device)
-                self.touch[:, 2 * i].copy_(normal)
-                self.wrench_impulse[:, i].add_(self._body_f[i], alpha=self.dt)
-                fore = (self._reaction[i] @ self._fore_mask[i]).squeeze(-1)
-                self.heel_forefoot[:, 2 * i].copy_(normal - fore)
-                self.heel_forefoot[:, 2 * i + 1].copy_(fore)
+            for g in self._groups:
+                for i, (body, bed, carrier, normal) in enumerate(g.feet):
+                    wp.launch(
+                        _read_carrier,
+                        g.nworld,
+                        inputs=[
+                            g.envs_wp, body, self.root, d.xpos, d.xquat, d.xipos, d.subtree_com, d.cvel,
+                            carrier.body_q, carrier.body_qd,
+                        ],
+                        device=device,
+                    )
+                    toe = g.moving_toes[i]
+                    if toe is not None:
+                        n = bed.column_count
+                        wp.launch(
+                            _moving_plantar_rays, (g.nworld, n),
+                            inputs=[g.envs_wp, toe.surface, d.qpos, toe.up, n, bed.bed.anchor_local, bed.bed.rest_len,
+                                    toe.heel_connection, toe.heel_gap],
+                            outputs=[bed.bed.connection, bed.bed.top_gap, toe.on_toe], device=device,
+                        )
+                    bed.apply(carrier)
+                    if toe is not None:
+                        if g.slice is not None:
+                            self.invalid[g.slice].logical_or_(toe.force_invalid)
+                            self.force_limited[g.slice].logical_or_(toe.force_limited)
+                        else:
+                            self.invalid.index_put_((g.envs_t,), self.invalid[g.envs_t] | toe.force_invalid)
+                            self.force_limited.index_put_((g.envs_t,), self.force_limited[g.envs_t] | toe.force_limited)
+                        wp.launch_tiled(
+                            _apply_toe_torque, dim=g.nworld, block_dim=128,
+                            inputs=[g.envs_wp, toe.surface, n, toe.on_toe, toe.moment_arm, d.qpos, d.qvel,
+                                    bed.bed.carried, bed.bed.carried_force],
+                            outputs=[d.qfrc_applied], device=device,
+                        )
+                    wp.launch(_write_wrench, g.nworld, inputs=[g.envs_wp, body, carrier.body_f, d.xfrc_applied], device=device)
+                    fore = (g.reaction[i] @ g.fore_mask[i]).squeeze(-1)
+                    if g.slice is not None:
+                        sl = g.slice
+                        self.touch[sl, 2 * i].copy_(normal)
+                        self.wrench_impulse[sl, i].add_(g.body_f[i], alpha=self.dt)
+                        self.heel_forefoot[sl, 2 * i].copy_(normal - fore)
+                        self.heel_forefoot[sl, 2 * i + 1].copy_(fore)
+                    else:
+                        idx = g.envs_t
+                        self.touch[:, 2 * i].index_copy_(0, idx, normal)
+                        self.wrench_impulse[:, i].index_add_(0, idx, g.body_f[i], alpha=self.dt)
+                        self.heel_forefoot[:, 2 * i].index_copy_(0, idx, normal - fore)
+                        self.heel_forefoot[:, 2 * i + 1].index_copy_(0, idx, fore)
 
     def reset(self, ids: torch.Tensor, *, masked: bool = False) -> None:
         if masked:
@@ -321,9 +880,16 @@ class ShoeContact:
             nullcontext() if masked else wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(self.touch.device)))
         )
         with stream_scope:
-            for body, bed, _, _ in self.feet:
-                bed.reset(self.reset_mask_wp)
-                self.applied_wrenches[:, body].masked_fill_(self.reset_mask[:, None], 0.0)
+            for g in self._groups:
+                g.reset_mask.copy_(self.reset_mask[g.sel])
+                local_mask = self.reset_mask & g.global_mask
+                for (body, bed, _, _), toe in zip(g.feet, g.moving_toes, strict=True):
+                    bed.reset(g.reset_mask_wp)
+                    self.applied_wrenches[:, body].masked_fill_(local_mask[:, None], 0.0)
+                    if toe is not None:
+                        self.applied_effort[:, toe.surface.vadr].masked_fill_(local_mask, 0.0)
+                        wp.to_torch(bed.bed.normal_force).masked_fill_(g.reset_mask, 0.0)
+                        wp.to_torch(bed.bed.carried_force).masked_fill_(g.reset_mask, 0.0)
         self.touch.masked_fill_(self.reset_mask[:, None], 0.0)
         self.wrench_impulse.masked_fill_(self.reset_mask[:, None, None], 0.0)
         self.heel_forefoot.masked_fill_(self.reset_mask[:, None], 0.0)
@@ -561,6 +1127,10 @@ def _ogden_p_and_dp(stretch: float, mu: float, a: float, beta: float, om2nu: flo
     return p, dp_ds
 
 
+_PRIOR_MIN_UP_Z = wp.constant(0.10)
+_PRIOR_FULL_UP_Z = wp.constant(0.45)
+
+
 @wp.kernel
 def _shoe_prior_fwd(
     Pf: wp.array2d[wp.vec3],
@@ -568,16 +1138,23 @@ def _shoe_prior_fwd(
     Vf: wp.array2d[wp.vec3],
     Wf: wp.array2d[wp.vec3],
     H_t: wp.array[wp.mat33],
-    anc: wp.array2d[wp.vec3],
-    rest: wp.array2d[float],
-    area: wp.array2d[float],
-    fore: wp.array2d[float],
-    com: wp.array[wp.vec3],
-    ground_h: wp.array[float],
-    params: wp.array2d[float],
-    tot_area: wp.array[float],
+    q_mtp: wp.array2d[float],
+    shoe_id: wp.array[int],
+    anc: wp.array3d[wp.vec3],
+    rest: wp.array3d[float],
+    area: wp.array3d[float],
+    fore: wp.array3d[float],
+    gap0: wp.array3d[float],
+    arm_mtp: wp.array3d[float],
+    p_axis: wp.array2d[wp.vec3],
+    tilted: wp.array2d[float],
+    com: wp.array2d[wp.vec3],
+    ground_h: wp.array2d[float],
+    params: wp.array3d[float],
+    tot_area: wp.array2d[float],
     dt_half: float,
     solid_pa: float,
+    cutoff: float,
     B: int,
     C_cols: int,
     out: wp.array4d[float],
@@ -587,6 +1164,7 @@ def _shoe_prior_fwd(
     rem = tid - inst * (B * 2)
     bi = rem // 2
     f = rem - bi * 2
+    s = shoe_id[bi]
     t_off = float(inst) * dt_half
 
     pf_z = Pf[bi, f][2]
@@ -594,18 +1172,32 @@ def _shoe_prior_fwd(
     vf_z = Vf[bi, f][2]
     wf = Wf[bi, f]
     ht = H_t[bi]
-    com_w = rf * com[f]
-    gh = ground_h[f]
+    com_w = rf * com[s, f]
+    gh = ground_h[s, f]
 
-    g_eq = params[f, 0]
-    alpha = params[f, 1]
-    g_eq2 = params[f, 2]
-    alpha2 = params[f, 3]
-    beta = params[f, 4]
-    om2nu = params[f, 5]
-    s_floor = params[f, 6]
-    onset_s = params[f, 7]
-    onset_p = params[f, 8]
+    w_up = float(1.0)
+    inv_cos = float(1.0)
+    if tilted[s, f] != 0.0:
+        up_z = (rf * p_axis[s, f])[2]
+        if up_z <= _PRIOR_MIN_UP_Z:
+            for k in range(7):
+                out[inst, bi, f, k] = 0.0
+            return
+        t_up = wp.clamp((up_z - _PRIOR_MIN_UP_Z) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z), 0.0, 1.0)
+        w_up = t_up * t_up * (3.0 - 2.0 * t_up)
+        inv_cos = 1.0 / wp.max(up_z, _PRIOR_FULL_UP_Z)
+    scale = w_up * inv_cos
+    sin_qm = wp.sin(q_mtp[bi, f])
+
+    g_eq = params[s, f, 0]
+    alpha = params[s, f, 1]
+    g_eq2 = params[s, f, 2]
+    alpha2 = params[s, f, 3]
+    beta = params[s, f, 4]
+    om2nu = params[s, f, 5]
+    s_floor = params[s, f, 6]
+    onset_s = params[s, f, 7]
+    onset_p = params[s, f, 8]
     floor_cap = (onset_s > 0.0) and (onset_s < s_floor)
 
     fz_sum = float(0.0)
@@ -616,18 +1208,22 @@ def _shoe_prior_fwd(
     ms_val = float(0.0)
 
     for c in range(C_cols):
-        ar = area[f, c]
+        ar = area[s, f, c]
         if ar <= 0.0:
             continue
-        off_w = rf * anc[f, c]
+        arm_m = arm_mtp[s, f, c]
+        gap_c = gap0[s, f, c] + arm_m * sin_qm
+        if arm_m != 0.0 and gap_c > cutoff:
+            continue
+        off_w = rf * anc[s, f, c]
         vz = vf_z + wf[0] * off_w[1] - wf[1] * off_w[0]
         zc = pf_z + off_w[2] + t_off * vz
-        pen = gh - zc
+        pen = (gh - zc) * inv_cos - gap_c
         if pen > 0.0:
-            strain = pen / rest[f, c]
+            strain = pen / rest[s, f, c]
             if strain > ms_val:
                 ms_val = strain
-            af_sum = af_sum + ar
+            af_sum = af_sum + ar * w_up
             stretch = wp.max(1.0 - strain, s_floor)
             p1, _ = _ogden_p_and_dp(stretch, g_eq, alpha, beta, om2nu)
             p2, _ = _ogden_p_and_dp(stretch, g_eq2, alpha2, beta, om2nu)
@@ -637,9 +1233,9 @@ def _shoe_prior_fwd(
                     p = p + solid_pa * (strain - (1.0 - s_floor))
             elif (1.0 - strain) < onset_s:
                 p = onset_p + solid_pa * (strain - (1.0 - onset_s))
-            fn = p * ar
+            fn = p * ar * scale
             fz_sum = fz_sum + fn
-            ff_sum = ff_sum + fn * fore[f, c]
+            ff_sum = ff_sum + fn * fore[s, f, c]
             arm = ht * (off_w - com_w)
             mx_sum = mx_sum + fn * arm[1]
             my_sum = my_sum - fn * arm[0]
@@ -649,7 +1245,7 @@ def _shoe_prior_fwd(
     out[inst, bi, f, 2] = ff_sum * 1.0e-3
     out[inst, bi, f, 3] = mx_sum * 1.0e-2
     out[inst, bi, f, 4] = my_sum * 1.0e-2
-    out[inst, bi, f, 5] = af_sum / tot_area[f]
+    out[inst, bi, f, 5] = af_sum / tot_area[s, f]
     out[inst, bi, f, 6] = wp.min(ms_val, 1.5)
 
 
@@ -660,15 +1256,23 @@ def _shoe_prior_bwd(
     Vf: wp.array2d[wp.vec3],
     Wf: wp.array2d[wp.vec3],
     H_t: wp.array[wp.mat33],
-    anc: wp.array2d[wp.vec3],
-    rest: wp.array2d[float],
-    area: wp.array2d[float],
-    fore: wp.array2d[float],
-    com: wp.array[wp.vec3],
-    ground_h: wp.array[float],
-    params: wp.array2d[float],
+    q_mtp: wp.array2d[float],
+    shoe_id: wp.array[int],
+    anc: wp.array3d[wp.vec3],
+    rest: wp.array3d[float],
+    area: wp.array3d[float],
+    fore: wp.array3d[float],
+    gap0: wp.array3d[float],
+    arm_mtp: wp.array3d[float],
+    p_axis: wp.array2d[wp.vec3],
+    tilted: wp.array2d[float],
+    com: wp.array2d[wp.vec3],
+    ground_h: wp.array2d[float],
+    params: wp.array3d[float],
+    tot_area: wp.array2d[float],
     dt_half: float,
     solid_pa: float,
+    cutoff: float,
     B: int,
     C_cols: int,
     grad_out: wp.array4d[float],
@@ -677,12 +1281,14 @@ def _shoe_prior_bwd(
     g_Vf: wp.array2d[wp.vec3],
     g_Wf: wp.array2d[wp.vec3],
     g_H_t: wp.array[wp.mat33],
+    g_qmtp: wp.array2d[float],
 ):
     tid = wp.tid()
     inst = tid // (B * 2)
     rem = tid - inst * (B * 2)
     bi = rem // 2
     f = rem - bi * 2
+    s = shoe_id[bi]
     t_off = float(inst) * dt_half
 
     pf_z = Pf[bi, f][2]
@@ -690,38 +1296,66 @@ def _shoe_prior_bwd(
     vf_z = Vf[bi, f][2]
     wf = Wf[bi, f]
     ht = H_t[bi]
-    com_f = com[f]
+    com_f = com[s, f]
     com_w = rf * com_f
-    gh = ground_h[f]
+    gh = ground_h[s, f]
 
-    g_eq = params[f, 0]
-    alpha = params[f, 1]
-    g_eq2 = params[f, 2]
-    alpha2 = params[f, 3]
-    beta = params[f, 4]
-    om2nu = params[f, 5]
-    s_floor = params[f, 6]
-    onset_s = params[f, 7]
-    onset_p = params[f, 8]
+    is_tilted = tilted[s, f] != 0.0
+    w_up = float(1.0)
+    dw_dupz = float(0.0)
+    inv_cos = float(1.0)
+    dinvcos_dupz = float(0.0)
+    axis_f = p_axis[s, f]
+    if is_tilted:
+        up_z = (rf * axis_f)[2]
+        if up_z <= _PRIOR_MIN_UP_Z:
+            return
+        t_up = wp.clamp((up_z - _PRIOR_MIN_UP_Z) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z), 0.0, 1.0)
+        w_up = t_up * t_up * (3.0 - 2.0 * t_up)
+        if up_z > _PRIOR_MIN_UP_Z and up_z < _PRIOR_FULL_UP_Z:
+            dw_dupz = 6.0 * t_up * (1.0 - t_up) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z)
+        cos_eff = wp.max(up_z, _PRIOR_FULL_UP_Z)
+        inv_cos = 1.0 / cos_eff
+        if up_z > _PRIOR_FULL_UP_Z:
+            dinvcos_dupz = -inv_cos * inv_cos
+    scale = w_up * inv_cos
+    qm = q_mtp[bi, f]
+    sin_qm = wp.sin(qm)
+    cos_qm = wp.cos(qm)
+
+    g_eq = params[s, f, 0]
+    alpha = params[s, f, 1]
+    g_eq2 = params[s, f, 2]
+    alpha2 = params[s, f, 3]
+    beta = params[s, f, 4]
+    om2nu = params[s, f, 5]
+    s_floor = params[s, f, 6]
+    onset_s = params[s, f, 7]
+    onset_p = params[s, f, 8]
     floor_cap = (onset_s > 0.0) and (onset_s < s_floor)
 
     g_fz = (grad_out[inst, bi, f, 0] + grad_out[inst, bi, f, 1]) * 1.0e-3
     g_ff = (grad_out[inst, bi, f, 2] - grad_out[inst, bi, f, 1]) * 1.0e-3
     g_mx = grad_out[inst, bi, f, 3] * 1.0e-2
     g_my = grad_out[inst, bi, f, 4] * 1.0e-2
+    g_af = grad_out[inst, bi, f, 5] / tot_area[s, f]
     g_ms = grad_out[inst, bi, f, 6]
 
     ms_val = float(0.0)
     ms_col = int(-1)
     if g_ms != 0.0:
         for c in range(C_cols):
-            if area[f, c] <= 0.0:
+            if area[s, f, c] <= 0.0:
                 continue
-            off_w = rf * anc[f, c]
+            arm_m = arm_mtp[s, f, c]
+            gap_c = gap0[s, f, c] + arm_m * sin_qm
+            if arm_m != 0.0 and gap_c > cutoff:
+                continue
+            off_w = rf * anc[s, f, c]
             vz = vf_z + wf[0] * off_w[1] - wf[1] * off_w[0]
-            pen = gh - (pf_z + off_w[2] + t_off * vz)
+            pen = (gh - (pf_z + off_w[2] + t_off * vz)) * inv_cos - gap_c
             if pen > 0.0:
-                st_c = pen / rest[f, c]
+                st_c = pen / rest[s, f, c]
                 if st_c > ms_val:
                     ms_val = st_c
                     ms_col = c
@@ -730,22 +1364,29 @@ def _shoe_prior_bwd(
     acc_vfz = float(0.0)
     acc_wfx = float(0.0)
     acc_wfy = float(0.0)
+    acc_qm = float(0.0)
+    acc_wup = float(0.0)
+    acc_invcos = float(0.0)
     acc_comw = wp.vec3(0.0, 0.0, 0.0)
     acc_rf = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     acc_ht = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     ht_t = wp.transpose(ht)
 
     for c in range(C_cols):
-        ar = area[f, c]
+        ar = area[s, f, c]
         if ar <= 0.0:
             continue
-        anc_c = anc[f, c]
+        arm_m = arm_mtp[s, f, c]
+        gap_c = gap0[s, f, c] + arm_m * sin_qm
+        if arm_m != 0.0 and gap_c > cutoff:
+            continue
+        anc_c = anc[s, f, c]
         off_w = rf * anc_c
         vz = vf_z + wf[0] * off_w[1] - wf[1] * off_w[0]
         zc = pf_z + off_w[2] + t_off * vz
-        pen = gh - zc
+        pen = (gh - zc) * inv_cos - gap_c
         if pen > 0.0:
-            rc = rest[f, c]
+            rc = rest[s, f, c]
             strain = pen / rc
             stretch = wp.max(1.0 - strain, s_floor)
             p1, dp1 = _ogden_p_and_dp(stretch, g_eq, alpha, beta, om2nu)
@@ -760,18 +1401,25 @@ def _shoe_prior_bwd(
                 p = onset_p + solid_pa * (strain - (1.0 - onset_s))
                 dp_dstrain = solid_pa
 
-            fn = p * ar
+            fn_base = p * ar
+            fn = fn_base * scale
             d_rel = off_w - com_w
             arm = ht * d_rel
-            g_fn = g_fz + g_ff * fore[f, c] + g_mx * arm[1] - g_my * arm[0]
-            gz = -g_fn * (ar * dp_dstrain / rc)
+            g_fn = g_fz + g_ff * fore[s, f, c] + g_mx * arm[1] - g_my * arm[0]
+            g_pen = g_fn * scale * (ar * dp_dstrain / rc)
             if c == ms_col and ms_val < 1.5:
-                gz = gz - g_ms / rc
+                g_pen = g_pen + g_ms / rc
+            gz = -g_pen * inv_cos
 
             acc_pfz = acc_pfz + gz
             acc_vfz = acc_vfz + t_off * gz
             acc_wfx = acc_wfx + t_off * off_w[1] * gz
             acc_wfy = acc_wfy - t_off * off_w[0] * gz
+            if arm_m != 0.0:
+                acc_qm = acc_qm - g_pen * (arm_m * cos_qm)
+            if is_tilted:
+                acc_wup = acc_wup + g_fn * fn_base * inv_cos + g_af * ar
+                acc_invcos = acc_invcos + g_pen * (gh - zc) + g_fn * fn_base * w_up
 
             g_arm = wp.vec3(-g_my * fn, g_mx * fn, 0.0)
             g_drel = ht_t * g_arm
@@ -781,11 +1429,15 @@ def _shoe_prior_bwd(
             acc_ht = acc_ht + wp.outer(g_arm, d_rel)
 
     acc_rf = acc_rf + wp.outer(acc_comw, com_f)
+    if is_tilted:
+        g_upz = acc_wup * dw_dupz + acc_invcos * dinvcos_dupz
+        acc_rf = acc_rf + wp.outer(wp.vec3(0.0, 0.0, g_upz), axis_f)
     wp.atomic_add(g_Pf, bi, f, wp.vec3(0.0, 0.0, acc_pfz))
     wp.atomic_add(g_Vf, bi, f, wp.vec3(0.0, 0.0, acc_vfz))
     wp.atomic_add(g_Wf, bi, f, wp.vec3(acc_wfx, acc_wfy, 0.0))
     wp.atomic_add(g_Rf, bi, f, acc_rf)
     wp.atomic_add(g_H_t, bi, acc_ht)
+    wp.atomic_add(g_qmtp, bi, f, acc_qm)
 
 
 def _warp_stream(dev, torch_dev):
@@ -796,13 +1448,16 @@ def _warp_stream(dev, torch_dev):
 
 @torch.library.custom_op("shoemimic::shoe_prior_fwd", mutates_args=())
 def _shoe_prior_fwd_op(
-    Pf: torch.Tensor, Rf: torch.Tensor, Vf: torch.Tensor, Wf: torch.Tensor, H_t: torch.Tensor,
+    Pf: torch.Tensor, Rf: torch.Tensor, Vf: torch.Tensor, Wf: torch.Tensor, H_t: torch.Tensor, q_mtp: torch.Tensor,
+    shoe_id: torch.Tensor,
     anc: torch.Tensor, rest: torch.Tensor, area: torch.Tensor, fore: torch.Tensor,
+    gap0: torch.Tensor, arm_mtp: torch.Tensor, p_axis: torch.Tensor, tilted: torch.Tensor,
     com: torch.Tensor, ground_h: torch.Tensor, params: torch.Tensor, tot_area: torch.Tensor,
-    dt_half: float, solid_pa: float,
+    dt_half: float, solid_pa: float, cutoff: float,
 ) -> torch.Tensor:
-    Pf_c, Rf_c, Vf_c, Wf_c, H_c = (x.float().contiguous() for x in (Pf, Rf, Vf, Wf, H_t))
-    B, C_cols = Pf_c.shape[0], anc.shape[1]
+    Pf_c, Rf_c, Vf_c, Wf_c, H_c, qm_c = (x.float().contiguous() for x in (Pf, Rf, Vf, Wf, H_t, q_mtp))
+    sid_c = shoe_id.to(torch.int32).contiguous()
+    B, C_cols = Pf_c.shape[0], anc.shape[2]
     out = Pf_c.new_empty((2, B, 2, 7))
     dev = wp.device_from_torch(Pf_c.device)
     st = _warp_stream(dev, Pf_c.device)
@@ -812,9 +1467,11 @@ def _shoe_prior_fwd_op(
         dim=2 * B * 2,
         inputs=[
             wf(Pf_c, wp.vec3), wf(Rf_c, wp.mat33), wf(Vf_c, wp.vec3), wf(Wf_c, wp.vec3), wf(H_c, wp.mat33),
+            wf(qm_c, wp.float32), wf(sid_c, wp.int32),
             wf(anc, wp.vec3), wf(rest, wp.float32), wf(area, wp.float32), wf(fore, wp.float32),
+            wf(gap0, wp.float32), wf(arm_mtp, wp.float32), wf(p_axis, wp.vec3), wf(tilted, wp.float32),
             wf(com, wp.vec3), wf(ground_h, wp.float32), wf(params, wp.float32), wf(tot_area, wp.float32),
-            dt_half, solid_pa, B, C_cols, wf(out, wp.float32),
+            dt_half, solid_pa, cutoff, B, C_cols, wf(out, wp.float32),
         ],
         stream=st,
         device=dev,
@@ -823,21 +1480,25 @@ def _shoe_prior_fwd_op(
 
 
 @_shoe_prior_fwd_op.register_fake
-def _(Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, tot_area, dt_half, solid_pa):
+def _(Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
+      com, ground_h, params, tot_area, dt_half, solid_pa, cutoff):
     return Pf.new_empty((2, Pf.shape[0], 2, 7), dtype=torch.float32)
 
 
 @torch.library.custom_op("shoemimic::shoe_prior_bwd", mutates_args=())
 def _shoe_prior_bwd_op(
-    Pf: torch.Tensor, Rf: torch.Tensor, Vf: torch.Tensor, Wf: torch.Tensor, H_t: torch.Tensor,
+    Pf: torch.Tensor, Rf: torch.Tensor, Vf: torch.Tensor, Wf: torch.Tensor, H_t: torch.Tensor, q_mtp: torch.Tensor,
+    shoe_id: torch.Tensor,
     anc: torch.Tensor, rest: torch.Tensor, area: torch.Tensor, fore: torch.Tensor,
-    com: torch.Tensor, ground_h: torch.Tensor, params: torch.Tensor,
-    dt_half: float, solid_pa: float, grad_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    Pf_c, Rf_c, Vf_c, Wf_c, H_c = (x.float().contiguous() for x in (Pf, Rf, Vf, Wf, H_t))
-    B, C_cols = Pf_c.shape[0], anc.shape[1]
+    gap0: torch.Tensor, arm_mtp: torch.Tensor, p_axis: torch.Tensor, tilted: torch.Tensor,
+    com: torch.Tensor, ground_h: torch.Tensor, params: torch.Tensor, tot_area: torch.Tensor,
+    dt_half: float, solid_pa: float, cutoff: float, grad_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    Pf_c, Rf_c, Vf_c, Wf_c, H_c, qm_c = (x.float().contiguous() for x in (Pf, Rf, Vf, Wf, H_t, q_mtp))
+    sid_c = shoe_id.to(torch.int32).contiguous()
+    B, C_cols = Pf_c.shape[0], anc.shape[2]
     go = grad_out.float().contiguous()
-    g_Pf, g_Rf, g_Vf, g_Wf, g_Ht = (torch.zeros_like(x) for x in (Pf_c, Rf_c, Vf_c, Wf_c, H_c))
+    g_Pf, g_Rf, g_Vf, g_Wf, g_Ht, g_qm = (torch.zeros_like(x) for x in (Pf_c, Rf_c, Vf_c, Wf_c, H_c, qm_c))
     dev = wp.device_from_torch(Pf_c.device)
     st = _warp_stream(dev, Pf_c.device)
     wf = lambda t, dt: wp.from_torch(t, dtype=dt, requires_grad=False)
@@ -846,41 +1507,47 @@ def _shoe_prior_bwd_op(
         dim=2 * B * 2,
         inputs=[
             wf(Pf_c, wp.vec3), wf(Rf_c, wp.mat33), wf(Vf_c, wp.vec3), wf(Wf_c, wp.vec3), wf(H_c, wp.mat33),
+            wf(qm_c, wp.float32), wf(sid_c, wp.int32),
             wf(anc, wp.vec3), wf(rest, wp.float32), wf(area, wp.float32), wf(fore, wp.float32),
-            wf(com, wp.vec3), wf(ground_h, wp.float32), wf(params, wp.float32),
-            dt_half, solid_pa, B, C_cols, wf(go, wp.float32),
+            wf(gap0, wp.float32), wf(arm_mtp, wp.float32), wf(p_axis, wp.vec3), wf(tilted, wp.float32),
+            wf(com, wp.vec3), wf(ground_h, wp.float32), wf(params, wp.float32), wf(tot_area, wp.float32),
+            dt_half, solid_pa, cutoff, B, C_cols, wf(go, wp.float32),
             wf(g_Pf, wp.vec3), wf(g_Rf, wp.mat33), wf(g_Vf, wp.vec3), wf(g_Wf, wp.vec3), wf(g_Ht, wp.mat33),
+            wf(g_qm, wp.float32),
         ],
         stream=st,
         device=dev,
     )
-    return g_Pf, g_Rf, g_Vf, g_Wf, g_Ht
+    return g_Pf, g_Rf, g_Vf, g_Wf, g_Ht, g_qm
 
 
 @_shoe_prior_bwd_op.register_fake
-def _(Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, dt_half, solid_pa, grad_out):
+def _(Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
+      com, ground_h, params, tot_area, dt_half, solid_pa, cutoff, grad_out):
     return (
         Pf.new_empty(Pf.shape, dtype=torch.float32),
         Rf.new_empty(Rf.shape, dtype=torch.float32),
         Vf.new_empty(Vf.shape, dtype=torch.float32),
         Wf.new_empty(Wf.shape, dtype=torch.float32),
         H_t.new_empty(H_t.shape, dtype=torch.float32),
+        q_mtp.new_empty(q_mtp.shape, dtype=torch.float32),
     )
 
 
 def _shoe_prior_setup_context(ctx, inputs, output):
-    Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, _tot_area, dt_half, solid_pa = inputs
-    ctx.save_for_backward(Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params)
-    ctx.meta = (float(dt_half), float(solid_pa))
+    Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted, com, ground_h, params, tot_area, dt_half, solid_pa, cutoff = inputs
+    ctx.save_for_backward(Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted, com, ground_h, params, tot_area)
+    ctx.meta = (float(dt_half), float(solid_pa), float(cutoff))
 
 
 def _shoe_prior_autograd(ctx, grad_out):
-    Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params = ctx.saved_tensors
-    dt_half, solid_pa = ctx.meta
-    g_Pf, g_Rf, g_Vf, g_Wf, g_Ht = _shoe_prior_bwd_op(
-        Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, dt_half, solid_pa, grad_out
+    Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted, com, ground_h, params, tot_area = ctx.saved_tensors
+    dt_half, solid_pa, cutoff = ctx.meta
+    g_Pf, g_Rf, g_Vf, g_Wf, g_Ht, g_qm = _shoe_prior_bwd_op(
+        Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
+        com, ground_h, params, tot_area, dt_half, solid_pa, cutoff, grad_out,
     )
-    return (g_Pf, g_Rf, g_Vf, g_Wf, g_Ht) + (None,) * 10
+    return (g_Pf, g_Rf, g_Vf, g_Wf, g_Ht, g_qm) + (None,) * 16
 
 
 _shoe_prior_fwd_op.register_autograd(_shoe_prior_autograd, setup_context=_shoe_prior_setup_context)
@@ -889,10 +1556,34 @@ _shoe_prior_fwd_op.register_autograd(_shoe_prior_autograd, setup_context=_shoe_p
 _WP_READY = False
 
 
-def shoe_prior_warp(Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, tot_area, dt_half: float, solid_pa: float) -> torch.Tensor:
+def shoe_prior_warp(
+    Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, tot_area, dt_half: float, solid_pa: float,
+    q_mtp=None, gap0=None, arm_mtp=None, p_axis=None, tilted=None, cutoff: float = 0.015, shoe_id=None,
+) -> torch.Tensor:
     """Fused Warp kernel computing shape ``(2, B, 2, 7)`` analytical Hyperfoam footprint features on CUDA."""
     global _WP_READY
     if not _WP_READY:
         wp.init()
         _WP_READY = True
-    return _shoe_prior_fwd_op(Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, tot_area, dt_half, solid_pa)
+    if q_mtp is None:
+        q_mtp = Pf.new_zeros((Pf.shape[0], 2), dtype=torch.float32)
+    if gap0 is None:
+        gap0 = torch.zeros_like(rest)
+    if arm_mtp is None:
+        arm_mtp = torch.zeros_like(rest)
+    if p_axis is None:
+        p_axis = anc.new_zeros(anc.shape[:-2] + (3,))
+        p_axis[..., 2] = 1.0
+    if tilted is None:
+        tilted = anc.new_zeros(anc.shape[:-2])
+    if anc.ndim == 3:
+        anc, rest, area, fore, com, ground_h, params, tot_area, gap0, arm_mtp, p_axis, tilted = (
+            t.unsqueeze(0)
+            for t in (anc, rest, area, fore, com, ground_h, params, tot_area, gap0, arm_mtp, p_axis, tilted)
+        )
+    if shoe_id is None:
+        shoe_id = Pf.new_zeros((Pf.shape[0],), dtype=torch.int32)
+    return _shoe_prior_fwd_op(
+        Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
+        com, ground_h, params, tot_area, dt_half, solid_pa, cutoff,
+    )

@@ -91,3 +91,21 @@ register_mjlab_task(
     rl_cfg=_shod_rl,
     runner_cls=SuperMimicRunner,
 )
+
+_passive_mtp_env = mshuman700_flat_tracking_env_cfg(
+    locomotion=True, muscle_obs=False, digital_shoes=True, passive_mtp=True,
+)
+_passive_mtp_env.rewards = deepcopy(_shod_3d_speed_env.rewards)
+_passive_mtp_rl = deepcopy(_shod_rl)
+_passive_mtp_rl.experiment_name = "mshuman700_passive_mtp_tracking"
+_passive_mtp_rl.wm_contact_head = True
+_passive_mtp_rl.wm_shoe_prior = False
+register_mjlab_task(
+    task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF-3D-Forward-Speed-Passive-MTP",
+    env_cfg=_passive_mtp_env,
+    play_env_cfg=mshuman700_flat_tracking_env_cfg(
+        play=True, locomotion=True, muscle_obs=False, digital_shoes=True, passive_mtp=True,
+    ),
+    rl_cfg=_passive_mtp_rl,
+    runner_cls=SuperMimicRunner,
+)

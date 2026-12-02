@@ -88,6 +88,8 @@ def sync_run_names(logs, view):
                 name = parts[2] if len(parts) == 3 else event.parent.parent.name
                 description = name.replace("-", " ").replace("_", " ")
                 link_event(event, view / f"{description} ({' '.join(parts[:2])})")
+    for event in logs.glob(f"multi-shoe-pilot/train/*/{EVENT_FILES}"):
+        link_event(event, view / f"Multi-shoe - {event.parent.name.replace('-', ' ')}")
 
 
 class HeldOutMetrics:

@@ -40,6 +40,18 @@ def _set_grads(m, seed: int):
         p.grad = torch.randn(p.shape, generator=g)
 
 
+def test_masked_normalizer_ignores_failed_physics_samples():
+    norm = RunningNorm(2)
+    norm.no_sync = True
+    values = torch.tensor([[1.0, 2.0], [float("nan"), 1e24], [3.0, 6.0]])
+    norm.update(values, torch.tensor([True, False, True]))
+    torch.testing.assert_close(norm.mean, torch.tensor([2.0, 4.0]))
+    torch.testing.assert_close(norm.var, torch.tensor([1.0, 4.0]))
+    norm.update(values, torch.zeros(3, dtype=torch.bool))
+    assert norm.count.item() == 2
+    torch.testing.assert_close(norm.mean, torch.tensor([2.0, 4.0]))
+
+
 def test_muon_adam_puts_exactly_the_hidden_matrices_on_muon():
     pi = _policy()
     opt = MuonAdam(pi, [pi.enc, pi.dec], lr=1e-3, fused=False)

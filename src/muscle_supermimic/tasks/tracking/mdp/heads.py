@@ -88,7 +88,7 @@ _mv = mv3
 
 class TrackingHeads:
     def __init__(self, kin: SkeletonKinematics, motion: MotionLib, geometry: MuscleGeometry, lookahead: int = 5,
-                 stride: int = 20):  # fmt: skip
+                 stride: int = 20, *, passive_joints: tuple[str, ...] = ()):  # fmt: skip
         assert kin.tracked_on_root[0], "the first tracked body must be rigid with the root (MuscleMimic's main site)"
         self.kin, self.motion, self.geo, self.lookahead, self.stride = kin, motion, geometry, lookahead, stride
         self.nq = kin.num_q
@@ -101,6 +101,9 @@ class TrackingHeads:
         # the root velocity of its reward [R^T v, w body] and the relative site quantities
         m = motion
         self.ref_q, self.ref_qd = kin.full_joint_state(m.q, m.qd)
+        tracked_joints = [i for i, name in enumerate(kin.info.joint_names) if name not in passive_joints]
+        self.n_tracked_joints = len(tracked_joints)
+        self.tracked_joints = torch.as_tensor(tracked_joints, device=self.ref_q.device) if passive_joints else slice(None)
         Rp = m.root_R @ kin.R_off.T
         w_body = _mv(Rp.transpose(-1, -2), m.root_w)
         self.ref_root_qvel = torch.cat((m.root_v, w_body), -1)
@@ -225,10 +228,12 @@ class TrackingHeads:
         Rr = m.root_R[f]
         dyaw = torch.atan2(Rr[..., 1, 0], Rr[..., 0, 0]) - torch.atan2(R[..., 1, 0], R[..., 0, 0])
         q, qd = self.joints(ctx)
-        return torch.cat((e_root, torch.sin(dyaw).unsqueeze(-1), torch.cos(dyaw).unsqueeze(-1), self.ref_q[f] - q, self.ref_qd[f] - qd), -1)
+        j = self.tracked_joints
+        return torch.cat((e_root, torch.sin(dyaw).unsqueeze(-1), torch.cos(dyaw).unsqueeze(-1),
+                          (self.ref_q[f] - q)[..., j], (self.ref_qd[f] - qd)[..., j]), -1)
 
     def critic_extras_dim(self) -> int:
-        return 3 + 2 + 2 * self.ref_q.shape[-1]
+        return 3 + 2 + 2 * self.n_tracked_joints
 
 
 # ---------------- analytic term implementations (signature: (heads, ctx, **params)) ----------------
@@ -238,13 +243,15 @@ class TrackingHeads:
 def mimic_qpos(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     """Root position and every joint (squared errors, averaged) plus the root quaternion's angle."""
     f = ctx.f
-    e = torch.cat(((h.motion.root_p[f] - ctx.S[0]) ** 2, (h.ref_q[f] - h.joints(ctx)[0]) ** 2), -1).mean(-1)
+    error = (h.ref_q[f] - h.joints(ctx)[0])[..., h.tracked_joints]
+    e = torch.cat(((h.motion.root_p[f] - ctx.S[0]) ** 2, error ** 2), -1).mean(-1)
     return torch.exp(-w_exp * (e + rot_angle(h.motion.root_R[f], ctx.S[1])))
 
 
 def mimic_qvel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     f = ctx.f
-    e = torch.cat(((h.ref_root_qvel[f] - h.pelvis(ctx)[1]) ** 2, (h.ref_qd[f] - h.joints(ctx)[1]) ** 2), -1).mean(-1)
+    error = (h.ref_qd[f] - h.joints(ctx)[1])[..., h.tracked_joints]
+    e = torch.cat(((h.ref_root_qvel[f] - h.pelvis(ctx)[1]) ** 2, error ** 2), -1).mean(-1)
     return torch.exp(-w_exp * e)
 
 
@@ -359,6 +366,18 @@ def bad_root_pos_dev(h: TrackingHeads, ctx: StepCtx, threshold: float, soft_widt
 def bad_root_ori_dev(h: TrackingHeads, ctx: StepCtx, threshold: float, soft_width: float | None = None) -> torch.Tensor:
     """Geodesic angle between robot and reference root orientations (heading included)."""
     return _exceeds(rot_angle(h.motion.root_R[ctx.f], ctx.S[1]), threshold, soft_width)
+
+
+def passive_shoe_state_error(S) -> torch.Tensor:
+    """Dimensionless envelope for numerical failures well outside the FR3 gait."""
+    p, R, v, w, q, qd, act, touch = S
+    rate = torch.stack((_norm(v) / 20.0, _norm(w) / 80.0, qd.abs().amax(-1) / 150.0), dim=-1).amax(-1)
+    nonfinite = ~torch.isfinite(torch.cat((p, R.flatten(-2), v, w, q, qd, act, touch), dim=-1)).all(-1)
+    return torch.where(nonfinite, torch.inf, rate)
+
+
+def bad_passive_shoe_state(h: TrackingHeads, ctx: StepCtx, soft_width: float | None = None) -> torch.Tensor:
+    return _exceeds(passive_shoe_state_error(ctx.S), 1.0, soft_width)
 
 
 def analytic(fn):

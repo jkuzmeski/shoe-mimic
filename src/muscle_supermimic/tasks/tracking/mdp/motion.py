@@ -46,31 +46,41 @@ def motion_files(path: str) -> list[str]:
         return [path]
     with open(path) as f:
         lines = [line.split("#", 1)[0].strip() for line in f]
-    files = [os.path.join(os.path.dirname(path), line) for line in lines if line]
+    base_dir = os.path.dirname(path)
+    files = [line if os.path.isabs(line) else os.path.join(base_dir, line) for line in lines if line]
     missing = [f for f in files if not os.path.isfile(f)]
     if missing:
         raise FileNotFoundError(f"{path}: {len(missing)} of {len(files)} listed clips missing, e.g. {missing[:3]}")
     return files
 
 
-def load_clip(path: str, info: ModelInfo, R_off: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+def _reference_joint_pos(q, columns, info, passive_joints):
+    missing = [name for name in info.indep_names if name not in columns and name not in passive_joints]
+    assert not missing, f"no data for joints {missing}"
+    if all(name in columns for name in info.indep_names):
+        return q[:, [columns[name] for name in info.indep_names]]
+    out = np.empty((len(q), len(info.indep_names)), dtype=q.dtype)
+    for i, (name, joint) in enumerate(zip(info.indep_names, info.indep_ids, strict=True)):
+        out[:, i] = q[:, columns[name]] if name in columns else info.m.qpos0[info.m.jnt_qposadr[joint]]
+    return out
+
+
+def load_clip(path: str, info: ModelInfo, R_off: np.ndarray, passive_joints=()) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """-> (fps, root_pos (T,3), root_quat (T,4) canonical wxyz, joint_pos (T,J) in ``info.indep_names`` order)."""
     data = np.load(path, allow_pickle=False)
     if "qpos" in data.files:
-        return (float(data["frequency"]),) + trajectory_to_canonical(data, info, R_off)
+        return (float(data["frequency"]),) + trajectory_to_canonical(data, info, R_off, passive_joints)
     q = np.asarray(data["joint_pos"], dtype=np.float64)
     if "joint_names" in data.files:
         names = [str(n) for n in data["joint_names"]]
     else:
         names = ModelInfo(mshuman700.compiled_model()).indep_names
     assert q.shape[1] == len(names), f"{path}: joint_pos has {q.shape[1]} columns for {len(names)} joint names"
-    missing = [n for n in info.indep_names if n not in names]
-    assert not missing, f"{path}: no data for joints {missing}"
-    q = q[:, [names.index(n) for n in info.indep_names]]
+    q = _reference_joint_pos(q, {n: i for i, n in enumerate(names)}, info, passive_joints)
     return float(data["fps"]), np.asarray(data["root_pos"], np.float64), np.asarray(data["root_quat"], np.float64), q
 
 
-def trajectory_to_canonical(data, info: ModelInfo, R_off: np.ndarray):
+def trajectory_to_canonical(data, info: ModelInfo, R_off: np.ndarray, passive_joints=()):
     """MuscleMimic trajectory (root free joint + named joints in ``qpos``) -> canonical root pose + independent
     joint angles. The trajectory's free joint must be the model's root."""
     names = [str(n) for n in data["joint_names"]]
@@ -83,10 +93,9 @@ def trajectory_to_canonical(data, info: ModelInfo, R_off: np.ndarray):
         f"the first joint must be the root free joint {info.root_joint_name!r}, got {names[0]!r}"
     )
     assert "split_points" not in data.files or len(data["split_points"]) == 2, "several trajectories in one file"
-    missing = [n for n in info.indep_names if n not in names]
-    assert not missing, f"no data for joints {missing}"
     R = quat_to_mat(torch.from_numpy(qpos[:, 3:7])) @ torch.from_numpy(R_off)
-    return qpos[:, :3].copy(), mat_to_quat(R).numpy(), qpos[:, [adr[names.index(n)] for n in info.indep_names]]
+    q = _reference_joint_pos(qpos, dict(zip(names, adr[:-1], strict=True)), info, passive_joints)
+    return qpos[:, :3].copy(), mat_to_quat(R).numpy(), q
 
 
 def load_force_targets(
@@ -136,15 +145,16 @@ def load_force_targets(
 
 class MotionLib:
     def __init__(self, files: list[str], kin: SkeletonKinematics, control_dt: float, device: str, bin_frames: int = 50,
-                 *, force_targets: bool = False, force_xy_targets: bool = False):
+                 *, force_targets: bool = False, force_xy_targets: bool = False, passive_joints=()):
         assert files, "no motion clips"
         self.device, self.dt, self.bin_frames = device, control_dt, bin_frames
+        self.files = [os.path.abspath(f) for f in files]
         info, R_off = kin.info, kin.R_off.double().cpu().numpy()
-        base = os.path.commonpath([os.path.dirname(os.path.abspath(f)) for f in files])
-        self.names = [os.path.splitext(os.path.relpath(os.path.abspath(f), base))[0] for f in files]
+        base = os.path.commonpath([os.path.dirname(f) for f in self.files])
+        self.names = [os.path.splitext(os.path.relpath(f, base))[0] for f in self.files]
         ps, qs, js, lens, src_frames = [], [], [], [], []
         for f in files:
-            fps, p, quat, j = load_clip(f, info, R_off)
+            fps, p, quat, j = load_clip(f, info, R_off, passive_joints)
             p, quat, j = (torch.tensor(x, dtype=torch.float32) for x in (p, quat, j))
             # resample to the control rate
             T_src = p.shape[0]
@@ -217,9 +227,9 @@ class MotionLib:
 
     @staticmethod
     def from_path(path: str, kin: SkeletonKinematics, control_dt: float, device: str, bin_frames: int = 50,
-                  *, force_targets: bool = False, force_xy_targets: bool = False) -> MotionLib:
+                  *, force_targets: bool = False, force_xy_targets: bool = False, passive_joints=()) -> MotionLib:
         return MotionLib(motion_files(path), kin, control_dt, device, bin_frames, force_targets=force_targets,
-                         force_xy_targets=force_xy_targets)
+                         force_xy_targets=force_xy_targets, passive_joints=passive_joints)
 
     def ref_state(self, f: torch.Tensor):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]

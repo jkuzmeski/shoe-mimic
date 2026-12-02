@@ -13,7 +13,7 @@ import torch
 from muscle_supermimic.rl.supermimic.networks import _ogden_term
 from muscle_supermimic.tasks.tracking.mdp.motion import motion_files
 from muscle_supermimic.tasks.tracking.scripts.evaluate import build
-from muscle_supermimic.utils.rotations import mat_to_quat, mm3, mv3, quat_to_mat, so3_exp, so3_log, yaw_mat
+from muscle_supermimic.utils.rotations import mat_to_quat, mv3, quat_to_mat, yaw_mat
 
 
 class _SubstepHook:
@@ -27,14 +27,21 @@ class _SubstepHook:
         self._orig_apply = shoe_contact.apply
         self.foot_info = []
         for i, (_, bed, _, _) in enumerate(shoe_contact.feet):
-            bonded = torch.as_tensor(np.asarray(bed.connection) == TOP_BONDED, device=shoe_contact.touch.device)
-            fore = shoe_contact._fore_mask[i].squeeze(-1) > 0.5
+            phys_bonded = torch.as_tensor(np.asarray(bed.connection) == TOP_BONDED, device=shoe_contact.touch.device)
+            bonded = (
+                torch.ones(bed.column_count, dtype=torch.bool, device=shoe_contact.touch.device)
+                if shoe_contact.uses_plantar_mesh
+                else phys_bonded
+            )
+            fore_masks = getattr(shoe_contact, "_fore_mask", shoe_contact._groups[0].fore_mask)
+            fore = fore_masks[i].squeeze(-1) > 0.5
             rest = torch.as_tensor(np.array(bed.rest_len, dtype=np.float32, copy=True), device=shoe_contact.touch.device)
             area = torch.as_tensor(np.array(np.broadcast_to(np.asarray(bed.area, np.float32), (bed.column_count,)), copy=True), device=rest.device)
             p0 = bed.bed.params.numpy()[0]
             s_floor = float(p0["stretch_floor"])
             anc_local = np.asarray(bed.anchor_local, dtype=np.float32)
-            anc_b = anc_local[bonded.cpu().numpy()]
+            anc_plot = anc_local[bonded.cpu().numpy()]
+            anc_b = anc_local[phys_bonded.cpu().numpy()]
             x_split = float(0.5 * (anc_b[:, 0].min() + anc_b[:, 0].max()))
             self.foot_info.append({
                 "bed": bed,
@@ -43,7 +50,7 @@ class _SubstepHook:
                 "bonded_fore": bonded & fore,
                 "rest": rest,
                 "area": area,
-                "anc_zx": anc_b[:, [2, 0]],  # (width z, length x) in calcn frame
+                "anc_zx": anc_plot[:, [2, 0]],  # (width z, length x) in calcn frame
                 "x_split": x_split,
                 "bonded_area": float(area[bonded].sum().item()),
                 "s_floor": s_floor,
@@ -204,7 +211,7 @@ def _micro_prior_16(
     end_for_hf: bool = False,
 ) -> torch.Tensor:
     """Evaluate generalized K-microsample Hyperfoam prior (16D heading-frame impulse/load targets)."""
-    anchors, rest, area, fore, com, ground_h, params = shoe_data
+    anchors, rest, area, fore, com, ground_h, params = shoe_data[:7]
     kin = cmd.kin
     tracked = [kin.body_names[i] for i in kin.tracked_idx]
     all_b = not all(n in tracked for n in ("calcn_r", "calcn_l"))
@@ -322,78 +329,6 @@ def _load_moment_refs(motion_file: str, m, control_dt: float) -> tuple[np.ndarra
 
 
 @torch.no_grad()
-def _run_kinematic_replay(
-    env, runner, hook: _SubstepHook, clip_idx: int = 0, moment_refs=None
-) -> dict:
-    """Replay the reference clips at physics_dt (0.5 ms) through the exact live ShoeContact ColumnBed."""
-    u, cmd = env.unwrapped, runner.cmd
-    m = cmd.motion
-    C = len(m.names)
-    dec = u.cfg.decimation
-    dt = u.step_dt
-    ids = torch.arange(C, device=u.device)
-
-    u.reset(env_ids=ids)
-    cmd.shoe_contact.reset(ids)
-    hook.reset_step()
-
-    records = _init_records(with_wm=False, with_kin=True)
-    max_steps = int(m.clip_len.max().item()) - 1
-    alive_ever = torch.ones(C, dtype=torch.bool, device=u.device)
-
-    for step_idx in range(max_steps):
-        f0 = m.clip_start + step_idx
-        alive = (step_idx < (m.clip_len - 1)) & alive_ever
-        if not bool(alive.any()):
-            break
-        f0c = torch.minimum(f0, m.clip_end)
-        f1c = torch.minimum(f0 + 1, m.clip_end)
-
-        p0, R0, v0, w0, q0, qd0 = m.ref_state(f0c)
-        p1, R1, v1, w1, q1, qd1 = m.ref_state(f1c)
-        dR = so3_log(mm3(R0.transpose(-1, -2), R1))
-
-        # Capture start-of-step state S_t cleanly before stepping substeps.
-        _write_sim_state(u, cmd, p0, R0, v0, w0, q0, qd0)
-        S_t = cmd.read_state()
-        cmd.shoe_contact.begin_step()
-
-        with hook:
-            for sub in range(dec):
-                alpha = (sub + 1) / dec
-                ps = p0 + alpha * (p1 - p0)
-                Rs = mm3(R0, so3_exp(alpha * dR))
-                vs = v0 + alpha * (v1 - v0)
-                ws = w0 + alpha * (w1 - w0)
-                qs = q0 + alpha * (q1 - q0)
-                qds = qd0 + alpha * (qd1 - qd0)
-                _write_sim_state(u, cmd, ps, Rs, vs, ws, qs, qds)
-                cmd.shoe_contact.apply()
-
-        _append_step(records, cmd, hook.step_summary(), S_t, f0c, alive, S1=cmd.read_state(), moment_refs=moment_refs)
-
-    return _finalize_records(records, runner, m.names, clip_idx=clip_idx)
-
-
-def _write_sim_state(u, cmd, p, R, v, w, q, qd) -> None:
-    import warp as wp
-
-    q = torch.clamp(q, cmd.kin.q_lo, cmd.kin.q_hi)
-    q_full, qd_full = cmd.kin.full_joint_state(q, qd)
-    R_body = R @ cmd.kin.R_off.T
-    quat = mat_to_quat(R_body)
-    w_body = mv3(R_body.transpose(-1, -2), w)
-    idx = cmd.robot.indexing
-    wp_d = u.sim.wp_data
-    qp = wp.to_torch(wp_d.qpos)
-    qv = wp.to_torch(wp_d.qvel)
-    qp[:, idx.free_joint_q_adr] = torch.cat((p + u.scene.env_origins, quat), -1)
-    qv[:, idx.free_joint_v_adr] = torch.cat((v, w_body), -1)
-    qp[:, idx.joint_q_adr] = q_full
-    qv[:, idx.joint_v_adr] = qd_full
-
-
-@torch.no_grad()
 def _run_policy_rollout(
     env, runner, hook: _SubstepHook, ckpt_path: str,
     clip_idx: int = 0, moment_refs=None, capture_gif: bool = False,
@@ -412,9 +347,12 @@ def _run_policy_rollout(
     if wm_sd is not None:
         if "inc_norm.mean" not in wm_sd and "out_norm.mean" in wm_sd:
             wm_sd = {**wm_sd, **{f"inc_norm.{k}": wm_sd[f"out_norm.{k}"] for k in ("mean", "var", "count")}}
-        runner.wm.load_state_dict(wm_sd, strict=False)
-        runner.wm.eval()
-        has_wm = True
+        cur_sd = runner.wm.state_dict()
+        compat = {k: v for k, v in wm_sd.items() if k in cur_sd and v.shape == cur_sd[k].shape}
+        if len(compat) == len(cur_sd):
+            runner.wm.load_state_dict(compat, strict=True)
+            runner.wm.eval()
+            has_wm = True
 
     obs = env.reset()[0]
     from tensordict import TensorDict
@@ -1003,9 +941,20 @@ def _plot_grf(results: dict[str, dict], out_path: Path, dt: float = 0.01) -> Non
                 ax.set_xlabel("Time [s]", fontsize=9.5)
             ax.grid(alpha=0.3)
             ax.legend(fontsize=7.5, loc="upper right")
+            # Keep Ref & Policy readable if unprojected rigid kin_replay spikes off-scale under passive-MTP plantar hulls.
+            pol_vals = [ref_c] + [
+                fn(np.asarray(results[lab]["_trace"]["grf_xyz_clip0"], dtype=np.float32)[:tmax], si)
+                for lab in labels if lab != "kin_replay"
+            ]
+            finite_vals = np.concatenate([v[np.isfinite(v)] for v in pol_vals if np.isfinite(v).any()])
+            if len(finite_vals):
+                lo, hi = float(finite_vals.min()), float(finite_vals.max())
+                pad = max(0.12 * (hi - lo), 50.0)
+                ax.set_ylim(lo - pad, hi + pad)
 
     clip_name = tr0.get("clip_name", "clip")
-    fig.suptitle(f"3D Ground Reaction Forces — {clip_name} (Ref vs Replay vs Policy)", fontsize=12.5, fontweight="bold")
+    fig.suptitle(f"3D Ground Reaction Forces — {clip_name} (Ref vs {' vs '.join(labels)})",
+                 fontsize=12.5, fontweight="bold")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, bbox_inches="tight")
@@ -1032,7 +981,9 @@ def _plot_joint_kinematics(results: dict[str, dict], out_path: Path, dt: float =
         ("ankle_angle", "Ankle Dorsiflexion (+) [deg]"),
         ("subtalar_angle", "Subtalar Angle (+) [deg]"),
     ]
-    fig, axes = plt.subplots(len(joints), 2, figsize=(15.5, 13.0), dpi=150, sharex=True)
+    if "mtp_angle_r" in names:
+        joints.append(("mtp_angle", "MTP Toe Dorsiflexion (+) [deg]"))
+    fig, axes = plt.subplots(len(joints), 2, figsize=(15.5, 2.6 * len(joints)), dpi=150, sharex=True)
     for ri, (base, ylabel) in enumerate(joints):
         for si, (sfx, side_name) in enumerate((("r", "Right Limb"), ("l", "Left Limb"))):
             ax = axes[ri, si]
@@ -1122,109 +1073,177 @@ def _plot_joint_moments(results: dict[str, dict], out_path: Path, dt: float = 0.
 
 
 def _plot_shoe_deformation(results: dict[str, dict], hook: _SubstepHook, out_path: Path, dt: float = 0.01) -> None:
-    """Dedicated shoe deformation figure: sole pressure, delta pressure, A/P profile, strain traces, usage metrics."""
+    """Dedicated shoe deformation figure: sole pressure & strain heatmaps, A/P profile, heel/forefoot loads, usage."""
     import matplotlib.pyplot as plt
     from matplotlib.gridspec import GridSpec
 
     labels = list(results.keys())
-    ref_lab, pol_lab = labels[0], labels[-1]
-    tr_ref, tr_pol = results[ref_lab]["_trace"], results[pol_lab]["_trace"]
-
     fig = plt.figure(figsize=(15.5, 12.0), dpi=150)
-    gs = GridSpec(3, 4, figure=fig, height_ratios=[1.15, 1.05, 1.0], hspace=0.36, wspace=0.30)
+    gs = GridSpec(3, 4, figure=fig, height_ratios=[1.15, 1.05, 1.0], hspace=0.38, wspace=0.30)
 
-    press_all = [
-        np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi], dtype=np.float32)
-        for lab in (ref_lab, pol_lab) for fi in (0, 1)
-        if len(results[lab]["_trace"]["col_press_mean_kpa"][fi])
-    ]
-    vmax_p = float(max(np.percentile(np.concatenate(press_all), 99.5), 1.0)) if press_all else 200.0
-    sc_ref = None
-    for col_i, lab, fi, title in (
-        (0, ref_lab, 1, f"{ref_lab} — Left"),
-        (1, ref_lab, 0, f"{ref_lab} — Right"),
-        (2, pol_lab, 1, f"{pol_lab} — Left"),
-        (3, pol_lab, 0, f"{pol_lab} — Right"),
-    ):
-        ax = fig.add_subplot(gs[0, col_i])
+    x_all = np.concatenate([hook.foot_info[fi]["anc_zx"][:, 1] * 100.0 for fi in (0, 1)])
+    edges = np.linspace(float(x_all.min()) - 0.1, float(x_all.max()) + 0.1, 18)
+    ctrs = 0.5 * (edges[:-1] + edges[1:])
+
+    def _draw_sole(ax, fi: int, val: np.ndarray, *, cmap: str, vmin: float, vmax: float,
+                   title: str, ylabel: bool, split_color: str = "cyan"):
         zx = hook.foot_info[fi]["anc_zx"]
-        val = np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi], dtype=np.float32)
-        sc_ref = ax.scatter(zx[:, 0] * 100.0, zx[:, 1] * 100.0, c=val, cmap="inferno", vmin=0.0, vmax=vmax_p, s=16, edgecolors="none")
-        ax.axhline(hook.foot_info[fi]["x_split"] * 100.0, color="cyan", ls="--", lw=0.9, alpha=0.8)
+        sc = ax.scatter(zx[:, 0] * 100.0, zx[:, 1] * 100.0, c=val, cmap=cmap, vmin=vmin, vmax=vmax,
+                        s=16, edgecolors="none")
+        ax.axhline(hook.foot_info[fi]["x_split"] * 100.0, color=split_color, ls="--", lw=0.9, alpha=0.8)
         ax.set_aspect("equal")
         ax.set_title(title, fontsize=9.5)
         ax.set_xlabel("Med/Lat z [cm]", fontsize=8)
-        if col_i == 0:
+        if ylabel:
             ax.set_ylabel("Heel -> Toe x [cm]", fontsize=8)
         ax.tick_params(labelsize=7.5)
         ax.set_facecolor("#15151a")
-    if sc_ref is not None:
-        cax = fig.add_axes([0.92, 0.67, 0.012, 0.21])
-        fig.colorbar(sc_ref, cax=cax, label="Mean Stance Pressure [kPa]")
+        return sc
 
-    diff_vals = [
-        np.asarray(tr_pol["col_press_mean_kpa"][fi]) - np.asarray(tr_ref["col_press_mean_kpa"][fi])
-        for fi in (0, 1)
-    ]
-    vlim_d = float(max(np.max(np.abs(np.concatenate(diff_vals))), 10.0)) if all(len(d) for d in diff_vals) else 50.0
-    gs_row2 = gs[1, :].subgridspec(1, 3, width_ratios=[1.0, 1.0, 2.2], wspace=0.40)
-    sc_diff, diff_axes = None, []
-    for col_i, fi, side_name in ((0, 1, "Left"), (1, 0, "Right")):
-        ax = fig.add_subplot(gs_row2[0, col_i])
-        diff_axes.append(ax)
-        zx = hook.foot_info[fi]["anc_zx"]
-        sc_diff = ax.scatter(zx[:, 0] * 100.0, zx[:, 1] * 100.0, c=diff_vals[fi], cmap="RdBu_r", vmin=-vlim_d, vmax=vlim_d, s=16, edgecolors="none")
-        ax.axhline(hook.foot_info[fi]["x_split"] * 100.0, color="k", ls="--", lw=0.9, alpha=0.7)
-        ax.set_aspect("equal")
-        ax.set_title(f"{pol_lab} - {ref_lab}\n({side_name}, kPa)", fontsize=9)
-        ax.set_xlabel("Med/Lat z [cm]", fontsize=8)
-        if col_i == 0:
-            ax.set_ylabel("Heel -> Toe x [cm]", fontsize=8)
-        ax.tick_params(labelsize=7.5)
-    if sc_diff is not None:
-        fig.colorbar(sc_diff, ax=diff_axes, fraction=0.032, pad=0.04, label="Delta Pressure [kPa]")
+    if len(labels) == 1:
+        pol_lab = labels[0]
+        tr = results[pol_lab]["_trace"]
+        p_vals = [np.asarray(tr["col_press_mean_kpa"][fi], dtype=np.float32) for fi in (0, 1)]
+        s_vals = [np.asarray(tr["col_strain_mean"][fi], dtype=np.float32) for fi in (0, 1)]
+        vmax_p = float(max(np.percentile(np.concatenate([v for v in p_vals if len(v)]), 99.5), 1.0)) if any(len(v) for v in p_vals) else 200.0
+        vmax_s = float(max(np.percentile(np.concatenate([v for v in s_vals if len(v)]), 99.5), 0.25)) if any(len(v) for v in s_vals) else 0.8
 
-    ax_ap = fig.add_subplot(gs_row2[0, 2])
-    edges = np.linspace(0.0, 23.5, 18)
-    ctrs = 0.5 * (edges[:-1] + edges[1:])
-    for i, lab in enumerate(labels):
-        x_all = np.concatenate([hook.foot_info[fi]["anc_zx"][:, 1] * 100.0 for fi in (0, 1)])
-        p_all = np.concatenate([np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi]) for fi in (0, 1)])
-        prof = [float(p_all[(x_all >= lo) & (x_all < hi)].mean()) if ((x_all >= lo) & (x_all < hi)).any() else 0.0 for lo, hi in zip(edges[:-1], edges[1:])]
-        ax_ap.plot(ctrs, prof, "-o", lw=1.7, ms=3.5, color=_PALETTE[i % len(_PALETTE)], label=f"{lab}")
-    ax_ap.axvline(hook.foot_info[0]["x_split"] * 100.0, color="gray", ls="--", lw=1.0, label="Heel / Forefoot split")
-    ax_ap.set_xlabel("Sole Position x: Heel (0) -> Toe (23 cm)", fontsize=8.5)
-    ax_ap.set_ylabel("Mean Pressure [kPa]", fontsize=8.5)
-    ax_ap.set_title("Heel-to-Toe Pressure Profile (Stance Average)", fontsize=9.5)
-    ax_ap.grid(alpha=0.3)
-    ax_ap.legend(fontsize=7.5)
+        gs_row1 = gs[0, :].subgridspec(1, 2, wspace=0.22)
+        gs_p = gs_row1[0, 0].subgridspec(1, 2, wspace=0.22)
+        gs_s = gs_row1[0, 1].subgridspec(1, 2, wspace=0.22)
+        p_axes, s_axes, sc_p, sc_s = [], [], None, None
+        for col_i, fi, sname in ((0, 1, "Left"), (1, 0, "Right")):
+            ax_p = fig.add_subplot(gs_p[0, col_i])
+            p_axes.append(ax_p)
+            sc_p = _draw_sole(ax_p, fi, p_vals[fi], cmap="inferno", vmin=0.0, vmax=vmax_p,
+                              title=f"Stance Pressure — {sname} [kPa]", ylabel=(col_i == 0))
+            ax_s = fig.add_subplot(gs_s[0, col_i])
+            s_axes.append(ax_s)
+            sc_s = _draw_sole(ax_s, fi, s_vals[fi], cmap="viridis", vmin=0.0, vmax=vmax_s,
+                              title=f"Stance Strain — {sname}", ylabel=(col_i == 0))
+        if sc_p is not None:
+            fig.colorbar(sc_p, ax=p_axes, fraction=0.036, pad=0.03, label="Mean Stance Pressure [kPa]")
+        if sc_s is not None:
+            fig.colorbar(sc_s, ax=s_axes, fraction=0.036, pad=0.03, label="Mean Stance Strain")
 
-    # Row 3: Peak strain trace | Heel vs Forefoot force | ColumnBed Usage bars
-    gs_row3 = gs[2, :].subgridspec(1, 3, wspace=0.28)
-    ax_str = fig.add_subplot(gs_row3[0, 0])
-    for i, lab in enumerate(labels):
-        smax = np.asarray(results[lab]["_trace"]["strain_max_clip0"])[:300, 0]
-        ax_str.plot(np.arange(len(smax)) * dt, smax, lw=1.25, color=_PALETTE[i % len(_PALETTE)], label=f"{lab} (R)")
-    ax_str.set_title("Peak Column Strain (Right Foot)", fontsize=9.5)
-    ax_str.set_xlabel("Time [s]", fontsize=8)
-    ax_str.set_ylabel("Max Bonded Strain", fontsize=8)
-    ax_str.grid(alpha=0.3)
-    ax_str.legend(fontsize=7.5)
+        gs_row2 = gs[1, :].subgridspec(1, 2, width_ratios=[1.25, 1.0], wspace=0.24)
+        ax_ap = fig.add_subplot(gs_row2[0, 0])
+        for fi, sname, col in ((0, "Right Foot", "#1f77b4"), (1, "Left Foot", "#2ca02c")):
+            xf = hook.foot_info[fi]["anc_zx"][:, 1] * 100.0
+            pf = p_vals[fi]
+            prof = [float(pf[(xf >= lo) & (xf < hi)].mean()) if ((xf >= lo) & (xf < hi)).any() else 0.0
+                    for lo, hi in zip(edges[:-1], edges[1:])]
+            ax_ap.plot(ctrs, prof, "-o", lw=1.7, ms=3.5, color=col, label=sname)
+        ax_ap.axvline(hook.foot_info[0]["x_split"] * 100.0, color="gray", ls="--", lw=1.0, label="Heel / Forefoot split")
+        ax_ap.set_xlabel(f"Sole Position x: Heel ({edges[0]:.0f}) -> Toe ({edges[-1]:.0f} cm)", fontsize=8.5)
+        ax_ap.set_ylabel("Mean Pressure [kPa]", fontsize=8.5)
+        ax_ap.set_title("Heel-to-Toe Pressure Profile (Stance Average)", fontsize=9.5)
+        ax_ap.grid(alpha=0.3)
+        ax_ap.legend(fontsize=7.5)
 
-    ax_hf = fig.add_subplot(gs_row3[0, 1])
-    heel_p = np.asarray(tr_pol["heel_clip0"])[:300, 0]
-    fore_p = np.asarray(tr_pol["fore_clip0"])[:300, 0]
-    heel_r = np.asarray(tr_ref["heel_clip0"])[:300, 0]
-    fore_r = np.asarray(tr_ref["fore_clip0"])[:300, 0]
-    ax_hf.plot(np.arange(len(heel_r)) * dt, heel_r, "k:", lw=1.1, label=f"{ref_lab} Heel")
-    ax_hf.plot(np.arange(len(fore_r)) * dt, fore_r, "k--", lw=1.1, label=f"{ref_lab} Fore")
-    ax_hf.plot(np.arange(len(heel_p)) * dt, heel_p, color="#d62728", lw=1.2, label=f"{pol_lab} Heel")
-    ax_hf.plot(np.arange(len(fore_p)) * dt, fore_p, color="#2ca02c", lw=1.2, label=f"{pol_lab} Fore")
-    ax_hf.set_title("Heel vs Forefoot Fz (Right Foot)", fontsize=9.5)
-    ax_hf.set_xlabel("Time [s]", fontsize=8)
-    ax_hf.set_ylabel("Force [N]", fontsize=8)
-    ax_hf.grid(alpha=0.3)
-    ax_hf.legend(fontsize=7)
+        ax_str = fig.add_subplot(gs_row2[0, 1])
+        smax = np.asarray(tr["strain_max_clip0"])[:300]
+        t_s = np.arange(len(smax)) * dt
+        ax_str.plot(t_s, smax[:, 0], lw=1.25, color="#1f77b4", label=f"{pol_lab} (R)")
+        ax_str.plot(t_s, smax[:, 1], lw=1.25, color="#2ca02c", alpha=0.85, label=f"{pol_lab} (L)")
+        ax_str.set_title("Peak Column Strain (Clip First 3 s)", fontsize=9.5)
+        ax_str.set_xlabel("Time [s]", fontsize=8)
+        ax_str.set_ylabel("Max Bonded Strain", fontsize=8)
+        ax_str.grid(alpha=0.3)
+        ax_str.legend(fontsize=7.5)
+
+        gs_row3 = gs[2, :].subgridspec(1, 3, wspace=0.28)
+        for col_i, fi, sname in ((0, 1, "Left Foot"), (1, 0, "Right Foot")):
+            ax_hf = fig.add_subplot(gs_row3[0, col_i])
+            heel_p = np.asarray(tr["heel_clip0"])[:300, fi]
+            fore_p = np.asarray(tr["fore_clip0"])[:300, fi]
+            t_hf = np.arange(len(heel_p)) * dt
+            ax_hf.plot(t_hf, heel_p, color="#d62728", lw=1.25, label="Heel")
+            ax_hf.plot(t_hf, fore_p, color="#2ca02c", lw=1.25, label="Forefoot")
+            ax_hf.set_title(f"Heel vs Forefoot Fz ({sname})", fontsize=9.5)
+            ax_hf.set_xlabel("Time [s]", fontsize=8)
+            ax_hf.set_ylabel("Force [N]", fontsize=8)
+            ax_hf.grid(alpha=0.3)
+            ax_hf.legend(fontsize=7.5)
+    else:
+        ref_lab, pol_lab = labels[0], labels[-1]
+        tr_ref, tr_pol = results[ref_lab]["_trace"], results[pol_lab]["_trace"]
+
+        press_all = [
+            np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi], dtype=np.float32)
+            for lab in (ref_lab, pol_lab) for fi in (0, 1)
+            if len(results[lab]["_trace"]["col_press_mean_kpa"][fi])
+        ]
+        vmax_p = float(max(np.percentile(np.concatenate(press_all), 99.5), 1.0)) if press_all else 200.0
+        sc_ref = None
+        for col_i, lab, fi, title in (
+            (0, ref_lab, 1, f"{ref_lab} — Left"),
+            (1, ref_lab, 0, f"{ref_lab} — Right"),
+            (2, pol_lab, 1, f"{pol_lab} — Left"),
+            (3, pol_lab, 0, f"{pol_lab} — Right"),
+        ):
+            ax = fig.add_subplot(gs[0, col_i])
+            val = np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi], dtype=np.float32)
+            sc_ref = _draw_sole(ax, fi, val, cmap="inferno", vmin=0.0, vmax=vmax_p, title=title, ylabel=(col_i == 0))
+        if sc_ref is not None:
+            cax = fig.add_axes([0.92, 0.67, 0.012, 0.21])
+            fig.colorbar(sc_ref, cax=cax, label="Mean Stance Pressure [kPa]")
+
+        diff_vals = [
+            np.asarray(tr_pol["col_press_mean_kpa"][fi]) - np.asarray(tr_ref["col_press_mean_kpa"][fi])
+            for fi in (0, 1)
+        ]
+        vlim_d = float(max(np.max(np.abs(np.concatenate(diff_vals))), 10.0)) if all(len(d) for d in diff_vals) else 50.0
+        gs_row2 = gs[1, :].subgridspec(1, 3, width_ratios=[1.0, 1.0, 2.2], wspace=0.40)
+        sc_diff, diff_axes = None, []
+        for col_i, fi, side_name in ((0, 1, "Left"), (1, 0, "Right")):
+            ax = fig.add_subplot(gs_row2[0, col_i])
+            diff_axes.append(ax)
+            sc_diff = _draw_sole(ax, fi, diff_vals[fi], cmap="RdBu_r", vmin=-vlim_d, vmax=vlim_d,
+                                 title=f"{pol_lab} - {ref_lab}\n({side_name}, kPa)",
+                                 ylabel=(col_i == 0), split_color="k")
+            ax.set_facecolor("white")
+        if sc_diff is not None:
+            fig.colorbar(sc_diff, ax=diff_axes, fraction=0.032, pad=0.04, label="Delta Pressure [kPa]")
+
+        ax_ap = fig.add_subplot(gs_row2[0, 2])
+        for i, lab in enumerate(labels):
+            p_all = np.concatenate([np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi]) for fi in (0, 1)])
+            prof = [float(p_all[(x_all >= lo) & (x_all < hi)].mean()) if ((x_all >= lo) & (x_all < hi)).any() else 0.0
+                    for lo, hi in zip(edges[:-1], edges[1:])]
+            ax_ap.plot(ctrs, prof, "-o", lw=1.7, ms=3.5, color=_PALETTE[i % len(_PALETTE)], label=f"{lab}")
+        ax_ap.axvline(hook.foot_info[0]["x_split"] * 100.0, color="gray", ls="--", lw=1.0, label="Heel / Forefoot split")
+        ax_ap.set_xlabel(f"Sole Position x: Heel ({edges[0]:.0f}) -> Toe ({edges[-1]:.0f} cm)", fontsize=8.5)
+        ax_ap.set_ylabel("Mean Pressure [kPa]", fontsize=8.5)
+        ax_ap.set_title("Heel-to-Toe Pressure Profile (Stance Average)", fontsize=9.5)
+        ax_ap.grid(alpha=0.3)
+        ax_ap.legend(fontsize=7.5)
+
+        gs_row3 = gs[2, :].subgridspec(1, 3, wspace=0.28)
+        ax_str = fig.add_subplot(gs_row3[0, 0])
+        for i, lab in enumerate(labels):
+            smax = np.asarray(results[lab]["_trace"]["strain_max_clip0"])[:300, 0]
+            ax_str.plot(np.arange(len(smax)) * dt, smax, lw=1.25, color=_PALETTE[i % len(_PALETTE)], label=f"{lab} (R)")
+        ax_str.set_title("Peak Column Strain (Right Foot)", fontsize=9.5)
+        ax_str.set_xlabel("Time [s]", fontsize=8)
+        ax_str.set_ylabel("Max Bonded Strain", fontsize=8)
+        ax_str.grid(alpha=0.3)
+        ax_str.legend(fontsize=7.5)
+
+        ax_hf = fig.add_subplot(gs_row3[0, 1])
+        heel_p = np.asarray(tr_pol["heel_clip0"])[:300, 0]
+        fore_p = np.asarray(tr_pol["fore_clip0"])[:300, 0]
+        heel_r = np.asarray(tr_ref["heel_clip0"])[:300, 0]
+        fore_r = np.asarray(tr_ref["fore_clip0"])[:300, 0]
+        ax_hf.plot(np.arange(len(heel_r)) * dt, heel_r, "k:", lw=1.1, label=f"{ref_lab} Heel")
+        ax_hf.plot(np.arange(len(fore_r)) * dt, fore_r, "k--", lw=1.1, label=f"{ref_lab} Fore")
+        ax_hf.plot(np.arange(len(heel_p)) * dt, heel_p, color="#d62728", lw=1.2, label=f"{pol_lab} Heel")
+        ax_hf.plot(np.arange(len(fore_p)) * dt, fore_p, color="#2ca02c", lw=1.2, label=f"{pol_lab} Fore")
+        ax_hf.set_title("Heel vs Forefoot Fz (Right Foot)", fontsize=9.5)
+        ax_hf.set_xlabel("Time [s]", fontsize=8)
+        ax_hf.set_ylabel("Force [N]", fontsize=8)
+        ax_hf.grid(alpha=0.3)
+        ax_hf.legend(fontsize=7)
 
     ax_bar = fig.add_subplot(gs_row3[0, 2])
     metrics = [
@@ -1247,7 +1266,7 @@ def _plot_shoe_deformation(results: dict[str, dict], hook: _SubstepHook, out_pat
     ax_bar.grid(axis="y", alpha=0.3)
     ax_bar.legend(fontsize=7.5)
 
-    clip_name = tr_pol.get("clip_name", "clip")
+    clip_name = results[labels[-1]]["_trace"].get("clip_name", "clip")
     fig.suptitle(f"Digital Shoe Contact Deformation — {clip_name}", fontsize=12.5, fontweight="bold")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, bbox_inches="tight")
@@ -1259,6 +1278,7 @@ def _render_running_gif(
     subject_scale,
     out_path: Path,
     *,
+    passive_mtp: bool = False,
     ghost: bool = True,
     max_seconds: float = 4.5,
     gif_fps: int = 25,
@@ -1272,7 +1292,9 @@ def _render_running_gif(
     from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec as mshuman700_spec
     from muscle_supermimic.tasks.tracking.scripts.render import build_scene, render as render_frames
 
-    spec_fn = lambda: mshuman700_spec(locomotion=True, digital_shoes=True, subject_scale=subject_scale)
+    spec_fn = lambda: mshuman700_spec(
+        locomotion=True, digital_shoes=True, passive_mtp=passive_mtp, subject_scale=subject_scale
+    )
     entity = spec_fn().compile()
     m = build_scene(spec_fn, ghost=ghost)
     foot_bodies = {"robot/calcn_r", "robot/toes_r", "robot/calcn_l", "robot/toes_l"}
@@ -1301,19 +1323,352 @@ def _render_running_gif(
     print(f"Saved skeleton running GIF -> {out_path} ({len(imgs)} frames @ {src_fps / every:.1f} fps, {out_path.stat().st_size / 1e6:.2f} MB)")
 
 
+def _save_trace(trace: dict, hook: _SubstepHook, dt: float, out_path: Path) -> None:
+    """Save rollout time traces and foot column geometry to a compressed .npz for cross-shoe comparisons."""
+    payload = {
+        "dt": np.asarray([dt], dtype=np.float32),
+        "clip_name": np.asarray([str(trace.get("clip_name", "clip"))]),
+        "joint_names": np.asarray(trace.get("joint_names", [])),
+    }
+    for key in ("grf_xyz_clip0", "ref_fz_clip0", "ref_xy_clip0", "q_sim_clip", "q_ref_clip",
+                "tau_musc_clip", "ref_ank_mom_clip", "ref_knee_mom_clip",
+                "strain_max_clip0", "heel_clip0", "fore_clip0"):
+        if key in trace:
+            payload[key] = np.asarray(trace[key], dtype=np.float32)
+    for fi in (0, 1):
+        payload[f"col_press_mean_kpa_{fi}"] = np.asarray(trace["col_press_mean_kpa"][fi], dtype=np.float32)
+        payload[f"col_strain_mean_{fi}"] = np.asarray(trace["col_strain_mean"][fi], dtype=np.float32)
+        payload[f"foot_anc_zx_{fi}"] = np.asarray(hook.foot_info[fi]["anc_zx"], dtype=np.float32)
+        payload[f"foot_x_split_{fi}"] = np.asarray([hook.foot_info[fi]["x_split"]], dtype=np.float32)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out_path, **payload)
+    print(f"Saved trace -> {out_path}")
+
+
+def _detect_stances_and_strides(fz: np.ndarray, dt: float, thr: float = 50.0) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return complete (start, end) stance windows and heel-strike-to-heel-strike stride windows."""
+    above = np.asarray(fz, dtype=np.float32) >= thr
+    stances, strides = [], []
+    t, T = 1, len(above)
+    while t < T:
+        if not above[t - 1] and above[t]:
+            s = t
+            while t < T and above[t]:
+                t += 1
+            if t < T and 0.08 <= (t - s) * dt <= 0.45:
+                stances.append((s, t))
+        else:
+            t += 1
+    for (s0, _), (s1, _) in zip(stances, stances[1:]):
+        if 0.40 <= (s1 - s0) * dt <= 1.10:
+            strides.append((s0, s1))
+    return stances, strides
+
+
+def _cycle_stats(series_1d: np.ndarray, windows: list[tuple[int, int]], n_grid: int = 101) -> tuple[np.ndarray, np.ndarray, int]:
+    """Interpolate each window onto a 0..100% phase grid and return (mean, std, valid_count)."""
+    grid = np.linspace(0.0, 1.0, n_grid)
+    rows = []
+    for s, e in windows:
+        y = np.asarray(series_1d[s:e], dtype=np.float32)
+        valid = np.flatnonzero(np.isfinite(y))
+        if len(valid) < max(4, len(y) // 3):
+            continue
+        x_src = valid.astype(np.float64) / max(len(y) - 1, 1)
+        row = np.interp(grid, x_src, y[valid])
+        row[(grid < x_src[0] - 1e-6) | (grid > x_src[-1] + 1e-6)] = np.nan
+        rows.append(row)
+    if not rows:
+        nan = np.full(n_grid, np.nan, dtype=np.float32)
+        return nan, nan, 0
+    mat = np.stack(rows)
+    return np.nanmean(mat, axis=0), np.nanstd(mat, axis=0), len(rows)
+
+
+def _compare_audits(entries: list[str], out_dir: Path) -> None:
+    """Generate a side-by-side FR3 vs Dev3 comparison figure suite from saved audit directories."""
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+
+    shoes = []
+    for entry in entries:
+        label, raw_dir = entry.split("=", 1) if "=" in entry else (Path(entry).name, entry)
+        d = Path(raw_dir)
+        audit = next(iter(json.loads((d / "audit.json").read_text(encoding="utf-8")).values()))
+        tr = dict(np.load(d / "trace.npz", allow_pickle=False))
+        dt = float(tr["dt"][0])
+        grf = tr["grf_xyz_clip0"]
+        stances_rl, strides_rl = [], []
+        for si in (0, 1):
+            st, sd = _detect_stances_and_strides(grf[:, si, 2], dt)
+            stances_rl.append(st)
+            strides_rl.append(sd)
+        shoes.append({"label": label, "audit": audit, "tr": tr, "dt": dt, "stances": stances_rl, "strides": strides_rl})
+
+    colors = ["#1f77b4", "#d95f02", "#2ca02c", "#9467bd"]
+    ref_colors = ["#0b3c5d", "#7f2704", "#145214", "#4a235a"]
+    pct = np.linspace(0.0, 100.0, 101)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    title_names = " vs ".join(s["label"] for s in shoes)
+
+    # 1. 3D GRF comparison (0-100% Stance, Mean +/- 1 SD)
+    fig, axes = plt.subplots(3, 2, figsize=(15.5, 9.5), dpi=150, sharex=True)
+    comp_specs = [
+        ("Fz (Vertical GRF) [N]", lambda tr, si: tr["grf_xyz_clip0"][:, si, 2], lambda tr, si: tr["ref_fz_clip0"][:, si]),
+        ("Fx (Fore-Aft AP GRF) [N]", lambda tr, si: tr["grf_xyz_clip0"][:, si, 0], lambda tr, si: tr["ref_xy_clip0"][:, si, 0]),
+        ("Fy (Mediolateral GRF) [N]", lambda tr, si: tr["grf_xyz_clip0"][:, si, 1], lambda tr, si: tr["ref_xy_clip0"][:, si, 1]),
+    ]
+    for ri, (ylabel, pol_fn, ref_fn) in enumerate(comp_specs):
+        for si, side in ((0, "Right Foot"), (1, "Left Foot")):
+            ax = axes[ri, si]
+            for i, sh in enumerate(shoes):
+                st = sh["stances"][si]
+                pol_y = pol_fn(sh["tr"], si)
+                ref_y = ref_fn(sh["tr"], si)
+                pm, ps, n_st = _cycle_stats(pol_y, st)
+                rm, _, _ = _cycle_stats(ref_y, st)
+                rmse = _series_rmse(pol_y, ref_y)
+                ax.plot(pct, pm, lw=1.8, color=colors[i % len(colors)], label=f"{sh['label']} (n={n_st}, RMSE {rmse:.0f} N)")
+                ax.fill_between(pct, pm - ps, pm + ps, color=colors[i % len(colors)], alpha=0.18)
+                ax.plot(pct, rm, ls="--", lw=1.2, color=ref_colors[i % len(ref_colors)], alpha=0.85, label=f"{sh['label']} Ref (.npz)")
+            ax.axhline(0.0, color="gray", lw=0.6, alpha=0.5)
+            if si == 0:
+                ax.set_ylabel(ylabel, fontsize=9.5)
+            if ri == 0:
+                ax.set_title(side, fontsize=11, fontweight="bold")
+            if ri == 2:
+                ax.set_xlabel("Stance Phase [%]", fontsize=9.5)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=7.5, loc="upper right", ncol=2)
+    fig.suptitle(f"3D Ground Reaction Forces — {title_names} (0–100% Stance, Mean ± 1 SD)", fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(out_dir / "grf.png", bbox_inches="tight")
+    plt.close(fig)
+
+    # 2. Joint Kinematics comparison (0-100% Gait Cycle, Mean +/- 1 SD)
+    jnames = [str(x) for x in shoes[0]["tr"]["joint_names"].tolist()]
+    joints = [
+        ("hip_flexion", "Hip Flexion (+) [deg]"),
+        ("hip_adduction", "Hip Adduction (+) [deg]"),
+        ("knee_angle", "Knee Flexion (+) [deg]"),
+        ("ankle_angle", "Ankle Dorsiflexion (+) [deg]"),
+        ("subtalar_angle", "Subtalar Angle (+) [deg]"),
+    ]
+    if "mtp_angle_r" in jnames:
+        joints.append(("mtp_angle", "MTP Toe Dorsiflexion (+) [deg]"))
+    fig, axes = plt.subplots(len(joints), 2, figsize=(15.5, 2.6 * len(joints)), dpi=150, sharex=True)
+    for ri, (base, ylabel) in enumerate(joints):
+        for si, (sfx, side_name) in enumerate((("r", "Right Limb"), ("l", "Left Limb"))):
+            ax = axes[ri, si]
+            for i, sh in enumerate(shoes):
+                sh_names = [str(x) for x in sh["tr"]["joint_names"].tolist()]
+                jidx = sh_names.index(f"{base}_{sfx}")
+                q_sim = np.degrees(sh["tr"]["q_sim_clip"][:, jidx])
+                q_ref = np.degrees(sh["tr"]["q_ref_clip"][:, jidx])
+                sd = sh["strides"][si]
+                pm, ps, n_sd = _cycle_stats(q_sim, sd)
+                rm, _, _ = _cycle_stats(q_ref, sd)
+                rmse = _series_rmse(q_sim, q_ref)
+                ax.plot(pct, pm, lw=1.7, color=colors[i % len(colors)], label=f"{sh['label']} (n={n_sd}, {rmse:.1f}°)")
+                ax.fill_between(pct, pm - ps, pm + ps, color=colors[i % len(colors)], alpha=0.18)
+                ax.plot(pct, rm, ls="--", lw=1.15, color=ref_colors[i % len(ref_colors)], alpha=0.8, label=f"{sh['label']} Ref")
+            if si == 0:
+                ax.set_ylabel(ylabel, fontsize=9)
+            if ri == 0:
+                ax.set_title(side_name, fontsize=11, fontweight="bold")
+            if ri == len(joints) - 1:
+                ax.set_xlabel("Gait Cycle (Heel Strike -> Heel Strike) [%]", fontsize=9.5)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=7, loc="upper right", ncol=2)
+    fig.suptitle(f"Lower-Limb Joint Kinematics — {title_names} (0–100% Stride, Mean ± 1 SD)", fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(out_dir / "joint_kinematics.png", bbox_inches="tight")
+    plt.close(fig)
+
+    # 3. Joint Moments comparison (0-100% Stance, Mean +/- 1 SD)
+    m_rows = [
+        ("hip_flexion", "Hip Internal Extension (+)\n[N·m]", None),
+        ("knee_angle", "Knee Internal Extension (+)\n[N·m]", "ref_knee_mom_clip"),
+        ("ankle_angle", "Ankle Internal Plantarflexion (+)\n[N·m]", "ref_ank_mom_clip"),
+    ]
+    fig, axes = plt.subplots(3, 2, figsize=(15.5, 9.8), dpi=150, sharex=True)
+    for ri, (base, ylabel, ref_key) in enumerate(m_rows):
+        for si, (sfx, side_name) in enumerate((("r", "Right Limb"), ("l", "Left Limb"))):
+            ax = axes[ri, si]
+            for i, sh in enumerate(shoes):
+                sh_names = [str(x) for x in sh["tr"]["joint_names"].tolist()]
+                jidx = sh_names.index(f"{base}_{sfx}")
+                tau = -sh["tr"]["tau_musc_clip"][:, jidx]
+                st = sh["stances"][si]
+                pm, ps, _ = _cycle_stats(tau, st)
+                ref_c = sh["tr"][ref_key][:, si] if (ref_key and ref_key in sh["tr"]) else None
+                tag = sh["label"]
+                if ref_c is not None:
+                    m = np.isfinite(ref_c) & np.isfinite(tau)
+                    if m.sum() > 2:
+                        r = float(np.corrcoef(tau[m], ref_c[m])[0, 1])
+                        rmse = float(np.sqrt(np.mean((tau[m] - ref_c[m]) ** 2)))
+                        tag = f"{sh['label']} (r={r:.2f}, {rmse:.0f} N·m)"
+                ax.plot(pct, pm, lw=1.7, color=colors[i % len(colors)], label=tag)
+                ax.fill_between(pct, pm - ps, pm + ps, color=colors[i % len(colors)], alpha=0.18)
+                if ref_c is not None and np.isfinite(ref_c).any():
+                    rm, _, _ = _cycle_stats(ref_c, st)
+                    ax.plot(pct, rm, ls="--", lw=1.2, color=ref_colors[i % len(ref_colors)], alpha=0.85, label=f"{sh['label']} V3D Ref")
+            ax.axhline(0.0, color="gray", lw=0.6, alpha=0.5)
+            if si == 0:
+                ax.set_ylabel(ylabel, fontsize=9)
+            if ri == 0:
+                ax.set_title(side_name, fontsize=11, fontweight="bold")
+            if ri == 2:
+                ax.set_xlabel("Stance Phase [%]", fontsize=9.5)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=7.2, loc="upper right", ncol=2)
+    fig.suptitle(f"Muscle-Generated Joint Moments — {title_names} (0–100% Stance, Mean ± 1 SD)", fontsize=12.5, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(out_dir / "joint_moments.png", bbox_inches="tight")
+    plt.close(fig)
+
+    # 4. Shoe Deformation & Contact Comparison (Pressures, Strains, Normalized A/P Profile, Stance Strains/HF, Usage)
+    fig = plt.figure(figsize=(16.5, 12.2), dpi=150)
+    gs = GridSpec(3, 4, figure=fig, height_ratios=[1.15, 1.15, 1.05], hspace=0.38, wspace=0.30)
+    p_all = np.concatenate([sh["tr"][f"col_press_mean_kpa_{fi}"] for sh in shoes[:2] for fi in (0, 1)])
+    s_all = np.concatenate([sh["tr"][f"col_strain_mean_{fi}"] for sh in shoes[:2] for fi in (0, 1)])
+    vmax_p = float(max(np.percentile(p_all, 99.5), 1.0))
+    vmax_s = float(max(np.percentile(s_all, 99.5), 0.25))
+
+    def _draw_cmp(ax, sh, fi: int, val: np.ndarray, cmap: str, vmax: float, title: str, ylabel: bool):
+        zx = sh["tr"][f"foot_anc_zx_{fi}"]
+        xs = float(sh["tr"][f"foot_x_split_{fi}"][0])
+        sc = ax.scatter(zx[:, 0] * 100.0, zx[:, 1] * 100.0, c=val, cmap=cmap, vmin=0.0, vmax=vmax, s=15, edgecolors="none")
+        ax.axhline(xs * 100.0, color="cyan", ls="--", lw=0.9, alpha=0.8)
+        ax.set_aspect("equal")
+        ax.set_title(title, fontsize=9.2)
+        ax.set_xlabel("Med/Lat z [cm]", fontsize=7.8)
+        if ylabel:
+            ax.set_ylabel("Heel -> Toe x [cm]", fontsize=7.8)
+        ax.tick_params(labelsize=7.2)
+        ax.set_facecolor("#15151a")
+        return sc
+
+    p_axes, s_axes, sc_p, sc_s = [], [], None, None
+    panels = [(si, fi, sname) for si in range(min(2, len(shoes))) for fi, sname in ((1, "Left"), (0, "Right"))]
+    for col_i, (si, fi, sname) in enumerate(panels):
+        sh = shoes[si]
+        ax_p = fig.add_subplot(gs[0, col_i])
+        p_axes.append(ax_p)
+        sc_p = _draw_cmp(ax_p, sh, fi, sh["tr"][f"col_press_mean_kpa_{fi}"], "inferno", vmax_p,
+                         f"{sh['label']} Pressure — {sname} [kPa]", col_i == 0)
+        ax_s = fig.add_subplot(gs[1, col_i])
+        s_axes.append(ax_s)
+        sc_s = _draw_cmp(ax_s, sh, fi, sh["tr"][f"col_strain_mean_{fi}"], "viridis", vmax_s,
+                         f"{sh['label']} Strain — {sname}", col_i == 0)
+    if sc_p is not None:
+        cax_p = fig.add_axes([0.92, 0.67, 0.011, 0.21])
+        fig.colorbar(sc_p, cax=cax_p, label="Mean Stance Pressure [kPa]")
+    if sc_s is not None:
+        cax_s = fig.add_axes([0.92, 0.39, 0.011, 0.21])
+        fig.colorbar(sc_s, cax=cax_s, label="Mean Stance Strain")
+
+    # Row 3: Normalized A/P Profile | Stance Peak Strain | Heel vs Forefoot Stance | Usage Bars
+    ax_ap = fig.add_subplot(gs[2, 0])
+    edges_n = np.linspace(0.0, 1.0, 17)
+    ctrs_n = 0.5 * (edges_n[:-1] + edges_n[1:]) * 100.0
+    for i, sh in enumerate(shoes):
+        x_cat, p_cat = [], []
+        for fi in (0, 1):
+            xf = sh["tr"][f"foot_anc_zx_{fi}"][:, 1]
+            xn = (xf - xf.min()) / max(float(xf.max() - xf.min()), 1e-6)
+            x_cat.append(xn)
+            p_cat.append(sh["tr"][f"col_press_mean_kpa_{fi}"])
+        x_cat, p_cat = np.concatenate(x_cat), np.concatenate(p_cat)
+        prof = [float(p_cat[(x_cat >= lo) & (x_cat < hi)].mean()) if ((x_cat >= lo) & (x_cat < hi)).any() else 0.0
+                for lo, hi in zip(edges_n[:-1], edges_n[1:])]
+        ax_ap.plot(ctrs_n, prof, "-o", lw=1.7, ms=3.2, color=colors[i % len(colors)], label=sh["label"])
+    ax_ap.set_xlabel("Normalized Sole Pos (0% Heel -> 100% Toe)", fontsize=8)
+    ax_ap.set_ylabel("Mean Pressure [kPa]", fontsize=8)
+    ax_ap.set_title("A/P Pressure Profile (L+R Mean)", fontsize=9.2)
+    ax_ap.grid(alpha=0.3)
+    ax_ap.legend(fontsize=7.5)
+
+    ax_str = fig.add_subplot(gs[2, 1])
+    for i, sh in enumerate(shoes):
+        means = [_cycle_stats(sh["tr"]["strain_max_clip0"][:, fi], sh["stances"][fi])[0] for fi in (0, 1)]
+        pm = np.nanmean(np.stack(means), axis=0)
+        stds = [_cycle_stats(sh["tr"]["strain_max_clip0"][:, fi], sh["stances"][fi])[1] for fi in (0, 1)]
+        ps = np.nanmean(np.stack(stds), axis=0)
+        ax_str.plot(pct, pm, lw=1.7, color=colors[i % len(colors)], label=f"{sh['label']}")
+        ax_str.fill_between(pct, pm - ps, pm + ps, color=colors[i % len(colors)], alpha=0.18)
+    ax_str.set_title("Peak Column Strain (0–100% Stance)", fontsize=9.2)
+    ax_str.set_xlabel("Stance Phase [%]", fontsize=8)
+    ax_str.set_ylabel("Max Bonded Strain", fontsize=8)
+    ax_str.grid(alpha=0.3)
+    ax_str.legend(fontsize=7.5)
+
+    ax_hf = fig.add_subplot(gs[2, 2])
+    for i, sh in enumerate(shoes):
+        hm = np.nanmean(np.stack([_cycle_stats(sh["tr"]["heel_clip0"][:, fi], sh["stances"][fi])[0] for fi in (0, 1)]), axis=0)
+        fm = np.nanmean(np.stack([_cycle_stats(sh["tr"]["fore_clip0"][:, fi], sh["stances"][fi])[0] for fi in (0, 1)]), axis=0)
+        ax_hf.plot(pct, hm, ls="--", lw=1.5, color=colors[i % len(colors)], label=f"{sh['label']} Heel")
+        ax_hf.plot(pct, fm, ls="-", lw=1.7, color=colors[i % len(colors)], label=f"{sh['label']} Fore")
+    ax_hf.set_title("Heel vs Forefoot Fz (0–100% Stance)", fontsize=9.2)
+    ax_hf.set_xlabel("Stance Phase [%]", fontsize=8)
+    ax_hf.set_ylabel("Force [N]", fontsize=8)
+    ax_hf.grid(alpha=0.3)
+    ax_hf.legend(fontsize=7.0, ncol=2)
+
+    ax_bar = fig.add_subplot(gs[2, 3])
+    metrics = [
+        ("active_area_frac_mean", "Area"),
+        ("strain_mean_stance", "MeanStr"),
+        ("strain_p95_mean", "p95Str"),
+        ("bottom_out_any_step_frac", "BotOut"),
+        ("heel_load_share", "HeelSh"),
+        ("bristle_stuck_frac", "Stuck"),
+    ]
+    x = np.arange(len(metrics))
+    w = 0.8 / max(len(shoes), 1)
+    for i, sh in enumerate(shoes):
+        vals = [sh["audit"][k] for k, _ in metrics]
+        ax_bar.bar(x + (i - (len(shoes) - 1) / 2) * w, vals, width=w, color=colors[i % len(colors)], label=sh["label"])
+    ax_bar.set_xticks(x)
+    ax_bar.set_xticklabels([n for _, n in metrics], rotation=22, ha="right", fontsize=7.8)
+    ax_bar.set_ylabel("Fraction", fontsize=8)
+    ax_bar.set_title("ColumnBed Usage Comparison", fontsize=9.2)
+    ax_bar.grid(axis="y", alpha=0.3)
+    ax_bar.legend(fontsize=7.5)
+
+    fig.suptitle(f"Digital Shoe Contact Deformation — {title_names}", fontsize=12.5, fontweight="bold")
+    fig.savefig(out_dir / "shoe_deformation.png", bbox_inches="tight")
+    plt.close(fig)
+
+    summary = {
+        sh["label"]: {
+            "clip_name": str(sh["tr"]["clip_name"][0]),
+            "n_stances_rl": [len(sh["stances"][0]), len(sh["stances"][1])],
+            "n_strides_rl": [len(sh["strides"][0]), len(sh["strides"][1])],
+            **sh["audit"],
+        }
+        for sh in shoes
+    }
+    (out_dir / "comparison.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"Saved {title_names} comparison series -> {out_dir}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--task", default="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF-3D-Forward-Speed")
-    ap.add_argument("--motion-file", required=True)
-    ap.add_argument("--shoe-calibration", type=Path, required=True)
-    ap.add_argument("--checkpoints", nargs="*", default=[], help="Optional label=path entries to audit alongside kinematic replay")
+    ap.add_argument("--motion-file", default=None)
+    ap.add_argument("--shoe-calibration", type=Path, default=None)
+    ap.add_argument("--checkpoints", nargs="+", default=None, help="One or more label=path checkpoint entries to audit")
+    ap.add_argument("--compare", nargs="+", default=None, help="Compare saved audits as label=audit_dir entries")
     ap.add_argument("--decimation", type=int, default=20)
     ap.add_argument("--stride", type=int, default=20)
     ap.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--clip-index", type=int, default=0, help="Clip index for per-clip waveform plots and GIF")
     ap.add_argument("--gif-seconds", type=float, default=4.5, help="Max duration [s] for the skeleton running GIF")
-    ap.add_argument("--results-dir", type=Path, default=None, help="Directory to write all 4 figures, GIF, and JSON")
+    ap.add_argument("--results-dir", type=Path, default=None, help="Directory to write all 4 figures, GIF, trace, and JSON")
     ap.add_argument("--out-json", type=Path, default=None)
+    ap.add_argument("--out-trace", type=Path, default=None)
     ap.add_argument("--out-plot", type=Path, default=None)
     ap.add_argument("--out-grf-heatmap", type=Path, default=None)
     ap.add_argument("--out-grf", type=Path, default=None)
@@ -1323,6 +1678,15 @@ def main() -> None:
     ap.add_argument("--out-gif", type=Path, default=None)
     args = ap.parse_args()
 
+    if args.compare:
+        if not args.results_dir:
+            ap.error("--compare requires --results-dir")
+        _compare_audits(args.compare, args.results_dir)
+        return
+
+    if not args.motion_file or not args.shoe_calibration or not args.checkpoints:
+        ap.error("--motion-file, --shoe-calibration, and --checkpoints are required when not using --compare")
+
     if args.results_dir:
         d = args.results_dir
         args.out_grf = args.out_grf or (d / "grf.png")
@@ -1331,6 +1695,7 @@ def main() -> None:
         args.out_shoe = args.out_shoe or (d / "shoe_deformation.png")
         args.out_gif = args.out_gif or (d / "skeleton_running.gif")
         args.out_json = args.out_json or (d / "audit.json")
+        args.out_trace = args.out_trace or (d / "trace.npz")
 
     cal = json.loads(args.shoe_calibration.read_text(encoding="utf-8"))
     subject_scale = cal.get("subject_scale")
@@ -1343,13 +1708,6 @@ def main() -> None:
     moment_refs = _load_moment_refs(args.motion_file, runner.cmd.motion, float(runner.uenv.step_dt))
 
     results: dict[str, dict] = {}
-    t0 = time.time()
-    print("[audit] running kin_replay...", flush=True)
-    results["kin_replay"] = _run_kinematic_replay(
-        env, runner, hook, clip_idx=args.clip_index, moment_refs=moment_refs
-    )
-    print(f"[audit] kin_replay done in {time.time() - t0:.1f}s ({results['kin_replay']['n_steps']} steps)", flush=True)
-
     for ci, entry in enumerate(args.checkpoints):
         if "=" in entry:
             label, path = entry.split("=", 1)
@@ -1405,6 +1763,15 @@ def main() -> None:
             )
 
     dt = float(runner.uenv.step_dt)
+    if args.out_trace:
+        _save_trace(results[list(results.keys())[-1]]["_trace"], hook, dt, args.out_trace)
+
+    if args.out_json:
+        clean = {k: {kk: vv for kk, vv in v.items() if kk not in ("_trace", "_gif")} for k, v in results.items()}
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(clean, indent=2), encoding="utf-8")
+        print(f"Saved JSON -> {args.out_json}")
+
     if args.out_plot:
         _make_plot(results, args.out_plot)
         print(f"\nSaved plot -> {args.out_plot}")
@@ -1432,13 +1799,10 @@ def main() -> None:
     if args.out_gif:
         gif_src = next((r["_gif"] for r in reversed(list(results.values())) if "_gif" in r), None)
         if gif_src is not None:
-            _render_running_gif(gif_src, subject_scale, args.out_gif, max_seconds=args.gif_seconds)
-
-    if args.out_json:
-        clean = {k: {kk: vv for kk, vv in v.items() if kk not in ("_trace", "_gif")} for k, v in results.items()}
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(clean, indent=2), encoding="utf-8")
-        print(f"Saved JSON -> {args.out_json}")
+            _render_running_gif(
+                gif_src, subject_scale, args.out_gif,
+                passive_mtp=("Passive-MTP" in args.task), max_seconds=args.gif_seconds,
+            )
 
 
 if __name__ == "__main__":

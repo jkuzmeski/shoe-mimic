@@ -39,9 +39,14 @@ class ImpedanceMuscleMapper:
         gain_log_range: float = 1.8,
         reg: float = 1e-2,
         pgd_iters: int = 8,
+        passive_joints: tuple[str, ...] = (),
     ):
-        self.geo, self.ref_q, self.ref_qd, self.muscle = geo, ref_q, ref_qd, muscle
-        self.nq, self.nm = kin.num_q, geo.num_muscles
+        control = [i for i, name in enumerate(kin.info.indep_names) if name not in passive_joints]
+        self.control = torch.as_tensor(control, device=device) if passive_joints else slice(None)
+        self.geo, self.muscle = geo, muscle
+        self.ref_q = ref_q[..., self.control]
+        self.ref_qd = ref_qd[..., self.control] if ref_qd is not None else None
+        self.nq, self.nm = len(control), geo.num_muscles
         self.step_dt = float(step_dt)
         self.tau_act = float(tau_act)
         self.dq_max = float(dq_max)
@@ -52,7 +57,7 @@ class ImpedanceMuscleMapper:
         mujoco.mj_forward(model, data)
         M = np.zeros((model.nv, model.nv), dtype=np.float64)
         mujoco.mj_fullM(model, data, M)
-        dofs = np.array([int(model.jnt_dofadr[j]) for j in kin.info.indep_ids], dtype=np.int64)
+        dofs = np.array([int(model.jnt_dofadr[kin.info.indep_ids[i]]) for i in control], dtype=np.int64)
         I_diag = torch.as_tensor(np.diag(M)[dofs], dtype=torch.float32, device=device)
         self.dof_damping = torch.as_tensor(model.dof_damping[dofs], dtype=torch.float32, device=device)
 
@@ -61,7 +66,7 @@ class ImpedanceMuscleMapper:
         with torch.no_grad():
             L0, Ld0, J0 = geo.length_moment_arms(q0, torch.zeros_like(q0))
             f_act0, _ = geo.hill_gains(L0, Ld0)
-            tau_cap = ((-J0[0].transpose(0, 1)) * f_act0[0]).abs().sum(-1)
+            tau_cap = ((-J0[0][..., self.control].transpose(0, 1)) * f_act0[0]).abs().sum(-1)
 
         self.kp0 = torch.maximum((omega_n ** 2) * I_diag, tau_cap_frac * tau_cap)
         self.kd0 = 2.0 * zeta * torch.sqrt(self.kp0 * I_diag.clamp(min=0.05))
@@ -95,15 +100,16 @@ class ImpedanceMuscleMapper:
         q_eq = self.ref_q[f_next] + self.dq_max * torch.tanh(raw_dq)
         kp = self.kp0 * torch.exp(self.gain_log_range * torch.tanh(raw_kp))
         kd = self.kd0 * torch.exp(self.gain_log_range * torch.tanh(raw_kd))
-        q_mid = q + (0.5 * self.step_dt) * qd
-        qd_err = (self.ref_qd[f_next] - qd) if self.ref_qd is not None else -qd
+        qd_control = qd[..., self.control]
+        q_mid = q[..., self.control] + (0.5 * self.step_dt) * qd_control
+        qd_err = (self.ref_qd[f_next] - qd_control) if self.ref_qd is not None else -qd_control
         tau_des = kp * (q_eq - q_mid) + kd * qd_err
 
         L, Ld, J_L = self.geo.length_moment_arms(q, qd)
         f_act, f_pass = self.geo.hill_gains(L, Ld)
-        R = -J_L.transpose(-1, -2)  # (..., nq, nm): positive when pulling tension produces +tau
+        R = -J_L[..., self.control].transpose(-1, -2)  # positive when pulling tension produces +tau
         tau_pass = torch.matmul(R, f_pass.unsqueeze(-1)).squeeze(-1)
-        tau_tgt = tau_des - tau_pass + self.dof_damping * qd
+        tau_tgt = tau_des - tau_pass + self.dof_damping * qd_control
 
         Bn = (R * self.inv_scale.unsqueeze(-1)) * f_act.unsqueeze(-2)
         tn = tau_tgt * self.inv_scale

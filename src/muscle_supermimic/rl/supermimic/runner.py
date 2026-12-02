@@ -28,7 +28,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from muscle_supermimic.assets.robots.mshuman700 import resolve_subject_scale
 from muscle_supermimic.rl.supermimic import networks
 from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
-from muscle_supermimic.rl.supermimic.collector import STATS, Collector
+from muscle_supermimic.rl.supermimic.collector import SHOE_STATS, STATS, Collector
 from muscle_supermimic.rl.supermimic.config import SuperMimicRunnerCfg
 from muscle_supermimic.rl.supermimic.networks import Critic, Policy, RunningNorm, WorldModel
 from muscle_supermimic.rl.supermimic.optim import MuonAdam, gated_step
@@ -172,12 +172,16 @@ class SuperMimicRunner:
         self.env, self.device, self.log_dir = env, device, log_dir
         self.uenv = u = env.unwrapped
         self.cmd = u.command_manager.get_term(cfg.command_name)
+        self.guard_passive = bool(self.cmd.passive_joints)
+        self.stats_keys = STATS + SHOE_STATS if self.guard_passive else STATS
         self.wm_shoe = None
         if sum(bool(x) for x in (cfg.wm_shoe_contact, cfg.wm_shoe_impulse, cfg.wm_contact_head)) > 1:
             raise ValueError("Choose at most one of wm_shoe_contact, wm_shoe_impulse, wm_contact_head")
         if cfg.wm_shoe_contact or cfg.wm_shoe_impulse or cfg.wm_contact_head:
             if self.cmd.shoe_contact is None:
                 raise ValueError("Digital Shoe world-model modes require a Digital Shoe task")
+            if self.cmd.shoe_contact.uses_plantar_mesh and (cfg.wm_shoe_contact or cfg.wm_shoe_impulse):
+                raise ValueError("Plantar ray contact requires a learned contact head (not differentiable rollout)")
         if cfg.wm_shoe_contact or cfg.wm_shoe_impulse:
             if cfg.wm_mirror or cfg.cuda_graph:
                 raise ValueError("Differentiable shoe modes require wm_mirror=0 and cuda_graph=False")
@@ -267,19 +271,31 @@ class SuperMimicRunner:
         self.wm_err, self.reward_term, self.critic_input = c(self._wm_err), c(self._reward_term), c(self._critic_input)
 
     NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "wm_structured",
-                  "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_contact_residual",
-                  "wm_contact_drift", "impedance_action", "impedance_tau_act", "impedance_zeta",
-                  "impedance_tau_cap_frac", "impedance_act_aware")  # fmt: skip
+                  "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_shoe_material",
+                  "wm_contact_residual", "wm_contact_drift", "impedance_action", "impedance_tau_act",
+                  "impedance_zeta", "impedance_tau_cap_frac", "impedance_act_aware")  # fmt: skip
+
+    def _shoe_id(self, f: torch.Tensor) -> torch.Tensor:
+        return self._clip_shoe_id[self.motion.clip_id[f]]
 
     def _build_networks(self):
         c, dev = self.cfg, self.device
-        self.imp_state_dim = 3 * self.nq if (c.impedance_action and c.impedance_tau_act > 0) else 0
+        self._clip_shoe_id = getattr(
+            self.cmd, "clip_shoe_id", torch.zeros(len(self.motion.names), dtype=torch.long, device=dev)
+        ).to(dev)
+        self._env_shoe_id = getattr(
+            self.cmd, "env_shoe_id", torch.zeros(self.uenv.num_envs, dtype=torch.long, device=dev)
+        ).to(dev)
+        action_dim = self.nm
         if c.impedance_action:
             self.impedance = ImpedanceMuscleMapper(
                 self.cmd.info.m, self.cmd.kin, self.cmd.geo, self.motion.q, self.uenv.step_dt, dev,
                 ref_qd=self.motion.qd, muscle=self.muscle if c.impedance_act_aware else None,
                 tau_act=c.impedance_tau_act, zeta=c.impedance_zeta, tau_cap_frac=c.impedance_tau_cap_frac,
+                passive_joints=self.cmd.passive_joints,
             )
+            action_dim = 3 * self.impedance.nq
+        self.imp_state_dim = action_dim if c.impedance_action and c.impedance_tau_act > 0 else 0
         foot_kin, shoe_prior, contact_dyn = None, None, None
         if c.wm_contact_head:
             kin = self.cmd.kin
@@ -287,17 +303,19 @@ class SuperMimicRunner:
             all_b = not all(n in tracked for n in ("calcn_r", "calcn_l"))
             names = kin.body_names if all_b else tracked
             foot_idx = tuple(names.index(n) for n in ("calcn_r", "calcn_l"))
-            foot_kin = (kin, foot_idx, self.cmd.shoe_contact.sole_probes, all_b)
+            foot_kin = (kin, foot_idx, self.cmd.shoe_contact.sole_probes_by_shoe, all_b)
             if c.wm_shoe_prior:
-                shoe_prior = self.cmd.shoe_contact.shoe_prior_data()
+                use_mat = bool(c.wm_shoe_material or self.cmd.shoe_contact.num_shoes > 1)
+                shoe_prior = self.cmd.shoe_contact.shoe_prior_data(include_material=use_mat)
                 if c.wm_contact_drift:
                     contact_dyn = ShoeImpulseDynamics(self.cmd.info.m, str(dev))
+        mtp_idx = tuple(self.cmd.info.indep_names.index(n) for n in self.cmd.passive_joints) if self.cmd.passive_joints else ()
         self.wm = WorldModel(self.nq, self.nm, NUM_TOUCH, c.wm_hidden, structured=c.wm_structured, dt=self.uenv.step_dt,
                              substeps=self.uenv.cfg.decimation, shoe_contact=c.wm_shoe_contact,
                              contact_head=c.wm_contact_head, contact_hidden=c.contact_head_hidden, foot_kin=foot_kin,
                              shoe_prior=shoe_prior, contact_residual=bool(c.wm_shoe_prior and c.wm_contact_residual),
-                             contact_dyn=contact_dyn).to(dev)  # fmt: skip
-        self.pi = Policy(self.obs_policy.dim, self.obs_goal.dim, 3 * self.nq if c.impedance_action else self.nm,
+                             contact_dyn=contact_dyn, mtp_idx=mtp_idx).to(dev)  # fmt: skip
+        self.pi = Policy(self.obs_policy.dim, self.obs_goal.dim, action_dim,
                          c.enc_hidden, c.dec_hidden, c.latent_dim, c.init_excitation, raw_output=c.impedance_action).to(dev)  # fmt: skip
         # overlap_wm: imagination steps a copy of the world model taken at the start of each iteration (sync_wm_imag),
         # so that the world-model updates can run concurrently with the policy update
@@ -408,7 +426,7 @@ class SuperMimicRunner:
         # Return start-of-step force; policy_update averages f_t and f_{t+1} (evaluated once on S_{t+1}).
         return body, touch_n, next_shoe_state, w0[..., :3]
 
-    def _wm_rollout(self, s, act, a, shoe_state=None, touch0=None):
+    def _wm_rollout(self, s, act, a, shoe_state=None, touch0=None, shoe_id=None):
         S, act = unflatten_body(s[:, 0], self.nq), act[:, 0]
         if self.cfg.wm_contact_head:
             t0 = touch0 if touch0 is not None else s.new_zeros(s.shape[0], NUM_TOUCH)
@@ -417,7 +435,7 @@ class SuperMimicRunner:
         for j in range(self.cfg.wm_window):
             act1, _ = self.muscle.step(act, a[:, j])
             if self.cfg.wm_contact_head:
-                body1, touch_n, contact_n = self.wm.step(S, act, act1, return_contact=True)
+                body1, touch_n, contact_n = self.wm.step(S, act, act1, return_contact=True, shoe_id=shoe_id)
                 S = body1 + (act1, self.wm.touch(touch_n))
                 contacts.append(contact_n)
             else:
@@ -453,7 +471,8 @@ class SuperMimicRunner:
         grf_xyz = None
         if self.wm_imag.contact_head:
             body1, touch_n, contact_n = self.wm_imag.step(
-                S, S[6], act1, fk=None if self.wm_imag._foot_all else ctx.cache.get("fk"), return_contact=True
+                S, S[6], act1, fk=None if self.wm_imag._foot_all else ctx.cache.get("fk"),
+                return_contact=True, shoe_id=self._shoe_id(f),
             )
             next_shoe_state, grf_xyz = None, self.wm_imag.contact_force_xyz(S, contact_n)
         elif self.wm_shoe is not None:
@@ -538,7 +557,10 @@ class SuperMimicRunner:
         w = self.buffer.sample_windows(c.wm_batch, c.wm_window)
         if self.mirror is not None:
             w = self._mirror_windows(w, int(c.wm_batch * c.wm_mirror))
-        S_hat = self.wm_rollout(w["s"], w["act"], w["a"], w.get("shoe_state"), w.get("touch"))
+        S_hat = self.wm_rollout(
+            w["s"], w["act"], w["a"], w.get("shoe_state"), w.get("touch"),
+            self._shoe_id(w["f0"]) if c.wm_contact_head else None,
+        )
         loss, e_last, e_touch = self.wm_err(S_hat, w["s1"], w["touch1"], w["mask"], w.get("contact"))
         self.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
@@ -556,12 +578,19 @@ class SuperMimicRunner:
             s, h = self.buffer.sample_starts(2 * B, self.hist)
             f = s["f"]
             ok = f + H <= m.clip_end[m.clip_id[f]]
+            if self.guard_passive:
+                ok = ok & s["valid"]
             idx = torch.sort((~ok).to(torch.uint8), stable=True).indices[:B]
+            if self.guard_passive:
+                idx = torch.where(ok[idx], idx, idx[0])
             return {k: v[idx] for k, v in s.items()}, {k: v[idx] for k, v in h.items()}
         while n < B:
             s, h = self.buffer.sample_starts(2 * B, self.hist)
             f = s["f"]
-            idx = (f + H <= m.clip_end[m.clip_id[f]]).nonzero(as_tuple=False).squeeze(-1)[: B - n]
+            ok = f + H <= m.clip_end[m.clip_id[f]]
+            if self.guard_passive:
+                ok = ok & s["valid"]
+            idx = ok.nonzero(as_tuple=False).squeeze(-1)[: B - n]
             starts.append({k: v[idx] for k, v in s.items()}), hists.append({k: v[idx] for k, v in h.items()})
             n += len(idx)
         cat = lambda ds: {k: torch.cat([d[k] for d in ds]) for k in ds[0]}  # noqa: E731
@@ -713,6 +742,7 @@ class SuperMimicRunner:
                                    shoe_state_dim=self.wm_shoe.state_dim if self.wm_shoe is not None else 0,
                                    contact_target_dim=self.wm.contact_dim if c.wm_contact_head else 0,
                                    imp_state_dim=self.imp_state_dim,
+                                   validate_transitions=self.guard_passive,
                                    cpu_fields=("shoe_state",) if (self.wm_shoe is not None and c.wm_shoe_cpu) else ())  # fmt: skip
         self.ep_ret = torch.zeros(u.num_envs, device=self.device)
         self._collect_imp = torch.zeros(u.num_envs, self.imp_state_dim, device=self.device) if self.imp_state_dim else None
@@ -740,7 +770,7 @@ class SuperMimicRunner:
                     self.collector.dep_init.fill_(bool(init))
                 out = self.collector.step()
                 self.sim_steps += N
-                for k in STATS:
+                for k in self.stats_keys:
                     v = out[k].clone()
                     if record is not None:
                         v.record_stream(record)
@@ -767,13 +797,25 @@ class SuperMimicRunner:
             obs, rew, dones, _ = self.env.step(a)
             S1 = cmd.read_state()
             done = dones.bool()
+            valid = None
+            if self.guard_passive:
+                S1, valid = cmd.shoe_contact.clean_transition(S, S1)
+                done = done | ~valid
+                rew = torch.where(valid, rew, 0.0)
+                a = torch.where(valid[:, None], a, 0.0)
+                extra["valid"] = valid
+                stats["invalid_transitions"].append((~valid).sum())
+                stats["force_limited_steps"].append(cmd.shoe_contact.force_limited.sum())
+                stats["mtp_stop_steps"].append(cmd.shoe_contact.stop_hit.sum())
             contact = None
             if self.cfg.wm_contact_head:
                 contact = cmd.shoe_contact.heading_contact_targets(S[1], include_moments=self.wm.contact_dim == 16)
+                if valid is not None:
+                    contact = torch.where(valid[:, None], contact, 0.0)
                 extra["contact"] = contact
             self.buffer.add({"s": flatten_body(S), "act": S[6], "touch": S[7], "a": a, "s1": flatten_body(S1), "touch1": S1[7],
                              "r": rew, "f": f, "ep_step": ep_step, "done": done, **extra})  # fmt: skip
-            self.wm.update_norms(S, S1, contact)
+            self.wm.update_norms(S, S1, contact, valid=valid, shoe_id=self._env_shoe_id)
             self.sim_steps += N
             self.ep_ret += rew
             stats["r"].append(rew.mean() / self.max_step_reward)
@@ -990,7 +1032,7 @@ class SuperMimicRunner:
         self.init_collection()
         self.update_reward_curriculum(self.it)
         logger = self._make_logger()
-        stats = {k: [] for k in STATS}
+        stats = {k: [] for k in self.stats_keys}
         self.collect(max(c.warmup_steps, c.wm_window + self.hist + 1), stats)
         if c.cuda_graph:
             # captured sampling reads the buffer's write head and fill level on the device, so the updates are captured
@@ -1034,6 +1076,8 @@ class SuperMimicRunner:
                        "it_per_s": ips, "lr": lr,
                        "gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0}  # fmt: skip
                 row.update({"pi_lr": lr * pi_mult, "pi_mult": float(pi_mult), "nonfinite": int(self.nonfinite)})
+                if self.guard_passive:
+                    row.update({key: sum(int(value) for value in stats[key]) for key in SHOE_STATS})
                 if c.eprobe_share > 0:
                     row["probe_fail"] = self.probe_fail
                 if c.dep:

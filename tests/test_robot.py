@@ -7,7 +7,7 @@ import numpy as np
 
 from muscle_supermimic.assets.robots.model_info import ModelInfo
 from muscle_supermimic.assets.robots.mshuman700 import compiled_model
-from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import muscle_spans
+from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec, muscle_spans
 
 WRIST = {"deviation_r", "flexion_r", "deviation_l", "flexion_l"}
 
@@ -97,6 +97,24 @@ def test_digital_shoe_model_welds_toes_and_removes_native_foot_contact():
         assert geoms.any()
         assert not model.geom_contype[geoms].any()
         assert not model.geom_conaffinity[geoms].any()
+
+
+def test_passive_mtp_preserves_neutral_tendon_lengths_without_toe_actuation():
+    locked = compiled_model(locomotion=True, digital_shoes=True)
+    passive = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True).compile()
+    passive_info = ModelInfo(passive)
+    assert passive_info.muscle_names == ModelInfo(locked).muscle_names
+    passive_joints = {"mtp_angle_r", "mtp_angle_l"}
+    assert set(passive_info.indep_names) - set(ModelInfo(locked).indep_names) == passive_joints
+    assert not any(passive_joints & span for span in muscle_spans(passive, passive_info).values())
+    for name in passive_joints:
+        joint = passive.joint(name).id
+        assert passive.jnt_stiffness[joint] == 30
+        assert passive.dof_damping[passive.jnt_dofadr[joint]] == 0.5
+    original, trial = mujoco.MjData(locked), mujoco.MjData(passive)
+    mujoco.mj_forward(locked, original)
+    mujoco.mj_forward(passive, trial)
+    np.testing.assert_allclose(trial.ten_length, original.ten_length, atol=1e-12, rtol=0)
 
 
 def test_shoe_mount_pitches_about_heel_before_translation():

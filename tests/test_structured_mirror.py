@@ -395,3 +395,141 @@ def test_shoe_prior_warp_matches_torch_and_gradients():
     torch.testing.assert_close(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-3)
     for gg, gc in zip(g_gpu, g_cpu, strict=True):
         torch.testing.assert_close(gg.cpu(), gc, atol=1e-3, rtol=1e-3)
+
+
+def test_shoe_prior_warp_plantar_mtp_matches_torch_and_gradients():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Warp shoe_prior plantar/MTP test")
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import shoe_prior_warp
+
+    torch.manual_seed(11)
+    B, C = 8, 12
+    Pf_cpu = 0.01 * torch.randn(B, 2, 3) - torch.tensor([0.0, 0.0, 0.008])
+    # Span oblique (up_z in (0.10, 0.45)), steep (> 0.45), and cutoff (<= 0.10) pitches.
+    pitch = torch.linspace(0.0, 1.55, B * 2).reshape(B, 2, 1)
+    yaw = 0.2 * torch.randn(B, 2, 1)
+    qz = torch.sin(0.5 * pitch)
+    qw = torch.cos(0.5 * pitch)
+    q_pitch = torch.cat([qw, torch.zeros_like(qz), qz, torch.zeros_like(qz)], dim=-1)
+    q_yaw = torch.cat([torch.cos(0.5 * yaw), torch.zeros_like(qz), torch.zeros_like(qz), torch.sin(0.5 * yaw)], dim=-1)
+    Rf_cpu = quat_to_mat(q_yaw) @ quat_to_mat(q_pitch)
+    Vf_cpu = torch.randn(B, 2, 3)
+    Wf_cpu = torch.randn(B, 2, 3)
+    Ht_cpu = quat_to_mat(torch.randn(B, 4))
+    qm_cpu = -0.35 + 0.1 * torch.randn(B, 2)
+
+    anc = torch.randn(2, C, 3) * 0.04
+    rest = torch.full((2, C), 0.025)
+    area = torch.full((2, C), 2e-4)
+    area[:, -2:] = 0.0
+    fore = (anc[..., 0] >= 0.0).float()
+    gap0 = torch.linspace(-0.004, 0.010, C).expand(2, C).clone()
+    arm_mtp = torch.where(fore > 0.5, -0.05, 0.0)
+    p_axis = torch.nn.functional.normalize(torch.tensor([[0.05, -0.03, 1.0], [0.05, 0.03, 1.0]]), dim=-1)
+    tilted = torch.ones(2)
+    com = torch.tensor([[0.03, 0.0, 0.01], [0.03, 0.0, 0.01]])
+    gh = torch.zeros(2)
+    params = torch.tensor([[1.8e5, 12.0, 1.5e4, -0.6, 0.0, 1.0, 0.05, -1.0, 0.0]]).expand(2, 9).clone()
+    tot_a = area.sum(-1)
+
+    wm_cpu = WorldModel(
+        2, 1, 4, hidden=(8,), dt=0.01, contact_head=True,
+        foot_kin=(None, (0, 1), torch.zeros(2, 2, 4, 3), True),
+        shoe_prior=(anc, rest, area, fore, com, gh, params, gap0, arm_mtp, p_axis, tilted),
+    )
+    ins_cpu = [x.clone().requires_grad_(True) for x in (Pf_cpu, Rf_cpu, Vf_cpu, Wf_cpu, Ht_cpu, qm_cpu)]
+    out_cpu = wm_cpu._shoe_prior_grid(*ins_cpu)
+    w_loss = torch.randn_like(out_cpu)
+    g_cpu = torch.autograd.grad((out_cpu * w_loss).sum(), ins_cpu)
+
+    dev = "cuda:0"
+    ins_gpu = [x.to(dev).clone().requires_grad_(True) for x in (Pf_cpu, Rf_cpu, Vf_cpu, Wf_cpu, Ht_cpu, qm_cpu)]
+    out_gpu = shoe_prior_warp(
+        *ins_gpu[:5], anc.to(dev), rest.to(dev), area.to(dev), fore.to(dev),
+        com.to(dev), gh.to(dev), params.to(dev), tot_a.to(dev), 0.005, wm_cpu._solid_modulus_pa,
+        ins_gpu[5], gap0.to(dev), arm_mtp.to(dev), p_axis.to(dev), tilted.to(dev), wm_cpu._mtp_cutoff,
+    )
+    g_gpu = torch.autograd.grad((out_gpu * w_loss.to(dev)).sum(), ins_gpu)
+
+    torch.testing.assert_close(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-3)
+    for gg, gc in zip(g_gpu, g_cpu, strict=True):
+        torch.testing.assert_close(gg.cpu(), gc, atol=1e-3, rtol=1e-3)
+
+
+def test_shoe_prior_multishoe_material_and_legacy_load():
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import SHOE_MATERIAL_DIM
+
+    torch.manual_seed(17)
+    B, S, C = 6, 2, 10
+    Pf = 0.01 * torch.randn(B, 2, 3) - torch.tensor([0.0, 0.0, 0.008])
+    Rf = quat_to_mat(torch.randn(B, 2, 4))
+    Vf = torch.randn(B, 2, 3)
+    Wf = torch.randn(B, 2, 3)
+    Ht = quat_to_mat(torch.randn(B, 4))
+    qm = -0.25 + 0.05 * torch.randn(B, 2)
+    shoe_id = torch.tensor([0, 1, 0, 1, 1, 0], dtype=torch.long)
+
+    anc = torch.randn(S, 2, C, 3) * 0.04
+    rest = torch.stack((torch.full((2, C), 0.025), torch.full((2, C), 0.032)))
+    area = torch.full((S, 2, C), 2e-4)
+    area[0, :, -3:] = 0.0  # shoe 0 has fewer columns than shoe 1
+    fore = (anc[..., 0] >= 0.0).float()
+    gap0 = torch.zeros(S, 2, C)
+    arm_mtp = torch.where(fore > 0.5, -0.05, 0.0)
+    p_axis = torch.zeros(S, 2, 3)
+    p_axis[..., 2] = 1.0
+    tilted = torch.ones(S, 2)
+    com = torch.zeros(S, 2, 3)
+    gh = torch.zeros(S, 2)
+    p0 = torch.tensor([1.5e5, 14.0, 1.5e4, -0.6, 0.0, 1.0, 0.05, -1.0, 0.0])
+    p1 = torch.tensor([3.8e5, 11.0, 2.2e4, -1.0, 0.0, 1.0, 0.05, -1.0, 0.0])
+    params = torch.stack((p0.expand(2, 9), p1.expand(2, 9))).clone()
+    mat_props = torch.randn(S, 2, SHOE_MATERIAL_DIM)
+
+    wm_cpu = WorldModel(
+        2, 1, 4, hidden=(8,), dt=0.01, contact_head=True, contact_hidden=(16,),
+        foot_kin=(None, (0, 1), torch.zeros(S, 2, 2, 4, 3), True),
+        shoe_prior=(anc, rest, area, fore, com, gh, params, gap0, arm_mtp, p_axis, tilted, mat_props),
+    )
+    assert wm_cpu.has_shoe_material
+    assert wm_cpu.contact_in_norm.mean.shape[0] == 18 + 2 + 2 * 1 + 28 + 2 * SHOE_MATERIAL_DIM
+
+    ins_cpu = [x.clone().requires_grad_(True) for x in (Pf, Rf, Vf, Wf, Ht, qm)]
+    out_cpu = wm_cpu._shoe_prior_grid(*ins_cpu, shoe_id=shoe_id)
+    assert out_cpu.shape == (2, B, 2, 7)
+
+    # Same pose/input on shoe 1 (stiffer G1, more active cols) differs from shoe 0.
+    same_cpu = wm_cpu._shoe_prior_grid(
+        Pf[:1].expand(2, -1, -1), Rf[:1].expand(2, -1, -1, -1), Vf[:1].expand(2, -1, -1),
+        Wf[:1].expand(2, -1, -1), Ht[:1].expand(2, -1, -1), qm[:1].expand(2, -1),
+        shoe_id=torch.tensor([0, 1]),
+    )
+    assert not torch.allclose(same_cpu[:, 0], same_cpu[:, 1])
+
+    # Legacy single-shoe state_dict (no S dim) loads cleanly into single-shoe WorldModel.
+    wm_single = WorldModel(
+        2, 1, 4, hidden=(8,), dt=0.01, contact_head=True, contact_hidden=(16,),
+        foot_kin=(None, (0, 1), torch.zeros(2, 2, 4, 3), True),
+        shoe_prior=(anc[0], rest[0], area[0], fore[0], com[0], gh[0], params[0], gap0[0], arm_mtp[0], p_axis[0], tilted[0]),
+    )
+    legacy_sd = {k: (v.squeeze(0) if k in wm_single._LEGACY_SHOE_BUFS else v) for k, v in wm_single.state_dict().items()}
+    wm_single.load_state_dict(legacy_sd, strict=True)
+
+    if not torch.cuda.is_available():
+        return
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import shoe_prior_warp
+
+    dev = "cuda:0"
+    w_loss = torch.randn_like(out_cpu)
+    g_cpu = torch.autograd.grad((out_cpu * w_loss).sum(), ins_cpu)
+    ins_gpu = [x.to(dev).clone().requires_grad_(True) for x in (Pf, Rf, Vf, Wf, Ht, qm)]
+    out_gpu = shoe_prior_warp(
+        *ins_gpu[:5], anc.to(dev), rest.to(dev), area.to(dev), fore.to(dev),
+        com.to(dev), gh.to(dev), params.to(dev), area.sum(-1).to(dev), 0.005, wm_cpu._solid_modulus_pa,
+        ins_gpu[5], gap0.to(dev), arm_mtp.to(dev), p_axis.to(dev), tilted.to(dev), wm_cpu._mtp_cutoff,
+        shoe_id=shoe_id.to(dev),
+    )
+    g_gpu = torch.autograd.grad((out_gpu * w_loss.to(dev)).sum(), ins_gpu)
+    torch.testing.assert_close(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-3)
+    for gg, gc in zip(g_gpu, g_cpu, strict=True):
+        torch.testing.assert_close(gg.cpu(), gc, atol=1e-3, rtol=1e-3)

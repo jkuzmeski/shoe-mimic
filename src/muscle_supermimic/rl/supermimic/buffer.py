@@ -12,7 +12,7 @@ import torch
 class ReplayBuffer:
     def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str, *,
                  shoe_state_dim: int = 0, contact_target_dim: int = 0, imp_state_dim: int = 0,
-                 cpu_fields: tuple[str, ...] = ()):  # fmt: skip
+                 cpu_fields: tuple[str, ...] = (), validate_transitions: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         f16 = torch.float16
         self.fields = {
@@ -33,6 +33,8 @@ class ReplayBuffer:
             self.fields["contact"] = ((contact_target_dim,), torch.float32)
         if imp_state_dim:
             self.fields["imp_state"] = ((imp_state_dim,), torch.float32)
+        if validate_transitions:
+            self.fields["valid"] = ((), torch.bool)
         self.cpu_fields = frozenset(cpu_fields) & self.fields.keys()
         pin = bool(self.cpu_fields) and str(device).startswith("cuda")
         self.data = {
@@ -136,14 +138,19 @@ class ReplayBuffer:
         env = torch.randint(0, self.N, (B,), device=self.device)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         keys = ("s", "act", "a", "s1", "touch1", "done") + (("contact",) if "contact" in self.fields else ())
+        if "valid" in self.fields:
+            keys += ("valid",)
         out = self._get(ages, env.unsqueeze(-1).expand_as(ages), keys)
         if "shoe_state" in self.fields:
             out["shoe_state"] = self._get_field("shoe_state", t0, env)
         if "contact" in self.fields:
             out["touch"] = self.data["touch"][self._row(t0), env]
+        out["f0"] = self.data["f"][self._row(t0), env]
         # transition j is valid if no episode ended at transitions 0..j-1
         d = out["done"].float()
         out["mask"] = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)
+        if "valid" in out:
+            out["mask"] = out["mask"] * out["valid"]
         return out
 
     def sample_starts(self, B: int, hist: int):
@@ -152,6 +159,8 @@ class ReplayBuffer:
         env = torch.randint(0, self.N, (B,), device=self.device)
         keys = ("s", "act", "touch", "f", "ep_step")
         start = self._get(age, env, keys)
+        if "valid" in self.fields:
+            start["valid"] = self._get_field("valid", age, env)
         if "shoe_state" in self.fields:
             start["shoe_state"] = self._get_field("shoe_state", age, env)
         if "imp_state" in self.fields:

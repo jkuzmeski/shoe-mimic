@@ -58,6 +58,43 @@ world model's learned head. Select one shoe mode per training run. For an
 initial run, use a short imagination horizon and small batches since every
 imagined substep retains the shoe solve for backpropagation.
 
+### Plantar mesh contact
+
+The Digital Shoe adapter accepts optional `right_plantar_mesh` and `left_plantar_mesh` paths. Each NPZ contains
+`side` (`r` or `l`), `vertices_m` in that foot's `calcn` body frame, outward-facing `triangles`,
+and a unit `axis_local` in that frame. Rays are cast once at initialization because the plantar patch and
+the columns share the same heel frame. Hits within 15 mm above the unloaded tops create unilateral pressed
+tops. Misses stay free. The common column axis rotates with the foot through the live motion. The heel body carries the bed
+and receives the external ground wrench of the massless foot–shoe assembly. Foot-side column forces are
+recorded separately by the solver. Calibrations without mesh paths use the bonded attachment.
+
+The `-Passive-MTP` variant of the 3D GRF/forward-speed task retains the native toe hinges with
+6 N·m/rad stiffness and 0.2 N·m·s/rad damping. The sole keeps one bed per foot and the original
+column neighbors. The posterior hull stays with the heel, and rays query the moving anterior
+hull each physics substep. The ground wrench acts on the heel and the toe-side column reaction
+applies a generalized MTP torque. The passive coordinates are observable and learned by the
+world model. Joint imitation and impedance commands use the proximal coordinates, and the
+toe tendon attachments stay heel-relative so the toes are driven by contact and passive mechanics.
+When the moving hull and floor would compress a column past nominal strain, the solver limits
+the overlap used by the face layers. At the hinge, the contact impulse is limited by joint travel
+and the column spacing at the current timestep.
+The passive task enforces the native MTP range after each substep and limits each shoe's
+ground load to eight body weights. An extreme or nonfinite contact solve, or an out-of-range
+body velocity, terminates that world. The replay buffer excludes those transitions from
+world-model targets and normalization. Training logs count the force limits, toe stops,
+and rejected transitions separately.
+
+```sh
+python scripts/register_plantar_mesh.py --mesh ../newton/FeetFinder/0002-B_hydro.obj --source-side r \
+  --shoe-calibration <bonded-summary.json> --out logs/plantar-registration
+```
+
+The script writes both heel-local patches and an evaluation calibration. Use that `summary.json` with
+`ms-eval --shoe-calibration`. The registration assumes a convex scan in metres with +X forward and +Z up.
+For training with GRF supervision, set the mesh paths under `--env.commands.motion.shoes` and use
+`--agent.wm-contact-head true` (with optional `--agent.wm-shoe-prior true`). The differentiable
+shoe world-model paths (`wm_shoe_contact`, `wm_shoe_impulse`) currently model the bonded attachment.
+
 ## Commands
 
 ```bash

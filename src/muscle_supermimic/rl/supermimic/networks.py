@@ -43,14 +43,21 @@ class RunningNorm(nn.Module):
         self.no_sync = False
 
     @torch.no_grad()
-    def update(self, x: torch.Tensor):
+    def update(self, x: torch.Tensor, valid: torch.Tensor | None = None):
         x = x.reshape(-1, x.shape[-1]).float()
         if not self.no_sync and self.count >= self.max_count:
             return
-        n = x.shape[0]
-        m, v = x.mean(0), x.var(0, unbiased=False)
-        fin = torch.isfinite(m).all() & torch.isfinite(v).all()
-        tot = self.count + n
+        if valid is None:
+            n = x.shape[0]
+            m, v = x.mean(0), x.var(0, unbiased=False)
+        else:
+            mask = valid.reshape(-1, 1)
+            n = mask.sum()
+            m = torch.where(mask, x, 0.0).sum(0) / n.clamp_min(1)
+            centered = torch.where(mask, x - m, 0.0)
+            v = centered.square().sum(0) / n.clamp_min(1)
+        fin = torch.isfinite(m).all() & torch.isfinite(v).all() & (n > 0)
+        tot = (self.count + n).clamp_min(1)
         delta = m - self.mean
         mean = self.mean + delta * n / tot
         var = (self.var * self.count + v * n + delta**2 * self.count * n / tot) / tot
@@ -132,7 +139,8 @@ class WorldModel(nn.Module):
     def __init__(self, nq: int, num_muscles: int, num_touch: int, hidden=(2048, 2048, 2048), structured: bool = False,
                  dt: float = 0.01, substeps: int = 5, *, shoe_contact: bool = False,
                  contact_head: bool = False, contact_hidden=(256, 256), foot_kin: tuple | None = None,
-                 shoe_prior: tuple | None = None, contact_residual: bool = False, contact_dyn=None):  # fmt: skip
+                 shoe_prior: tuple | None = None, contact_residual: bool = False, contact_dyn=None,
+                 mtp_idx: tuple[int, ...] = ()):  # fmt: skip
         super().__init__()
         assert not (shoe_contact and contact_head), "Choose either differentiable shoe_contact or learned contact_head"
         self.nq, self.num_touch = nq, num_touch
@@ -166,13 +174,37 @@ class WorldModel(nn.Module):
             assert foot_kin is not None, "contact_head requires foot_kin=(kin, foot_idx, sole_probes, all_bodies)"
             kin, foot_idx, sole_probes, all_bodies = foot_kin
             self._foot_kin, self._foot_idx, self._foot_all = kin, tuple(int(i) for i in foot_idx), all_bodies
-            self.register_buffer("sole_probes", sole_probes.clone())
+            probes = sole_probes if sole_probes.ndim == 5 else sole_probes.unsqueeze(0)
+            self.register_buffer("sole_probes", probes.clone())
+            self._mtp_idx = tuple(int(i) for i in mtp_idx)
+            mat_dim = 0
             if self.has_shoe_prior:
+                from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M
                 from digital_shoe.material import SOLID_MODULUS_PA
 
-                anchors, rest, area, fore, com, ground_h, params = shoe_prior
+                n_prior = len(shoe_prior)
+                if n_prior == 12:
+                    *head_p, gap0, arm_mtp, p_axis, tilted, mat_props = shoe_prior
+                    anchors, rest, area, fore, com, ground_h, params = head_p
+                elif n_prior == 11:
+                    anchors, rest, area, fore, com, ground_h, params, gap0, arm_mtp, p_axis, tilted = shoe_prior
+                    mat_props = None
+                else:
+                    anchors, rest, area, fore, com, ground_h, params = shoe_prior
+                    gap0 = torch.zeros_like(rest)
+                    arm_mtp = torch.zeros_like(rest)
+                    p_axis = anchors.new_zeros(anchors.shape[:-2] + (3,))
+                    p_axis[..., 2] = 1.0
+                    tilted = anchors.new_zeros(anchors.shape[:-2])
+                    mat_props = None
+                promo = lambda t, nd: t.unsqueeze(0) if t.ndim == nd - 1 else t  # noqa: E731
+                anchors = promo(anchors, 4)
+                rest, area, fore, gap0, arm_mtp = (promo(t, 3) for t in (rest, area, fore, gap0, arm_mtp))
+                com, p_axis, params = (promo(t, 3) for t in (com, p_axis, params))
+                ground_h, tilted = (promo(t, 2) for t in (ground_h, tilted))
                 # Explicit 10 ms prior rollouts cannot integrate the 0.5 ms substep 100 MPa hard-stop stably; cap to 2 MPa.
                 self._solid_modulus_pa = min(float(SOLID_MODULUS_PA), 2.0e6)
+                self._mtp_cutoff = float(PLANTAR_RAY_MAX_GAP_M)
                 self.register_buffer("shoe_anchors", anchors.clone())
                 self.register_buffer("shoe_rest", rest.clone().clamp(min=1e-4))
                 self.register_buffer("shoe_area", area.clone())
@@ -181,7 +213,20 @@ class WorldModel(nn.Module):
                 self.register_buffer("shoe_ground_h", ground_h.clone())
                 self.register_buffer("shoe_params", params.clone())
                 self.register_buffer("shoe_total_area", area.sum(-1).clamp(min=1e-8))
-            c_in_dim = 18 + 2 + 2 * num_muscles + (28 if self.has_shoe_prior else 0)
+                self.register_buffer("shoe_gap", gap0.clone(), persistent=False)
+                self.register_buffer("shoe_arm_mtp", arm_mtp.clone(), persistent=False)
+                self.register_buffer("shoe_axis", p_axis.clone(), persistent=False)
+                self.register_buffer("shoe_tilted", tilted.clone(), persistent=False)
+                if mat_props is not None:
+                    mat_props = promo(mat_props, 3)
+                    self.register_buffer("shoe_mat_props", mat_props.clone())
+                    mat_dim = 2 * int(mat_props.shape[-1])
+                else:
+                    self.register_buffer("shoe_mat_props", None)
+            else:
+                self.register_buffer("shoe_mat_props", None)
+            self.has_shoe_material = mat_dim > 0
+            c_in_dim = 18 + 2 + 2 * num_muscles + (28 if self.has_shoe_prior else 0) + mat_dim
             self.contact_in_norm = RunningNorm(c_in_dim)
             self.contact_norm = RunningNorm(self.contact_dim)
             if self.contact_residual:
@@ -189,29 +234,65 @@ class WorldModel(nn.Module):
             self.contact_net = mlp(c_in_dim, list(contact_hidden), self.contact_dim, act=nn.SiLU, layer_norm=True)
             nn.init.zeros_(self.contact_net[-1].weight)
             nn.init.zeros_(self.contact_net[-1].bias)
+        else:
+            self.has_shoe_material = False
 
-    def _shoe_prior_grid(self, Pf, Rf, Vf, Wf, H_t) -> torch.Tensor:
+    _LEGACY_SHOE_BUFS = (
+        "sole_probes", "shoe_anchors", "shoe_rest", "shoe_area", "shoe_fore",
+        "shoe_com", "shoe_ground_h", "shoe_params", "shoe_total_area",
+    )
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        for name in self._LEGACY_SHOE_BUFS:
+            buf = getattr(self, name, None)
+            k = prefix + name
+            if buf is not None and k in state_dict and state_dict[k].ndim + 1 == buf.ndim:
+                state_dict[k] = state_dict[k].unsqueeze(0)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    @staticmethod
+    def _resolve_shoe_id(B: int, device, shoe_id: torch.Tensor | None) -> torch.Tensor:
+        return torch.zeros((B,), dtype=torch.long, device=device) if shoe_id is None else shoe_id.long()
+
+    def _shoe_prior_grid(self, Pf, Rf, Vf, Wf, H_t, q_mtp: torch.Tensor | None = None,
+                         shoe_id: torch.Tensor | None = None) -> torch.Tensor:
         """Quasi-static two-term Hyperfoam footprint features at t and t + dt/2, shape (2, B, 2, 7)."""
+        if q_mtp is None:
+            q_mtp = Pf.new_zeros((Pf.shape[0], 2), dtype=torch.float32)
+        sid = self._resolve_shoe_id(Pf.shape[0], Pf.device, shoe_id)
         if Pf.is_cuda:
             from muscle_supermimic.tasks.tracking.mdp.shoe_contact import shoe_prior_warp
 
             return shoe_prior_warp(
                 Pf, Rf, Vf, Wf, H_t, self.shoe_anchors, self.shoe_rest, self.shoe_area, self.shoe_fore,
                 self.shoe_com, self.shoe_ground_h, self.shoe_params, self.shoe_total_area,
-                0.5 * self.dt, self._solid_modulus_pa,
+                0.5 * self.dt, self._solid_modulus_pa, q_mtp, self.shoe_gap, self.shoe_arm_mtp,
+                self.shoe_axis, self.shoe_tilted, self._mtp_cutoff, shoe_id=sid,
             )
-        off_w = torch.einsum("bfik,fck->bfci", Rf, self.shoe_anchors)
-        com_w = mv3(Rf, self.shoe_com[None])
+        off_w = torch.einsum("bfik,bfck->bfci", Rf, self.shoe_anchors[sid])
+        com_w = mv3(Rf, self.shoe_com[sid])
         arm_h = mv3(H_t[:, None, None], off_w - com_w[:, :, None])
         z_0 = Pf[..., 2:3] + off_w[..., 2]
         vz = Vf[..., 2:3] + Wf[..., None, 0] * off_w[..., 1] - Wf[..., None, 1] * off_w[..., 0]
         z_all = torch.stack((z_0, z_0 + (0.5 * self.dt) * vz), dim=0)
 
+        up_z = mv3(Rf, self.shoe_axis[sid])[..., 2:3]
+        tilted = self.shoe_tilted[sid][..., None] != 0.0
+        up_alive = (~tilted) | (up_z > 0.10)
+        t_up = ((up_z - 0.10) / 0.35).clamp(0.0, 1.0)
+        w_up = torch.where(tilted, t_up * t_up * (3.0 - 2.0 * t_up), 1.0)
+        inv_cos = torch.where(tilted, 1.0 / up_z.clamp(min=0.45), 1.0)
+        arm_mtp = self.shoe_arm_mtp[sid]
+        gap_eff = self.shoe_gap[sid] + arm_mtp * torch.sin(q_mtp)[..., None]
+        in_range = (arm_mtp == 0.0) | (gap_eff <= self._mtp_cutoff)
+
         g_eq, alpha, g_eq2, alpha2, beta, om2nu, s_floor, onset_s, onset_p = (
-            x[None, None, :, None] for x in self.shoe_params.unbind(-1)
+            x[None, ..., None] for x in self.shoe_params[sid].unbind(-1)
         )
-        pen = (self.shoe_ground_h[None, None, :, None] - z_all).clamp(min=0.0)
-        strain = pen / self.shoe_rest[None, None]
+        pen = ((self.shoe_ground_h[sid][None, ..., None] - z_all) * inv_cos[None] - gap_eff[None]).clamp(min=0.0)
+        strain = pen / self.shoe_rest[sid][None]
         stretch = (1.0 - strain).clamp(min=s_floor)
         J = stretch**om2nu
         p = _ogden_term(stretch, J, g_eq, alpha, beta) + _ogden_term(stretch, J, g_eq2, alpha2, beta)
@@ -222,20 +303,21 @@ class WorldModel(nn.Module):
             p + self._solid_modulus_pa * (strain - (1.0 - s_floor)).clamp(min=0.0),
             torch.where(above_onset, onset_p + self._solid_modulus_pa * (strain - (1.0 - onset_s)), p),
         )
-        active = pen > 0.0
-        area = self.shoe_area[None, None]
-        fn = torch.where(active, p * area, 0.0)
+        area = self.shoe_area[sid][None]
+        active = (pen > 0.0) & up_alive[None] & in_range[None] & (area > 0.0)
+        fn = torch.where(active, p * area * (w_up * inv_cos)[None], 0.0)
         fz = fn.sum(-1) / 1000.0
-        f_fore = (fn * self.shoe_fore[None, None]).sum(-1) / 1000.0
+        f_fore = (fn * self.shoe_fore[sid][None]).sum(-1) / 1000.0
         f_heel = fz - f_fore
         mx_h = (fn * arm_h[None, ..., 1]).sum(-1) / 100.0
         my_h = (-fn * arm_h[None, ..., 0]).sum(-1) / 100.0
-        area_frac = (area * active.to(fn.dtype)).sum(-1) / self.shoe_total_area[None, None]
-        max_strain = (strain * (area > 0.0).to(fn.dtype)).amax(-1).clamp(max=1.5)
+        area_frac = (area * torch.where(active, w_up[None], 0.0)).sum(-1) / self.shoe_total_area[sid][None]
+        max_strain = (strain * active.to(fn.dtype)).amax(-1).clamp(max=1.5)
         return torch.stack((fz, f_heel, f_fore, mx_h, my_h, area_frac, max_strain), dim=-1)
 
-    def _shoe_prior_features(self, Pf, Rf, Vf, Wf, H_t) -> torch.Tensor:
-        return self._shoe_prior_grid(Pf, Rf, Vf, Wf, H_t).permute(1, 0, 2, 3).flatten(1)
+    def _shoe_prior_features(self, Pf, Rf, Vf, Wf, H_t, q_mtp: torch.Tensor | None = None,
+                             shoe_id: torch.Tensor | None = None) -> torch.Tensor:
+        return self._shoe_prior_grid(Pf, Rf, Vf, Wf, H_t, q_mtp=q_mtp, shoe_id=shoe_id).permute(1, 0, 2, 3).flatten(1)
 
     def _prior_to_16(self, prior_grid: torch.Tensor) -> torch.Tensor:
         """Convert mid-step Hyperfoam prior ``(2, B, 2, 7)`` to 16D physical contact impulse/load targets."""
@@ -246,13 +328,14 @@ class WorldModel(nn.Module):
         hf = torch.stack((1000.0 * m[:, 0, 1], 1000.0 * m[:, 0, 2], 1000.0 * m[:, 1, 1], 1000.0 * m[:, 1, 2]), -1)
         return torch.cat((r_imp, l_imp, hf), -1)
 
-    def contact_inputs_and_prior(self, S, act, act1, fk=None):
+    def contact_inputs_and_prior(self, S, act, act1, fk=None, shoe_id: torch.Tensor | None = None):
         """Contact-head input features and, when ``contact_residual``, the analytical 16D prior targets."""
         P_b, R_b, V_b, W_b = self._foot_kin.forward(*S[:6], all_bodies=self._foot_all) if fk is None else fk
         r, l = self._foot_idx
         Pf, Rf, Vf, Wf = (torch.stack((X[:, r], X[:, l]), 1) for X in (P_b, R_b, V_b, W_b))
         H_t = yaw_mat(S[1]).transpose(-1, -2)
-        off_w = mv3(Rf[:, :, None, None], self.sole_probes[None])
+        sid = self._resolve_shoe_id(Pf.shape[0], Pf.device, shoe_id)
+        off_w = mv3(Rf[:, :, None, None], self.sole_probes[sid])
         z_min, idx_min = (Pf[:, :, None, None, 2] + off_w[..., 2]).min(dim=-1)
         off_min = off_w.gather(-2, idx_min[..., None, None].expand(*idx_min.shape, 1, 3)).squeeze(-2)
         vel_w = Vf[:, :, None] + torch.cross(Wf[:, :, None], off_min, dim=-1)
@@ -262,34 +345,42 @@ class WorldModel(nn.Module):
         parts = [z_min.flatten(1), vel_h.flatten(1), pitch, recent]
         prior_16 = None
         if self.has_shoe_prior:
-            grid = self._shoe_prior_grid(Pf, Rf, Vf, Wf, H_t)
+            q_mtp = (
+                torch.stack((S[4][:, self._mtp_idx[0]], S[4][:, self._mtp_idx[1]]), dim=-1)
+                if len(self._mtp_idx) == 2
+                else None
+            )
+            grid = self._shoe_prior_grid(Pf, Rf, Vf, Wf, H_t, q_mtp=q_mtp, shoe_id=sid)
             parts.append(grid.permute(1, 0, 2, 3).flatten(1))
+            if self.has_shoe_material:
+                parts.append(self.shoe_mat_props[sid].flatten(1))
             if self.contact_residual:
                 prior_16 = self._prior_to_16(grid)
         parts.extend((act, act1))
         return torch.cat(parts, dim=-1), prior_16
 
-    def contact_inputs(self, S, act, act1, fk=None):
+    def contact_inputs(self, S, act, act1, fk=None, shoe_id: torch.Tensor | None = None):
         """Current heel/forefoot clearances and heading velocities, foot pitch, recent loading, shoe prior, and activations."""
-        return self.contact_inputs_and_prior(S, act, act1, fk=fk)[0]
+        return self.contact_inputs_and_prior(S, act, act1, fk=fk, shoe_id=shoe_id)[0]
 
     @torch.no_grad()
-    def update_norms(self, S, S1, contact: torch.Tensor | None = None, norms: dict | None = None, fk=None):
+    def update_norms(self, S, S1, contact: torch.Tensor | None = None, norms: dict | None = None, fk=None,
+                     valid: torch.Tensor | None = None, shoe_id: torch.Tensor | None = None):
         """Update transition normalizers (``norms`` dict for overlapped collector, or this model's own buffers)."""
         g = (lambda k: norms[k]) if norms is not None else (lambda k: getattr(self, k))
         imp_h = None
         if self.contact_head and contact is not None:
-            ci, prior_16 = self.contact_inputs_and_prior(S, S[6], S1[6], fk=fk)
-            g("contact_in_norm").update(ci)
-            g("contact_norm").update(contact)
+            ci, prior_16 = self.contact_inputs_and_prior(S, S[6], S1[6], fk=fk, shoe_id=shoe_id)
+            g("contact_in_norm").update(ci, valid)
+            g("contact_norm").update(contact, valid)
             if self.contact_residual:
-                g("contact_res_norm").update(contact - prior_16)
+                g("contact_res_norm").update(contact - prior_16, valid)
             if self.has_contact_drift:
                 imp_h = contact[..., :12]
-        g("in_norm").update(self.inputs(S, S[6], S1[6]))
-        g("out_norm").update(self.targets(S, S1, contact_impulse_h=imp_h))
-        g("inc_norm").update(WorldModel.increments(S, S1))
-        g("touch_norm").update(S1[7])
+        g("in_norm").update(self.inputs(S, S[6], S1[6]), valid)
+        g("out_norm").update(self.targets(S, S1, contact_impulse_h=imp_h), valid)
+        g("inc_norm").update(WorldModel.increments(S, S1), valid)
+        g("touch_norm").update(S1[7], valid)
 
     def contact(self, contact_c: torch.Tensor) -> torch.Tensor:
         """Contact-head output -> physical heading-frame [R_J..., L_J..., R_heel, R_fore, L_heel, L_fore]."""
@@ -374,7 +465,8 @@ class WorldModel(nn.Module):
             dp, dth, dq = dp + gp, dth + gth, dq + gq
         return (p + mv3(H, dp), mm3(R, so3_exp(dth)), v1, w1, q + dq, qd1)
 
-    def step(self, S, act, act1, wrench=None, *, residual=False, return_contact=False, fk=None):
+    def step(self, S, act, act1, wrench=None, *, residual=False, return_contact=False, fk=None,
+             shoe_id: torch.Tensor | None = None):
         """-> (body state of S_{t+1}, its normalized touch prediction[, contact prediction])."""
         x = self.in_norm(self.inputs(S, act, act1))
         contact_out = imp_drift = None
@@ -382,14 +474,16 @@ class WorldModel(nn.Module):
             x = torch.cat((x, wrench), dim=-1)
         elif self.contact_head:
             if self.contact_residual:
-                ci, prior_16 = self.contact_inputs_and_prior(S, act, act1, fk=fk)
+                ci, prior_16 = self.contact_inputs_and_prior(S, act, act1, fk=fk, shoe_id=shoe_id)
                 res_n = run_mlp(self.contact_net, self.contact_in_norm(ci))
                 contact_out = prior_16 + res_n * self.contact_res_norm.std() + self.contact_res_norm.mean
                 x = torch.cat((x, self.contact_norm(contact_out)), dim=-1)
                 if self.has_contact_drift:
                     imp_drift = contact_out[..., :12]
             else:
-                contact_out = run_mlp(self.contact_net, self.contact_in_norm(self.contact_inputs(S, act, act1, fk=fk)))
+                contact_out = run_mlp(
+                    self.contact_net, self.contact_in_norm(self.contact_inputs(S, act, act1, fk=fk, shoe_id=shoe_id))
+                )
                 x = torch.cat((x, contact_out), dim=-1)
                 if self.has_contact_drift:
                     imp_drift = self.contact(contact_out)[..., :12]

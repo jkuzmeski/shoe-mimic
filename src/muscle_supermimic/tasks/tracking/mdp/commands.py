@@ -44,6 +44,43 @@ def bin_ema(stat: torch.Tensor, bins: torch.Tensor, x: torch.Tensor, wt: torch.T
     return torch.where(cnt > 0, old * stat + (1 - old) * sums / cnt.clamp(min=1), stat)
 
 
+def _match_clip_shoes(files: list[str], profiles) -> list[int]:
+    """Assign each motion clip file to a unique configured shoe profile."""
+    if len(profiles) == 1:
+        return [0] * len(files)
+    patterns = [(i, (p.clip_pattern or p.name).lower()) for i, p in enumerate(profiles)]
+    for i, pat in patterns:
+        if not pat:
+            raise ValueError(f"Multi-shoe profile {i} must set clip_pattern or name")
+    out = []
+    for path in files:
+        norm = path.replace("\\", "/").lower()
+        hits = [i for i, pat in patterns if pat in norm]
+        if len(hits) != 1:
+            raise ValueError(f"Clip {path!r} matched {len(hits)} shoe profiles ({[pat for _, pat in patterns]})")
+        out.append(hits[0])
+    return out
+
+
+def _allocate_env_shoes(num_envs: int, num_shoes: int, weights: tuple[float, ...]) -> list[int]:
+    """Partition worlds contiguously across shoes according to ``weights`` (equal split by default)."""
+    if num_shoes == 1:
+        return [0] * num_envs
+    w = [1.0] * num_shoes if not weights else [float(x) for x in weights]
+    if len(w) != num_shoes or any(x <= 0 for x in w):
+        raise ValueError(f"env_weights must provide {num_shoes} positive weights, got {weights!r}")
+    tot = sum(w)
+    raw = [num_envs * x / tot for x in w]
+    counts = [int(x) for x in raw]
+    rem = num_envs - sum(counts)
+    for i in sorted(range(num_shoes), key=lambda j: raw[j] - counts[j], reverse=True)[:rem]:
+        counts[i] += 1
+    out = []
+    for i, c in enumerate(counts):
+        out.extend([i] * c)
+    return out
+
+
 class MotionCommand(CommandTerm):
     cfg: MotionCommandCfg
 
@@ -54,6 +91,7 @@ class MotionCommand(CommandTerm):
         self.robot: Entity = env.scene[cfg.entity_name]
         m = self.robot.cfg.spec_fn().compile()  # the entity's own variant (e.g. locked hands), unprefixed
         self.info = ModelInfo(m)
+        self.passive_joints = cfg.passive_joints
         if m.body_weldid[m.body(cfg.anchor_body_name).id] != self.info.root_id:
             raise ValueError(f"the reward re-anchors on the root: anchor_body_name must be welded to {self.info.root_name!r}")
         assert tuple(self.robot.joint_names) == tuple(self.info.joint_names), "entity joints differ from the model's"
@@ -65,10 +103,13 @@ class MotionCommand(CommandTerm):
             cfg.motion_file, self.kin, env.step_dt, dev, bin_frames=bin_frames,
             force_targets=(env.cfg.rewards.get("mimic_grf") is not None) or force_xy,
             force_xy_targets=force_xy,
+            passive_joints=self.passive_joints,
         )
         self.muscle = MuscleActivation(m, env.cfg.decimation, env.physics_dt, dev)
         self.geo = MuscleGeometry(m, dev)
-        self.heads = TrackingHeads(self.kin, self.motion, self.geo, cfg.lookahead, cfg.stride)
+        self.heads = TrackingHeads(
+            self.kin, self.motion, self.geo, cfg.lookahead, cfg.stride, passive_joints=self.passive_joints,
+        )
         # the shared pieces of each step's terms in one compiled call: observations with muscle geometry (if a term
         # observes muscle length, velocity or force), rewards and terminations without (eager, they launch tens of
         # thousands of small kernels per step). On sm_120 (RTX 50xx) Triton 3.8 hits an LLVM assertion compiling the
@@ -87,7 +128,32 @@ class MotionCommand(CommandTerm):
             lambda S: self.heads.precompute(S, muscles=self.observes_muscles))  # fmt: skip
         self._shared_transition = comp(lambda S: self.heads.precompute(S, muscles=False))
         self.touch_sensor = env.scene[cfg.touch_sensor_name]
-        self.shoe_contact = ShoeContact(cfg.shoes, env, self.robot, model=m) if cfg.shoes is not None else None
+        if cfg.shoes is not None:
+            profiles = cfg.shoes.profiles()
+            clip_shoe = _match_clip_shoes(self.motion.files, profiles)
+            self.clip_shoe_id = torch.tensor(clip_shoe, dtype=torch.long, device=dev)
+            if len(profiles) == 1:
+                self.env_shoe_id = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
+                self._shoe_bin_mask = None
+            else:
+                if cfg.sampling_mode in ("start", "fixed"):
+                    env_shoe = self.clip_shoe_id[torch.arange(self.num_envs, device=dev) % len(self.motion.names)]
+                else:
+                    env_shoe = torch.tensor(
+                        _allocate_env_shoes(self.num_envs, len(profiles), cfg.shoes.env_weights),
+                        dtype=torch.long, device=dev,
+                    )
+                self.env_shoe_id = env_shoe
+                bin_shoe = self.clip_shoe_id[self.motion.bin_clip]
+                self._shoe_bin_mask = (bin_shoe[None, :] == torch.arange(len(profiles), device=dev)[:, None]).float()
+                if not bool((self._shoe_bin_mask.sum(1) > 0).all()):
+                    raise ValueError("Every configured shoe profile must have at least one motion clip bin")
+            self.shoe_contact = ShoeContact(cfg.shoes, env, self.robot, model=m, env_shoe_id=self.env_shoe_id)
+        else:
+            self.clip_shoe_id = torch.zeros(len(self.motion.names), dtype=torch.long, device=dev)
+            self.env_shoe_id = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
+            self._shoe_bin_mask = None
+            self.shoe_contact = None
 
         # simulator addresses (global, from the scene's model)
         idx = self.robot.indexing
@@ -229,9 +295,23 @@ class MotionCommand(CommandTerm):
         """Mix the distribution ``q`` over bins into the resets with share ``share`` (None: off)."""
         self.focus_q, self.focus_share = q, share
 
-    def sample_frames(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _sample_bins_from_probs(self, probs: torch.Tensor, env_ids: torch.Tensor | None, n: int,
+                                *, use_multinomial: bool) -> torch.Tensor:
         m = self.motion
-        bins = torch.multinomial(self.reset_probs(), n, replacement=True)
+        if self._shoe_bin_mask is None:
+            if use_multinomial:
+                return torch.multinomial(probs, n, replacement=True)
+            cdf = probs.cumsum(0)
+            return torch.searchsorted(cdf, torch.rand(n, device=self.device) * cdf[-1], right=True).clamp(max=m.num_bins - 1)
+        cdf_s = (probs.unsqueeze(0) * self._shoe_bin_mask).cumsum(dim=1)
+        shoe_ids = self.env_shoe_id if env_ids is None else self.env_shoe_id[env_ids]
+        cdf_env = cdf_s[shoe_ids]
+        u = torch.rand(len(shoe_ids), 1, device=self.device) * cdf_env[:, -1:].clamp(min=1e-12)
+        return torch.searchsorted(cdf_env, u, right=True).squeeze(-1).clamp(max=m.num_bins - 1)
+
+    def sample_frames(self, n: int, env_ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self.motion
+        bins = self._sample_bins_from_probs(self.reset_probs(), env_ids, n, use_multinomial=True)
         start, end = m.bin_reset_start[bins], m.bin_reset_end[bins]
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
         return f, bins
@@ -247,7 +327,7 @@ class MotionCommand(CommandTerm):
                 frames = self.fixed_frames[env_ids]
             bins = self.motion.frame_bin[frames]
         else:
-            frames, bins = self.sample_frames(len(env_ids))
+            frames, bins = self.sample_frames(len(env_ids), env_ids=env_ids)
         self.write_reference_state(env_ids, frames)
         self.start_bin[env_ids] = bins
 
@@ -294,8 +374,7 @@ class MotionCommand(CommandTerm):
             ids = torch.arange(n, device=self.device)
             frames = self.fixed_frames if mode == "fixed" and self.fixed_frames is not None else m.clip_start[ids % len(m.names)]
             return frames, m.frame_bin[frames]
-        cdf = self.reset_probs(gate).cumsum(0)
-        bins = torch.searchsorted(cdf, torch.rand(n, device=self.device) * cdf[-1], right=True).clamp(max=m.num_bins - 1)
+        bins = self._sample_bins_from_probs(self.reset_probs(gate), None, n, use_multinomial=False)
         start, end = m.bin_reset_start[bins], m.bin_reset_end[bins]
         return start + (torch.rand(n, device=self.device) * (end - start).float()).long(), bins
 
@@ -353,6 +432,8 @@ class MotionCommandCfg(MjlabMotionCommandCfg):
     """The root's rigid body (the root body itself, or one welded to it)."""
     body_names: tuple[str, ...] = ()
     """Tracked bodies of the reward (the root's rigid body first)."""
+    passive_joints: tuple[str, ...] = ()
+    """Uncontrolled coordinates with no joint imitation target."""
     entity_name: str = "robot"
     joint_position_range: tuple[float, float] = (0.0, 0.0)
     sampling_mode: Literal["return", "uniform", "start", "fixed"] = "return"

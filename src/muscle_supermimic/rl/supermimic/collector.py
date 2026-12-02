@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from muscle_supermimic.rl.supermimic.runner import SuperMimicRunner
 
 STATS = ("r", "r_terms", "ep_len", "ep_ret", "term", "done", "dep")
+SHOE_STATS = ("invalid_transitions", "force_limited_steps", "mtp_stop_steps")
 
 
 class Collector:
@@ -158,6 +159,8 @@ class Collector:
                 mjwarp.step1(sim.wp_model, sim.wp_data)
                 cmd.shoe_contact.apply(scoped=True, sync_kinematics=False)
                 mjwarp.step2(sim.wp_model, sim.wp_data)
+                if r.guard_passive:
+                    cmd.shoe_contact.finish_substep(scoped=True)
         else:
             for _ in range(u.cfg.decimation):
                 mjwarp.step(sim.wp_model, sim.wp_data)
@@ -165,14 +168,19 @@ class Collector:
 
         # rewards and terminations: the post-step state against frame f + 1, before forward() as in the env
         S1 = cmd.read_state(fresh_touch=True)
+        valid = None
+        if r.guard_passive:
+            S1, valid = cmd.shoe_contact.clean_transition(S, S1)
         tctx = StepCtx(S1, torch.minimum(f + 1, m.clip_end[m.clip_id[f]]), a, self.a_last)
         tctx.cache.update(cmd._shared_transition(S1))
         if cmd.shoe_contact is not None:
             tctx.cache["grf_xyz"] = cmd.shoe_contact.step_force_xyz()
         terms = torch.stack([torch.nan_to_num(r.reward_w[i] * fn(heads, tctx, **p), nan=0.0, posinf=0.0, neginf=0.0)
                              for i, (fn, _, p) in enumerate(r.reward_terms)], -1)  # fmt: skip
+        if valid is not None:
+            terms = torch.where(valid[:, None], terms, 0.0)
         rew = terms.sum(-1)
-        fail = torch.zeros_like(f, dtype=torch.bool)
+        fail = ~valid if valid is not None else torch.zeros_like(f, dtype=torch.bool)
         for fn, p in self.fail_terms:
             fail = fail | fn(heads, tctx, **p)
         trunc = torch.zeros_like(fail)
@@ -192,10 +200,16 @@ class Collector:
         contact = None
         if c.wm_contact_head:
             contact = cmd.shoe_contact.heading_contact_targets(S[1], include_moments=wm.contact_dim == 16)
+            if valid is not None:
+                contact = torch.where(valid[:, None], contact, 0.0)
             extra["contact"] = contact
+        if valid is not None:
+            extra["valid"] = valid
+            a = torch.where(valid[:, None], a, 0.0)
         r.buffer.add_device({"s": flatten_body(S), "act": S[6], "touch": S[7], "a": a, "s1": flatten_body(S1), "touch1": S1[7],
                              "r": rew, "f": f, "ep_step": ep_step, "done": done, **extra})  # fmt: skip
-        wm.update_norms(S, S1, contact, norms=nm, fk=None if (wm.contact_head and wm._foot_all) else ctx.cache.get("fk"))
+        wm.update_norms(S, S1, contact, norms=nm, fk=None if (wm.contact_head and wm._foot_all) else ctx.cache.get("fk"),
+                        valid=valid, shoe_id=cmd.env_shoe_id)
         r.ep_ret.add_(rew)
 
         # step statistics (the means over this step's ended episodes are NaN if none ended; the log skips them)
@@ -206,6 +220,9 @@ class Collector:
                  "ep_len": torch.where(nd > 0, (Tn * done).sum() / nd.clamp(min=1), nan),
                  "ep_ret": torch.where(nd > 0, (cmd.ep_ret / (Tn * mx) * done).sum() / nd.clamp(min=1), nan),
                  "term": (fail & done).float().sum(), "done": nd.float(), "dep": dep_use.float().mean()}  # fmt: skip
+        if valid is not None:
+            stats.update(invalid_transitions=(~valid).sum(), force_limited_steps=cmd.shoe_contact.force_limited.sum(),
+                         mtp_stop_steps=cmd.shoe_contact.stop_hit.sum())
 
         # episode ends: the eager reset's updates for the ended envs, as masked updates of every env
         cmd.finish_episodes_masked(done, fail, u.episode_length_buf)
