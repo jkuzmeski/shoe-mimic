@@ -100,10 +100,11 @@ def analyze_rollout(
 
     clips_report: dict[str, dict] = {}
     timeseries: dict[str, dict] = {}
+    min_valid = max(5, int(0.95 * alive_all.shape[0]))
     for ci, name in enumerate(names):
         valid = alive_all[:, ci].astype(bool)
         T_valid = int(valid.sum())
-        if T_valid < 5:
+        if T_valid < min_valid:
             continue
         qpos = qpos_all[:T_valid, ci]
         act = act_all[:T_valid, ci]
@@ -124,10 +125,12 @@ def analyze_rollout(
         umb_vanilla = umberger2010_uchida2016(states, params, use_uchida_recruitment=False)
         bha = bhargava2004(states, params)
 
+        trim = int(1.0 * fps) if T_valid >= int(3.0 * fps) else 0
         if use_stride_window and grf_z_all is not None:
-            start, end, n_strides = detect_stride_window(grf_z_all[:T_valid, ci])
+            s_off, e_off, n_strides = detect_stride_window(grf_z_all[trim:T_valid, ci])
+            start, end = trim + s_off, trim + e_off
         else:
-            start, end, n_strides = 0, T_valid, 0
+            start, end, n_strides = trim, T_valid, 0
 
         root_pos = qpos[:, :3]
         clips_report[name] = {
