@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 class MuscleExcitationAction(TendonEffortAction):
     def __init__(self, cfg: MuscleExcitationActionCfg, env: ManagerBasedRlEnv):
         super().__init__(cfg, env)
-        self.shoe_contact = env.command_manager.get_term("motion").shoe_contact
+        cmd = env.command_manager.get_term("motion")
+        self.shoe_contact = cmd.shoe_contact
+        self.compliant_tendons = cmd.compliant_tendons
 
     def _find_targets(self, cfg: MuscleExcitationActionCfg) -> tuple[list[int], list[str]]:
         tendon_names = list(self._entity.tendon_names)
@@ -31,11 +33,17 @@ class MuscleExcitationAction(TendonEffortAction):
         super().process_actions(actions)
         if self.shoe_contact is not None:
             self.shoe_contact.begin_step()
+        if self.compliant_tendons is not None:
+            self.compliant_tendons.begin_step()
 
     def apply_actions(self) -> None:
         super().apply_actions()
+        if self.compliant_tendons is not None:
+            self.compliant_tendons.clear_qfrc()
         if self.shoe_contact is not None:
             self.shoe_contact.apply()
+        if self.compliant_tendons is not None:
+            self.compliant_tendons.apply(clear_qfrc=False)
 
 
 @dataclass(kw_only=True)

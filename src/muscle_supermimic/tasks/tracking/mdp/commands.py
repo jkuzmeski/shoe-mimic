@@ -23,6 +23,7 @@ from mjlab.utils.lab_api.math import quat_apply_inverse
 from muscle_supermimic.assets.robots.model_info import ModelInfo
 from muscle_supermimic.utils.rotations import mat_to_quat, quat_to_mat
 
+from .compliant_tendon import CompliantTendonPhysics
 from .heads import StepCtx, TrackingHeads
 from .kinematics import SkeletonKinematics
 from .motion import MotionLib
@@ -154,6 +155,10 @@ class MotionCommand(CommandTerm):
             self.env_shoe_id = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
             self._shoe_bin_mask = None
             self.shoe_contact = None
+
+        self.compliant_tendons = (
+            CompliantTendonPhysics(env.sim, m, decimation=env.cfg.decimation) if cfg.compliant_tendons else None
+        )
 
         # simulator addresses (global, from the scene's model)
         idx = self.robot.indexing
@@ -342,6 +347,8 @@ class MotionCommand(CommandTerm):
         self.robot.write_root_state_to_sim(root, env_ids=env_ids)
         self.robot.write_joint_state_to_sim(q_full, qd_full, env_ids=env_ids)
         self._env.sim.data.act[env_ids[:, None], self._act_adr] = self.cfg.init_activation
+        if self.compliant_tendons is not None:
+            self.compliant_tendons.reset(env_ids)
         self.f[env_ids] = frames
         self._just_reset[env_ids] = True
         self._obs_ctx = None
@@ -446,6 +453,8 @@ class MotionCommandCfg(MjlabMotionCommandCfg):
     touch_sensor_name: str = "foot_touch"
     """Scene contact sensor of the four foot bodies against the terrain (net force per body)."""
     shoes: ShoeContactCfg | None = None
+    compliant_tendons: bool = False
+    """Replace MuJoCo's rigid-tendon muscle force with real series-elastic compliant tendons in MuJoCo-Warp."""
     gamma: float = 0.99
     bin_seconds: float = 1.0
     init_activation: float = 0.0

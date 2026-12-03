@@ -153,13 +153,21 @@ class Collector:
             self.dep_left.copy_(left)
             a = torch.where(dep_use.unsqueeze(-1), excitation(y).to(a.dtype), a)
         self.ctrl[:, self.ctrl_ids] = a  # the muscle excitation action: excitation j is the ctrl of actuator j
-        if cmd.shoe_contact is not None:
-            cmd.shoe_contact.begin_step()
+        if cmd.shoe_contact is not None or cmd.compliant_tendons is not None:
+            if cmd.shoe_contact is not None:
+                cmd.shoe_contact.begin_step()
+            if cmd.compliant_tendons is not None:
+                cmd.compliant_tendons.begin_step()
             for _ in range(u.cfg.decimation):
                 mjwarp.step1(sim.wp_model, sim.wp_data)
-                cmd.shoe_contact.apply(scoped=True, sync_kinematics=False)
+                if cmd.compliant_tendons is not None:
+                    cmd.compliant_tendons.clear_qfrc()
+                if cmd.shoe_contact is not None:
+                    cmd.shoe_contact.apply(scoped=True, sync_kinematics=False)
+                if cmd.compliant_tendons is not None:
+                    cmd.compliant_tendons.apply(scoped=True, sync_tendons=False, clear_qfrc=False)
                 mjwarp.step2(sim.wp_model, sim.wp_data)
-                if r.guard_passive:
+                if r.guard_passive and cmd.shoe_contact is not None:
                     cmd.shoe_contact.finish_substep(scoped=True)
         else:
             for _ in range(u.cfg.decimation):
@@ -242,6 +250,8 @@ class Collector:
         if self.imp_state is not None:
             self.imp_state.copy_(torch.where(dm, 0.0, next_imp))
         mjwarp.forward(sim.wp_model, sim.wp_data)
+        if cmd.compliant_tendons is not None:
+            cmd.compliant_tendons.reset(done, masked=True, scoped=True, sync_tendons=False)
         fresh = cmd.read_state(fresh_touch=True)[7]
         self.touch.copy_(torch.where(done.any(), fresh, S1[7]))
         return stats

@@ -25,6 +25,7 @@ import torch
 from muscle_supermimic.utils.rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_to_mat, so3_log, yaw_mat
 
 from .kinematics import SkeletonKinematics
+from .metabolics import TorchMetabolicCost
 from .motion import MotionLib
 from .muscle_geometry import MuscleGeometry
 
@@ -97,6 +98,7 @@ class TrackingHeads:
         self.num_tracked = len(kin.tracked_idx)
         m = kin.info.m
         self.body_weight_n = float(m.body_mass.sum() * abs(m.opt.gravity[2]))
+        self.metabolics = TorchMetabolicCost(m, motion.q.device)
         # per reference frame, in MuscleMimic's conventions: every joint, the free joint's qvel [v world, w body],
         # the root velocity of its reward [R^T v, w body] and the relative site quantities
         m = motion
@@ -131,7 +133,9 @@ class TrackingHeads:
         """Muscle lengths, velocities and forces of the state."""
         if "muscles" not in ctx.cache:
             L, Ld = self.geo.length_velocity(ctx.S[4], ctx.S[5])
-            ctx.cache["muscles"] = (L, Ld, self.geo.force(L, Ld, ctx.S[6]))
+            f_act_cap, f_pass = self.geo.hill_gains(L, Ld)
+            ctx.cache["muscles"] = (L, Ld, -f_act_cap * ctx.S[6] - f_pass)
+            ctx.cache["f_act_cap"] = f_act_cap
         return ctx.cache["muscles"]
 
     def pelvis(self, ctx: StepCtx):
@@ -339,6 +343,29 @@ def muscle_effort(h: TrackingHeads, ctx: StepCtx, w_exp: float = 2.0) -> torch.T
     """Reward economical muscle activations in (0, 1] to curb unnatural landing co-contraction."""
     del h
     return torch.exp(-w_exp * ctx.S[6].square().mean(-1))
+
+
+def metabolic_cost(
+    h: TrackingHeads,
+    ctx: StepCtx,
+    w_exp: float = 1.0,
+    scale_w_kg: float = 20.0,
+    compliant_tendons: bool = True,
+    use_uchida_recruitment: bool = True,
+) -> torch.Tensor:
+    """Reward low OpenSim Umberger (2010) + Uchida (2016) net metabolic power in (0, 1]."""
+    L, Ld, _ = h.muscles(ctx)
+    f_act_cap = ctx.cache["f_act_cap"]
+    power_w_kg = h.metabolics.net_power_w_kg(
+        L,
+        Ld,
+        f_act_cap,
+        ctx.S[6],
+        ctx.a,
+        compliant_tendons=compliant_tendons,
+        use_uchida_recruitment=use_uchida_recruitment,
+    )
+    return torch.exp(-w_exp * power_w_kg / max(scale_w_kg, 1e-6))
 
 
 # MuscleMimic's MeanRelativeSiteDeviationWithRootTerminalStateHandler, sigmoid-softened in imagination

@@ -92,6 +92,9 @@ def _apply_env_yaml_rewards(cfg, env_yaml: str | Path | None) -> None:
             reward.weight = float(spec["weight"])
         if isinstance(spec.get("params"), dict):
             reward.params = {key: yaml.safe_load(value) for key, value in spec["params"].items()}
+    saved_motion = (saved.get("commands") or {}).get("motion") or {}
+    if "compliant_tendons" in saved_motion and "motion" in cfg.commands:
+        cfg.commands["motion"].compliant_tendons = bool(yaml.safe_load(saved_motion["compliant_tendons"]))
 
 
 def build(task: str, motion_path: str, device: str, copies: int = 1, decimation: int | None = None,
@@ -300,6 +303,10 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
     traj = {"qpos": [], "f": [], "alive": [], "act": []}
     if record and cmd.shoe_contact is not None:
         traj["sim_grf_z_n"] = []  # right, left; frames match the recorded poses
+    if record and cmd.compliant_tendons is not None:
+        traj["sim_v_fiber"] = []
+        traj["sim_f_tendon"] = []
+        traj["sim_l_m_norm"] = []
     acc, n_ok, grf_acc = None, torch.zeros(C, device=u.device), None
     while not bool(done_eval.all()):
         alive = ~done_eval
@@ -311,6 +318,10 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
             traj["act"].append(u.sim.data.act[:, cmd._act_adr].cpu())  # muscle activations, in the robot's actuator order
             if "sim_grf_z_n" in traj:
                 traj["sim_grf_z_n"].append(cmd.shoe_contact.touch[:, ::2].cpu().clone())
+            if "sim_v_fiber" in traj:
+                traj["sim_v_fiber"].append(cmd.compliant_tendons.step_v_fiber.cpu().clone())
+                traj["sim_f_tendon"].append(cmd.compliant_tendons.step_f_tendon.cpu().clone())
+                traj["sim_l_m_norm"].append(cmd.compliant_tendons.l_m_norm.cpu().clone())
         a = policy(obs)
         if action_noise > 0:  # as the runner collects: noise on the excitations, clipped
             a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)

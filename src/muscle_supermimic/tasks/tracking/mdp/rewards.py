@@ -85,3 +85,21 @@ def mimic_grf_xy(
 @analytic(H.muscle_effort)
 def muscle_effort(env: ManagerBasedRlEnv, command_name: str, w_exp: float = 2.0) -> torch.Tensor:
     return H.muscle_effort(*_ctx(env, command_name), w_exp=w_exp)
+
+
+@analytic(H.metabolic_cost)
+def metabolic_cost(
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    w_exp: float = 1.0,
+    scale_w_kg: float = 20.0,
+    compliant_tendons: bool = True,
+    use_uchida_recruitment: bool = True,
+) -> torch.Tensor:
+    return H.metabolic_cost(
+        *_ctx(env, command_name),
+        w_exp=w_exp,
+        scale_w_kg=scale_w_kg,
+        compliant_tendons=compliant_tendons,
+        use_uchida_recruitment=use_uchida_recruitment,
+    )

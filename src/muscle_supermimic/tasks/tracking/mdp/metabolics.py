@@ -1,0 +1,807 @@
+"""OpenSim-faithful muscle metabolic expenditure and running economy models.
+
+Implements the two state-of-the-art OpenSim muscle energetics probes in vectorized NumPy:
+
+1. **Umberger (2010) + Uchida et al. (2016)** (``Umberger2010MuscleMetabolicsProbe`` with
+   Uchida's orderly slow/fast-twitch fiber recruitment, the OpenSim gold standard for running
+   economy and footwear/assistive-device studies).
+2. **Bhargava et al. (2004)** (``Bhargava2004MuscleMetabolicsProbe`` / OpenSim Moco's
+   ``Bhargava2004SmoothedMuscleMetabolics``, highest experimental correlation in Koelewijn et al.
+   2019).
+
+Both models compute per-muscle instantaneous metabolic power [W] decomposed into activation,
+maintenance, shortening/lengthening heat, and contractile mechanical work, plus whole-body basal
+metabolic rate, and aggregate running economy metrics: gross/net metabolic power [W/kg], cost of
+transport [J/(kg*m)], and equivalent oxygen uptake [mL O2/(kg*min) and mL O2/(kg*km)].
+
+Important MS-Human-700 / MuJoCo modeling note:
+  MS-Human-700 converts Rajagopal (2016) OpenSim muscles to MuJoCo's rigid-tendon Hill actuators
+  with ``range=[0.75, 1.05]`` (span 0.30). MuJoCo's internal ``L0 = (lr1 - lr0) / 0.30`` is ~3.3x
+  larger than the anatomical optimal fiber length ``l_opt``. Here we use the Rajagopal (2016)
+  anatomical ``l_opt`` (scaled by subject geometry) with specific tension ``sigma = 60 N/cm^2``
+  and muscle density ``rho = 1059.7 kg/m^3`` so muscle masses and fiber-length-normalized
+  velocities match OpenSim physiology.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import mujoco
+import numpy as np
+import torch
+
+# OpenSim / Rajagopal (2016) physiological constants.
+SPECIFIC_TENSION_PA: float = 600_000.0  # 60 N/cm^2 (Rajagopal et al. 2016)
+MUSCLE_DENSITY_KG_M3: float = 1059.7  # Mammalian skeletal muscle density (OpenSim default)
+BASAL_COEFF_W_KG: float = 1.2  # OpenSim Umberger/Bhargava default basal rate [W/kg]
+O2_ENERGY_EQUIV_J_PER_ML: float = 20.1  # Aerobic energy equivalent at RER ~ 0.85 [J / mL O2]
+VMAX_OPENSIM_LOPT_S: float = 10.0  # Rajagopal (2016) max shortening velocity [l_opt / s]
+TENDON_STRAIN_AT_FMAX: float = 0.049  # Rajagopal (2016) / Millard (2012) tendon strain at F_max
+TENDON_TOE_BETA: float = 0.20  # Smooth toe-region transition for invertible tendon force-strain law
+
+# Rajagopal et al. (2016) anatomical optimal fiber lengths [m] for lower-limb muscles (unscaled).
+RAJAGOPAL_OPT_FIBER_LEN_M: dict[str, float] = {
+    "addbrev": 0.1031,
+    "addlong": 0.1082,
+    "addmagDist": 0.1772,
+    "addmagIsch": 0.1562,
+    "addmagMid": 0.1377,
+    "addmagProx": 0.1056,
+    "bflh": 0.0976,
+    "bfsh": 0.1103,
+    "edl": 0.0693,
+    "ehl": 0.0748,
+    "fdl": 0.0446,
+    "fhl": 0.0527,
+    "gaslat": 0.0588,
+    "gasmed": 0.0510,
+    "glmax1": 0.1473,
+    "glmax2": 0.1569,
+    "glmax3": 0.1666,
+    "glmed1": 0.0733,
+    "glmed2": 0.0733,
+    "glmed3": 0.0733,
+    "glmin1": 0.0680,
+    "glmin2": 0.0560,
+    "glmin3": 0.0380,
+    "grac": 0.2278,
+    "iliacus": 0.1066,
+    "perbrev": 0.0454,
+    "perlong": 0.0508,
+    "piri": 0.0260,
+    "recfem": 0.0759,
+    "sart": 0.4030,
+    "semimem": 0.0690,
+    "semiten": 0.1930,
+    "soleus": 0.0440,
+    "tfl": 0.0950,
+    "tibant": 0.0683,
+    "tibpost": 0.0378,
+    "vasint": 0.0993,
+    "vaslat": 0.0994,
+    "vasmed": 0.0968,
+}
+
+# Rajagopal et al. (2016) anatomical tendon slack lengths [m] for lower-limb muscles (unscaled).
+RAJAGOPAL_TENDON_SLACK_LEN_M: dict[str, float] = {
+    "addbrev": 0.0360,
+    "addlong": 0.1300,
+    "addmagDist": 0.1380,
+    "addmagIsch": 0.2210,
+    "addmagMid": 0.0480,
+    "addmagProx": 0.0430,
+    "bflh": 0.3220,
+    "bfsh": 0.1040,
+    "edl": 0.3670,
+    "ehl": 0.3320,
+    "fdl": 0.3780,
+    "fhl": 0.3560,
+    "gaslat": 0.3820,
+    "gasmed": 0.4010,
+    "glmax1": 0.0500,
+    "glmax2": 0.0730,
+    "glmax3": 0.0700,
+    "glmed1": 0.0570,
+    "glmed2": 0.0660,
+    "glmed3": 0.0460,
+    "glmin1": 0.0160,
+    "glmin2": 0.0260,
+    "glmin3": 0.0510,
+    "grac": 0.1690,
+    "iliacus": 0.0940,
+    "perbrev": 0.1480,
+    "perlong": 0.3330,
+    "piri": 0.1150,
+    "recfem": 0.3460,
+    "sart": 0.1240,
+    "semimem": 0.3480,
+    "semiten": 0.2450,
+    "soleus": 0.2818,
+    "tfl": 0.4500,
+    "tibant": 0.2410,
+    "tibpost": 0.2820,
+    "vasint": 0.1060,
+    "vaslat": 0.1300,
+    "vasmed": 0.1120,
+}
+
+# Johnson et al. (1973) / Uchida et al. (2016) slow-twitch (Type I) fiber fractions.
+SLOW_TWITCH_FRACTION: dict[str, float] = {
+    "addbrev": 0.55,
+    "addlong": 0.63,
+    "addmagDist": 0.58,
+    "addmagIsch": 0.58,
+    "addmagMid": 0.58,
+    "addmagProx": 0.58,
+    "bflh": 0.67,
+    "bfsh": 0.67,
+    "edl": 0.45,
+    "ehl": 0.45,
+    "fdl": 0.45,
+    "fhl": 0.45,
+    "gaslat": 0.50,
+    "gasmed": 0.51,
+    "glmax1": 0.52,
+    "glmax2": 0.52,
+    "glmax3": 0.52,
+    "glmed1": 0.50,
+    "glmed2": 0.50,
+    "glmed3": 0.50,
+    "glmin1": 0.50,
+    "glmin2": 0.50,
+    "glmin3": 0.50,
+    "grac": 0.50,
+    "iliacus": 0.49,
+    "perbrev": 0.63,
+    "perlong": 0.63,
+    "piri": 0.50,
+    "recfem": 0.38,
+    "sart": 0.50,
+    "semimem": 0.50,
+    "semiten": 0.50,
+    "soleus": 0.88,
+    "tfl": 0.50,
+    "tibant": 0.73,
+    "tibpost": 0.50,
+    "vasint": 0.47,
+    "vaslat": 0.42,
+    "vasmed": 0.52,
+}
+
+MUSCLE_GROUPS: dict[str, tuple[str, ...]] = {
+    "plantarflexors": ("soleus", "gasmed", "gaslat", "tibpost", "fdl", "fhl", "perlong", "perbrev"),
+    "dorsiflexors": ("tibant", "edl", "ehl"),
+    "quadriceps": ("vaslat", "vasmed", "vasint", "recfem"),
+    "hamstrings": ("bflh", "bfsh", "semimem", "semiten"),
+    "gluteals": ("glmax1", "glmax2", "glmax3", "glmed1", "glmed2", "glmed3", "glmin1", "glmin2", "glmin3", "piri", "tfl"),
+    "hip_flexors": ("iliacus", "sart", "Ps_"),
+    "adductors": ("addbrev", "addlong", "addmagDist", "addmagIsch", "addmagMid", "addmagProx", "grac"),
+}
+
+
+def strip_side(name: str) -> str:
+    """Strip trailing ``_r`` / ``_l`` / ``_R`` / ``_L`` side suffix from a muscle name."""
+    if len(name) > 2 and name[-2] == "_" and name[-1] in ("r", "l", "R", "L"):
+        return name[:-2]
+    return name
+
+
+def muscle_group(name: str) -> str:
+    """Return the functional anatomical group name for a lower-limb muscle."""
+    base = strip_side(name)
+    for group, members in MUSCLE_GROUPS.items():
+        if any(base == m or (m.endswith("_") and base.startswith(m)) for m in members):
+            return group
+    return "other"
+
+
+@dataclass(frozen=True)
+class MuscleMetabolicParams:
+    """Per-muscle physiological parameters extracted from a MuJoCo musculoskeletal model."""
+
+    names: tuple[str, ...]
+    f_max: np.ndarray  # (M,) maximum isometric force [N]
+    l_opt: np.ndarray  # (M,) anatomical optimal fiber length [m]
+    l_t_slack: np.ndarray  # (M,) anatomical tendon slack length [m]
+    mass: np.ndarray  # (M,) muscle mass [kg]
+    f_slow: np.ndarray  # (M,) slow-twitch (Type I) fiber fraction in [0, 1]
+    vmax: np.ndarray  # (M,) OpenSim max shortening velocity [l_opt / s]
+    tau_act: np.ndarray  # (M,) activation time constant [s]
+    tau_deact: np.ndarray  # (M,) deactivation time constant [s]
+    body_mass_kg: float  # total body mass [kg]
+    lr0: np.ndarray  # (M,) MuJoCo actuator lengthrange[0] [m]
+    lr1: np.ndarray  # (M,) MuJoCo actuator lengthrange[1] [m]
+    range0: np.ndarray  # (M,) MuJoCo actuator gainprm[0]
+    range1: np.ndarray  # (M,) MuJoCo actuator gainprm[1]
+    lmin: np.ndarray  # (M,) MuJoCo actuator gainprm[4]
+    lmax: np.ndarray  # (M,) MuJoCo actuator gainprm[5]
+    mj_vmax: np.ndarray  # (M,) MuJoCo actuator gainprm[6]
+    fvmax: np.ndarray  # (M,) MuJoCo actuator gainprm[8]
+
+
+def extract_muscle_params(
+    model: mujoco.MjModel,
+    *,
+    body_mass_kg: float | None = None,
+    specific_tension_pa: float = SPECIFIC_TENSION_PA,
+    density_kg_m3: float = MUSCLE_DENSITY_KG_M3,
+    vmax_lopt_s: float = VMAX_OPENSIM_LOPT_S,
+    length_scale: np.ndarray | float = 1.0,
+) -> MuscleMetabolicParams:
+    """Build OpenSim-compatible physiological parameters for every muscle in ``model``."""
+    nu = model.nu
+    names = tuple(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i) or f"act_{i}" for i in range(nu))
+    g = np.asarray(model.actuator_gainprm, dtype=np.float64)
+    dyn = np.asarray(model.actuator_dynprm, dtype=np.float64)
+    lr = np.asarray(model.actuator_lengthrange, dtype=np.float64)
+
+    f_max = g[:, 2].copy()
+    lr_span = np.maximum(lr[:, 1] - lr[:, 0], 1e-4)
+    l_scale = np.broadcast_to(np.asarray(length_scale, dtype=np.float64), (nu,))
+
+    l_opt = np.empty(nu, dtype=np.float64)
+    l_t_slack = np.empty(nu, dtype=np.float64)
+    f_slow = np.empty(nu, dtype=np.float64)
+    for i, name in enumerate(names):
+        base = strip_side(name)
+        if base in RAJAGOPAL_OPT_FIBER_LEN_M:
+            l_opt[i] = RAJAGOPAL_OPT_FIBER_LEN_M[base] * l_scale[i]
+        else:
+            # MS-Human-700 sets lengthrange span ~= anatomical l_opt (e.g., psoas fascicles).
+            l_opt[i] = lr_span[i]
+        if base in RAJAGOPAL_TENDON_SLACK_LEN_M:
+            l_t_slack[i] = RAJAGOPAL_TENDON_SLACK_LEN_M[base] * l_scale[i]
+        else:
+            l_t_slack[i] = max(float(lr[i, 0]) - l_opt[i], 0.02)
+        if base in SLOW_TWITCH_FRACTION:
+            f_slow[i] = SLOW_TWITCH_FRACTION[base]
+        elif base.startswith("Ps_"):
+            f_slow[i] = 0.49  # iliopsoas (Johnson et al. 1973)
+        else:
+            f_slow[i] = 0.50
+
+    mass = (f_max * l_opt / specific_tension_pa) * density_kg_m3
+    total_mass = float(body_mass_kg) if body_mass_kg is not None and body_mass_kg > 0 else float(model.body_mass.sum())
+
+    return MuscleMetabolicParams(
+        names=names,
+        f_max=f_max,
+        l_opt=l_opt,
+        l_t_slack=l_t_slack,
+        mass=mass,
+        f_slow=f_slow,
+        vmax=np.full(nu, vmax_lopt_s, dtype=np.float64),
+        tau_act=dyn[:, 0].copy(),
+        tau_deact=dyn[:, 1].copy(),
+        body_mass_kg=total_mass,
+        lr0=lr[:, 0].copy(),
+        lr1=lr[:, 1].copy(),
+        range0=g[:, 0].copy(),
+        range1=g[:, 1].copy(),
+        lmin=g[:, 4].copy(),
+        lmax=g[:, 5].copy(),
+        mj_vmax=g[:, 6].copy(),
+        fvmax=g[:, 8].copy(),
+    )
+
+
+def _mujoco_fl(ln: np.ndarray, lmin: np.ndarray, lmax: np.ndarray) -> np.ndarray:
+    """MuJoCo's active force-length curve ``mju_muscleGainLength`` (matches ``muscle_geometry.py``)."""
+    a = 0.5 * (lmin + 1.0)
+    b = 0.5 * (1.0 + lmax)
+    c = lmax + 0.5 * (lmax - 1.0)
+    out = np.zeros_like(ln)
+    m1 = (ln > lmin) & (ln <= a)
+    x1 = (ln - lmin) / np.maximum(a - lmin, 1e-12)
+    out = np.where(m1, 0.5 * x1 * x1, out)
+    m2 = (ln > a) & (ln <= b)
+    x2 = (1.0 - ln) / np.maximum(1.0 - a, 1e-12)
+    out = np.where(m2, 1.0 - 0.5 * x2 * x2, out)
+    m3 = (ln > b) & (ln <= c)
+    x3 = (c - ln) / np.maximum(c - b, 1e-12)
+    out = np.where(m3, 0.5 * x3 * x3, out)
+    return np.clip(out, 0.0, 1.0)
+
+
+def _mujoco_fv(vn: np.ndarray, fvmax: np.ndarray) -> np.ndarray:
+    """MuJoCo's active force-velocity curve."""
+    y = np.maximum(fvmax - 1.0, 1e-12)
+    return np.where(
+        vn <= -1.0,
+        0.0,
+        np.where(vn <= 0.0, (vn + 1.0) ** 2, np.where(vn <= y, fvmax - (y - vn) ** 2 / y, fvmax)),
+    )
+
+
+def infer_excitation(act: np.ndarray, dt: float, tau_act: np.ndarray, tau_deact: np.ndarray) -> np.ndarray:
+    """Invert Millard (2013) / MuJoCo ``mjDYN_MUSCLE`` activation dynamics to recover excitation ``u``."""
+    a = np.clip(np.asarray(act, dtype=np.float64), 0.0, 1.0)
+    if a.shape[0] < 2:
+        return a.copy()
+    adot = np.gradient(a, dt, axis=0)
+    scale = 0.5 + 1.5 * a
+    tau = np.where(adot >= 0.0, tau_act * scale, tau_deact / scale)
+    return np.clip(a + tau * adot, 0.0, 1.0)
+
+
+def muscle_states_from_qpos(
+    model: mujoco.MjModel,
+    qpos: np.ndarray,
+    act: np.ndarray,
+    fps: float,
+    params: MuscleMetabolicParams,
+    ctrl: np.ndarray | None = None,
+    *,
+    compliant_tendons: bool = False,
+    tendon_strain_at_fmax: float = TENDON_STRAIN_AT_FMAX,
+    tendon_toe_beta: float = TENDON_TOE_BETA,
+) -> dict[str, np.ndarray]:
+    """Evaluate tendon length, velocity, normalized length/velocity, and active force from ``qpos`` + ``act``.
+
+    ``qpos`` has shape ``(T, nq)`` and ``act`` has shape ``(T, nu)``. When ``compliant_tendons=True``,
+    applies Rajagopal (2016) series-elastic tendon equilibrium to separate elastic tendon stretch/recoil
+    ``dl_T/dt`` from contractile-element (fascicle) velocity ``v_CE = v_MTU - v_T``.
+    """
+    qpos = np.asarray(qpos, dtype=np.float64)
+    act = np.clip(np.asarray(act, dtype=np.float64), 0.0, 1.0)
+    T = qpos.shape[0]
+    dt = 1.0 / float(fps)
+    data = mujoco.MjData(model)
+
+    ten_len = np.empty((T, model.nu), dtype=np.float64)
+    ten_vel = np.empty((T, model.nu), dtype=np.float64)
+    act_force = np.empty((T, model.nu), dtype=np.float64)
+    qvel = np.zeros((T, model.nv), dtype=np.float64)
+
+    for t in range(T - 1):
+        mujoco.mj_differentiatePos(model, qvel[t], dt, qpos[t], qpos[t + 1])
+    if T > 1:
+        qvel[-1] = qvel[-2]
+        # Central-average interior qvel for cleaner velocity estimates.
+        if T > 2:
+            qvel[1:-1] = 0.5 * (qvel[:-2] + qvel[1:-1])
+
+    trn_id = model.actuator_trnid[:, 0]
+    for t in range(T):
+        data.qpos[:] = qpos[t]
+        data.qvel[:] = qvel[t]
+        data.act[:] = act[t]
+        mujoco.mj_forward(model, data)
+        ten_len[t] = data.ten_length[trn_id]
+        ten_vel[t] = data.ten_velocity[trn_id]
+        # MuJoCo actuator_force is negative when pulling; compute exact active force from Hill curves.
+
+    l0_mj = (params.lr1 - params.lr0) / np.maximum(params.range1 - params.range0, 1e-12)
+    l_norm = params.range0 + (ten_len - params.lr0) / np.maximum(l0_mj, 1e-12)
+    v_norm_mj = ten_vel / np.maximum(l0_mj * params.mj_vmax, 1e-12)
+    fl = _mujoco_fl(l_norm, params.lmin, params.lmax)
+    fv = _mujoco_fv(v_norm_mj, params.fvmax)
+    f_iso = params.f_max * act * fl
+    act_force = f_iso * fv
+    v_tendon = np.zeros_like(ten_vel)
+    if compliant_tendons and T >= 2:
+        # Series-elastic tendon stretch: eps(F_norm) = eps0 / ln(1 + 1/beta) * ln(1 + F_norm / beta).
+        f_norm = np.maximum(act_force / np.maximum(params.f_max, 1e-6), 0.0)
+        eps = (tendon_strain_at_fmax / np.log1p(1.0 / tendon_toe_beta)) * np.log1p(f_norm / tendon_toe_beta)
+        dl_tendon = params.l_t_slack[None, :] * eps
+        v_tendon = np.gradient(dl_tendon, dt, axis=0)
+        v_fiber = ten_vel - v_tendon
+        l_norm = np.clip(l_norm - dl_tendon / np.maximum(params.l_opt[None, :], 1e-6), 0.3, 1.8)
+        fl = _mujoco_fl(l_norm, params.lmin, params.lmax)
+        f_iso = params.f_max * act * fl
+    else:
+        v_fiber = ten_vel  # rigid tendon: v_CE = v_MTU [m/s], negative = shortening
+    v_norm_opensim = v_fiber / np.maximum(params.l_opt, 1e-6)  # [l_opt / s]
+
+    u = (
+        np.clip(np.asarray(ctrl, dtype=np.float64), 0.0, 1.0)
+        if ctrl is not None
+        else infer_excitation(act, dt, params.tau_act, params.tau_deact)
+    )
+    return {
+        "act": act,
+        "exc": u,
+        "ten_len": ten_len,
+        "v_mtu": ten_vel,
+        "v_tendon": v_tendon,
+        "v_fiber": v_fiber,
+        "l_norm": l_norm,
+        "v_norm": v_norm_opensim,
+        "fl": fl,
+        "f_iso": f_iso,
+        "f_act": act_force,
+    }
+
+
+def umberger2010_uchida2016(
+    states: dict[str, np.ndarray],
+    params: MuscleMetabolicParams,
+    *,
+    use_uchida_recruitment: bool = True,
+    aerobic_factor: float = 1.5,
+    include_negative_mechanical_work: bool = False,
+    min_heat_rate_w_kg: float = 1.0,
+    basal_coeff_w_kg: float = BASAL_COEFF_W_KG,
+) -> dict[str, np.ndarray]:
+    """OpenSim ``Umberger2010MuscleMetabolicsProbe`` with Uchida et al. (2016) orderly recruitment.
+
+    Returns instantaneous power time series [W] per muscle ``(T, M)`` and whole-body totals ``(T,)``.
+    """
+    a = states["act"]
+    u = states["exc"]
+    l_norm = states["l_norm"]
+    v_fiber = states["v_fiber"]
+    v_norm = states["v_norm"]
+    fl = states["fl"]
+    f_act = states["f_act"]
+
+    f_st0 = params.f_slow[None, :]
+    f_ft0 = 1.0 - f_st0
+
+    if use_uchida_recruitment:
+        # Uchida et al. (2016) PLOS ONE orderly recruitment of slow- vs fast-twitch fibers.
+        u_st = np.sin(0.5 * np.pi * u)
+        u_ft = 1.0 - np.cos(0.5 * np.pi * u)
+        denom = f_st0 * u_st + f_ft0 * u_ft
+        f_st = np.where(u > 1e-9, (f_st0 * u_st) / np.maximum(denom, 1e-12), 1.0)
+        f_ft = 1.0 - f_st
+    else:
+        f_st = np.broadcast_to(f_st0, u.shape)
+        f_ft = np.broadcast_to(f_ft0, u.shape)
+
+    # Effective activation A (Umberger 2003/2010).
+    a_eff = np.where(u > a, u, 0.5 * (u + a))
+    a_am = np.power(np.maximum(a_eff, 0.0), 0.6)
+    a_s = np.where(v_norm <= 0.0, a_eff * a_eff, a_eff)
+
+    # 1. Activation + maintenance heat rate [W / kg muscle].
+    h_am_base = 128.0 * f_ft + 25.0
+    len_scale_am = np.where(l_norm <= 1.0, 1.0, 0.4 + 0.6 * fl)
+    h_am = h_am_base * a_am * aerobic_factor * len_scale_am
+
+    # 2. Shortening / lengthening heat rate [W / kg muscle].
+    vmax_ft = params.vmax[None, :]  # 10 l_opt/s
+    vmax_st = vmax_ft / 2.5  # 4 l_opt/s
+    alpha_s_st = 100.0 / vmax_st  # 25.0
+    alpha_s_ft = 153.0 / vmax_ft  # 15.3
+    alpha_l = (4.0 if include_negative_mechanical_work else 0.3) * alpha_s_st
+
+    v_clamped = np.clip(v_norm, -vmax_ft, vmax_ft)
+    shortening_st = np.minimum(-alpha_s_st * v_clamped, 100.0) * f_st
+    shortening_ft = (-alpha_s_ft * v_clamped) * f_ft
+    h_short = (shortening_st + shortening_ft) * a_s * aerobic_factor
+    h_leng = alpha_l * v_clamped * a_eff * aerobic_factor
+    h_sl = np.where(v_norm <= 0.0, h_short, h_leng)
+    h_sl = np.where(l_norm <= 1.0, h_sl, h_sl * fl)
+
+    # Minimum muscle heat rate (1.0 W/kg, OpenSim enforce_minimum_heat_rate_per_muscle).
+    h_total = np.maximum(h_am + h_sl, min_heat_rate_w_kg)
+    # Partition heat rate proportionally when above floor, else attribute floor to AM.
+    above_floor = (h_am + h_sl) >= min_heat_rate_w_kg
+    am_w = params.mass[None, :] * np.where(above_floor, h_am, min_heat_rate_w_kg)
+    sl_w = params.mass[None, :] * np.where(above_floor, h_sl, 0.0)
+
+    # 3. Mechanical work rate [W] (negative v_fiber = shortening -> positive work).
+    w_raw = -f_act * v_fiber
+    work_w = w_raw if include_negative_mechanical_work else np.maximum(w_raw, 0.0)
+
+    # Per-muscle total metabolic power [W], floored at min_heat_rate * mass.
+    floor_w = params.mass[None, :] * min_heat_rate_w_kg
+    muscle_w = np.maximum(params.mass[None, :] * h_total + work_w, floor_w)
+    basal_w = np.full(a.shape[0], basal_coeff_w_kg * params.body_mass_kg, dtype=np.float64)
+    net_w = muscle_w.sum(axis=-1)
+    gross_w = basal_w + net_w
+
+    return {
+        "muscle_w": muscle_w,
+        "am_w": am_w,
+        "sl_w": sl_w,
+        "work_w": work_w,
+        "basal_w": basal_w,
+        "net_w": net_w,
+        "gross_w": gross_w,
+    }
+
+
+def bhargava2004(
+    states: dict[str, np.ndarray],
+    params: MuscleMetabolicParams,
+    *,
+    decay_function_value: float = 1.0,
+    basal_coeff_w_kg: float = BASAL_COEFF_W_KG,
+) -> dict[str, np.ndarray]:
+    """OpenSim ``Bhargava2004MuscleMetabolicsProbe`` (force-dependent shortening heat).
+
+    Returns instantaneous power time series [W] per muscle ``(T, M)`` and whole-body totals ``(T,)``.
+    """
+    u = states["exc"]
+    l_norm = states["l_norm"]
+    v_fiber = states["v_fiber"]
+    f_iso = states["f_iso"]
+    f_act = states["f_act"]
+
+    f_st = params.f_slow[None, :]
+    f_ft = 1.0 - f_st
+    m = params.mass[None, :]
+
+    u_st = np.sin(0.5 * np.pi * u)
+    u_ft = 1.0 - np.cos(0.5 * np.pi * u)
+
+    # 1. Activation heat rate [W].
+    act_w = decay_function_value * m * (40.0 * f_st * u_st + 133.0 * f_ft * u_ft)
+
+    # 2. Maintenance heat rate [W] with OpenSim's piecewise-linear fiber-length scaling.
+    l_scale = np.where(
+        l_norm <= 0.5,
+        0.5,
+        np.where(l_norm <= 1.0, l_norm, np.where(l_norm <= 1.5, -2.0 * l_norm + 3.0, 0.0)),
+    )
+    maint_w = m * l_scale * (74.0 * f_st * u_st + 111.0 * f_ft * u_ft)
+
+    # 3. Shortening / lengthening heat rate [W] (force-dependent alpha, OpenSim default).
+    alpha = np.where(v_fiber <= 0.0, 0.16 * f_iso + 0.18 * f_act, 0.157 * f_act)
+    sl_w = -alpha * v_fiber
+
+    # 4. Mechanical work rate [W] (concentric positive, eccentric negative).
+    work_w = -f_act * v_fiber
+
+    # OpenSim floors total heat (A + M + S) >= 0 and total muscle rate >= 0.
+    heat_w = np.maximum(act_w + maint_w + sl_w, 0.0)
+    muscle_w = np.maximum(heat_w + work_w, 0.0)
+    basal_w = np.full(u.shape[0], basal_coeff_w_kg * params.body_mass_kg, dtype=np.float64)
+    net_w = muscle_w.sum(axis=-1)
+    gross_w = basal_w + net_w
+
+    return {
+        "muscle_w": muscle_w,
+        "am_w": act_w + maint_w,
+        "act_w": act_w,
+        "maint_w": maint_w,
+        "sl_w": sl_w,
+        "work_w": work_w,
+        "basal_w": basal_w,
+        "net_w": net_w,
+        "gross_w": gross_w,
+    }
+
+
+def detect_stride_window(
+    grf_z_rl: np.ndarray,
+    *,
+    threshold_n: float = 50.0,
+    min_flight_frames: int = 5,
+    foot: int = 0,
+) -> tuple[int, int, int]:
+    """Find the longest integer-stride window ``[start, end)`` from vertical GRF ``(T, 2)``.
+
+    Returns ``(start_idx, end_idx, n_strides)``. Falls back to ``(0, T, 0)`` if fewer than
+    two foot-strikes are detected on the chosen foot.
+    """
+    fz = np.asarray(grf_z_rl[:, foot], dtype=np.float64)
+    stance = fz > threshold_n
+    strikes: list[int] = []
+    flight_count = 0
+    for t in range(1, len(stance)):
+        if not stance[t - 1]:
+            flight_count += 1
+        if stance[t] and not stance[t - 1] and flight_count >= min_flight_frames:
+            strikes.append(t)
+            flight_count = 0
+        elif stance[t]:
+            flight_count = 0
+    if len(strikes) < 2:
+        return 0, len(fz), 0
+    return strikes[0], strikes[-1], len(strikes) - 1
+
+
+def summarize_running_economy(
+    metab: dict[str, np.ndarray],
+    root_pos: np.ndarray,
+    fps: float,
+    params: MuscleMetabolicParams,
+    *,
+    start: int = 0,
+    end: int | None = None,
+    n_strides: int = 0,
+) -> dict:
+    """Compute running economy and metabolic breakdown over ``[start, end)``."""
+    T = metab["gross_w"].shape[0]
+    s = max(0, int(start))
+    e = T if end is None else min(T, int(end))
+    assert e > s + 1, f"Empty analysis window [{s}, {e})"
+
+    sl = slice(s, e)
+    dt = 1.0 / float(fps)
+    duration_s = (e - s - 1) * dt
+    disp_xy = root_pos[e - 1, :2] - root_pos[s, :2]
+    distance_m = float(np.linalg.norm(disp_xy))
+    speed_mps = distance_m / max(duration_s, 1e-9)
+
+    mass_kg = params.body_mass_kg
+    gross_w = float(metab["gross_w"][sl].mean())
+    net_w = float(metab["net_w"][sl].mean())
+    basal_w = float(metab["basal_w"][sl].mean())
+    am_w = float(metab["am_w"][sl].sum(axis=-1).mean())
+    sl_w = float(metab["sl_w"][sl].sum(axis=-1).mean())
+    work_w = float(metab["work_w"][sl].sum(axis=-1).mean())
+
+    gross_w_kg = gross_w / mass_kg
+    net_w_kg = net_w / mass_kg
+    cot_gross = gross_w_kg / max(speed_mps, 1e-6)
+    cot_net = net_w_kg / max(speed_mps, 1e-6)
+    vo2_ml_kg_min = gross_w_kg * 60.0 / O2_ENERGY_EQUIV_J_PER_ML
+    vo2_net_ml_kg_min = net_w_kg * 60.0 / O2_ENERGY_EQUIV_J_PER_ML
+    re_ml_kg_km = cot_gross * 1000.0 / O2_ENERGY_EQUIV_J_PER_ML
+    re_net_ml_kg_km = cot_net * 1000.0 / O2_ENERGY_EQUIV_J_PER_ML
+
+    # Per-muscle and per-group breakdown [W/kg].
+    per_muscle_w = metab["muscle_w"][sl].mean(axis=0)
+    group_w_kg: dict[str, float] = {}
+    for i, name in enumerate(params.names):
+        g = muscle_group(name)
+        group_w_kg[g] = group_w_kg.get(g, 0.0) + float(per_muscle_w[i]) / mass_kg
+
+    # Bilateral top muscles (sum R + L).
+    bilateral: dict[str, float] = {}
+    for i, name in enumerate(params.names):
+        base = strip_side(name)
+        bilateral[base] = bilateral.get(base, 0.0) + float(per_muscle_w[i]) / mass_kg
+    top_muscles = sorted(bilateral.items(), key=lambda kv: kv[1], reverse=True)[:10]
+
+    return {
+        "window_frames": [s, e],
+        "duration_s": duration_s,
+        "n_strides": n_strides,
+        "distance_m": distance_m,
+        "speed_mps": speed_mps,
+        "body_mass_kg": mass_kg,
+        "total_muscle_mass_kg": float(params.mass.sum()),
+        "gross_power_w": gross_w,
+        "net_power_w": net_w,
+        "basal_power_w": basal_w,
+        "gross_power_w_kg": gross_w_kg,
+        "net_power_w_kg": net_w_kg,
+        "cot_gross_j_kg_m": cot_gross,
+        "cot_net_j_kg_m": cot_net,
+        "vo2_gross_ml_kg_min": vo2_ml_kg_min,
+        "vo2_net_ml_kg_min": vo2_net_ml_kg_min,
+        "running_economy_gross_ml_o2_kg_km": re_ml_kg_km,
+        "running_economy_net_ml_o2_kg_km": re_net_ml_kg_km,
+        "components_w_kg": {
+            "basal": basal_w / mass_kg,
+            "activation_maintenance": am_w / mass_kg,
+            "shortening_lengthening": sl_w / mass_kg,
+            "mechanical_work": work_w / mass_kg,
+        },
+        "by_group_w_kg": dict(sorted(group_w_kg.items(), key=lambda kv: kv[1], reverse=True)),
+        "top_muscles_w_kg": {k: v for k, v in top_muscles},
+    }
+
+
+class TorchMetabolicCost:
+    """Differentiable Torch Umberger (2010) + Uchida (2016) metabolic power for BPTT and RL rewards.
+
+    Shares the exact Rajagopal (2016) muscle-mass, slow-twitch, and elastic-tendon parameterization
+    with the offline evaluator. Smoothly differentiates through muscle excitations ``u``, activations
+    ``a``, and MTU kinematics ``(L, Ld)``.
+    """
+
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        device: str | torch.device,
+        *,
+        body_mass_kg: float | None = None,
+        aerobic_factor: float = 1.5,
+        min_heat_rate_w_kg: float = 1.0,
+        tendon_strain_at_fmax: float = TENDON_STRAIN_AT_FMAX,
+        tendon_toe_beta: float = TENDON_TOE_BETA,
+    ):
+        params = extract_muscle_params(model, body_mass_kg=body_mass_kg)
+        t = lambda x: torch.as_tensor(x, dtype=torch.float32, device=device)  # noqa: E731
+        self.mass = t(params.mass)
+        self.f_max = t(params.f_max)
+        self.l_opt = t(params.l_opt)
+        self.l_t_slack = t(params.l_t_slack)
+        self.f_slow = t(params.f_slow)
+        self.f_fast = 1.0 - self.f_slow
+        self.vmax_ft = t(params.vmax)
+        self.vmax_st = self.vmax_ft / 2.5
+        self.alpha_s_st = 100.0 / self.vmax_st
+        self.alpha_s_ft = 153.0 / self.vmax_ft
+        self.alpha_l = 0.3 * self.alpha_s_st
+        self.tau_act = t(params.tau_act)
+        self.tau_deact = t(params.tau_deact)
+        self.lr0 = t(params.lr0)
+        self.lr1 = t(params.lr1)
+        self.range0 = t(params.range0)
+        self.range1 = t(params.range1)
+        self.lmin = t(params.lmin)
+        self.lmax = t(params.lmax)
+        self.l0_mj = (self.lr1 - self.lr0) / (self.range1 - self.range0).clamp(min=1e-12)
+        self.body_mass_kg = float(params.body_mass_kg)
+        self.aerobic_factor = float(aerobic_factor)
+        self.min_heat_rate_w_kg = float(min_heat_rate_w_kg)
+        self.tendon_coeff = float(tendon_strain_at_fmax / np.log1p(1.0 / tendon_toe_beta))
+        self.tendon_beta = float(tendon_toe_beta)
+
+    def net_power_w_kg(
+        self,
+        L: torch.Tensor,
+        Ld: torch.Tensor,
+        f_act_cap: torch.Tensor,
+        act: torch.Tensor,
+        exc: torch.Tensor | None = None,
+        *,
+        compliant_tendons: bool = True,
+        use_uchida_recruitment: bool = True,
+    ) -> torch.Tensor:
+        """Instantaneous net lower-limb metabolic power [W/kg] of shape ``(...,)``.
+
+        ``f_act_cap`` is the positive active force capacity ``F0 * FL * FV`` from ``MuscleGeometry.hill_gains``.
+        """
+        a = act.clamp(0.0, 1.0)
+        u = a if exc is None else exc.clamp(0.0, 1.0)
+        f_act = f_act_cap * a
+        f_norm = (f_act / self.f_max.clamp(min=1e-6)).clamp(min=0.0)
+
+        l_norm = self.range0 + (L - self.lr0) / self.l0_mj.clamp(min=1e-12)
+        if compliant_tendons:
+            # Analytical Millard (2013) activation rate -> series-elastic tendon velocity dl_T/dt.
+            scale = 0.5 + 1.5 * a
+            dctrl = u - a
+            tau = torch.where(dctrl >= 0.0, self.tau_act * scale, self.tau_deact / scale)
+            adot = dctrl / tau.clamp(min=1e-6)
+            f_norm_dot = (f_act_cap / self.f_max.clamp(min=1e-6)) * adot
+            v_tendon = self.l_t_slack * self.tendon_coeff * f_norm_dot / (self.tendon_beta + f_norm)
+            v_fiber = Ld - v_tendon
+            dl_tendon = self.l_t_slack * self.tendon_coeff * torch.log1p(f_norm / self.tendon_beta)
+            l_norm = (l_norm - dl_tendon / self.l_opt.clamp(min=1e-6)).clamp(0.3, 1.8)
+        else:
+            v_fiber = Ld
+
+        v_norm = v_fiber / self.l_opt.clamp(min=1e-6)
+
+        if use_uchida_recruitment:
+            u_st = torch.sin(0.5 * torch.pi * u)
+            u_ft = 1.0 - torch.cos(0.5 * torch.pi * u)
+            denom = self.f_slow * u_st + self.f_fast * u_ft
+            f_st = torch.where(u > 1e-6, (self.f_slow * u_st) / denom.clamp(min=1e-8), torch.ones_like(u))
+            f_ft = 1.0 - f_st
+        else:
+            f_st, f_ft = self.f_slow, self.f_fast
+
+        a_eff = torch.where(u > a, u, 0.5 * (u + a))
+        # Smooth exponent near 0 to keep finite gradients in BPTT.
+        a_am = (a_eff + 1e-6).pow(0.6) - (1e-6**0.6)
+        a_s = torch.where(v_norm <= 0.0, a_eff * a_eff, a_eff)
+
+        # Activation + maintenance heat [W/kg muscle] with Umberger length scaling for l_norm > 1.
+        b = 0.5 * (1.0 + self.lmax)
+        c = self.lmax + 0.5 * (self.lmax - 1.0)
+        a_fl = 0.5 * (self.lmin + 1.0)
+        x2 = (1.0 - l_norm) / (1.0 - a_fl).clamp(min=1e-6)
+        x3 = (c - l_norm) / (c - b).clamp(min=1e-6)
+        fl = torch.where(
+            l_norm <= b,
+            (1.0 - 0.5 * x2 * x2).clamp(0.0, 1.0),
+            torch.where(l_norm <= c, (0.5 * x3 * x3).clamp(0.0, 1.0), torch.zeros_like(l_norm)),
+        )
+        len_scale_am = torch.where(l_norm <= 1.0, torch.ones_like(l_norm), 0.4 + 0.6 * fl)
+        h_am = (128.0 * f_ft + 25.0) * a_am * self.aerobic_factor * len_scale_am
+
+        # Shortening / lengthening heat [W/kg muscle].
+        v_clamped = torch.clamp(v_norm, -self.vmax_ft, self.vmax_ft)
+        short_st = (-self.alpha_s_st * v_clamped).clamp(max=100.0) * f_st
+        short_ft = (-self.alpha_s_ft * v_clamped) * f_ft
+        h_short = (short_st + short_ft) * a_s * self.aerobic_factor
+        h_leng = self.alpha_l * v_clamped * a_eff * self.aerobic_factor
+        h_sl = torch.where(v_norm <= 0.0, h_short, h_leng)
+        h_sl = torch.where(l_norm <= 1.0, h_sl, h_sl * fl)
+
+        h_total = (h_am + h_sl).clamp(min=self.min_heat_rate_w_kg)
+        work_w = (-f_act * v_fiber).clamp(min=0.0)
+        floor_w = self.mass * self.min_heat_rate_w_kg
+        muscle_w = torch.maximum(self.mass * h_total + work_w, floor_w)
+        return muscle_w.sum(dim=-1) / self.body_mass_kg

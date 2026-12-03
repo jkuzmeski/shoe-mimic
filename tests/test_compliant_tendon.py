@@ -1,0 +1,77 @@
+"""Unit tests for real-time MuJoCo-Warp compliant series-elastic tendon physics."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import mujoco_warp as mjwarp
+import numpy as np
+import pytest
+import torch
+import warp as wp
+
+from muscle_supermimic.assets.robots.mshuman700 import get_mshuman700_cfg
+from muscle_supermimic.tasks.tracking.mdp.compliant_tendon import CompliantTendonPhysics
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MuJoCo-Warp")
+def test_compliant_tendon_physics_step_and_force_injection():
+    model = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True).spec_fn().compile()
+    wm = mjwarp.put_model(model)
+    wd = mjwarp.make_data(model, nworld=2)
+    sim = SimpleNamespace(wp_model=wm, wp_data=wd, wp_device=wp.get_device("cuda:0"), device="cuda:0")
+
+    ct = CompliantTendonPhysics(sim, model, decimation=20)
+    # MuJoCo built-in rigid muscle gainprm/biasprm F0 on GPU must be zeroed.
+    assert float(wp.to_torch(wm.actuator_gainprm)[..., 2].abs().max()) == 0.0
+    assert float(wp.to_torch(wm.actuator_biasprm)[..., 2].abs().max()) == 0.0
+
+    # Reset fiber lengths to equilibrium.
+    ct.reset(torch.tensor([0, 1], device="cuda:0"))
+    lm0 = ct.l_m_norm.clone()
+    assert torch.isfinite(lm0).all()
+    assert (lm0 >= 0.5).all() and (lm0 <= 1.3).all()
+
+    # Excite muscles and step 20 substeps: fiber should shorten to stretch the series tendon and produce pulling torque.
+    wp.to_torch(wd.ctrl).fill_(0.5)
+    wp.to_torch(wd.act).fill_(0.5)
+    ct.begin_step()
+    for _ in range(20):
+        mjwarp.step1(wm, wd)
+        ct.apply(scoped=False, sync_tendons=False, clear_qfrc=True)
+        mjwarp.step2(wm, wd)
+
+    assert torch.isfinite(ct.l_m_norm).all()
+    assert torch.isfinite(ct.step_v_fiber).all()
+    assert torch.isfinite(ct.step_f_tendon).all()
+    assert float(ct.step_f_tendon.max()) > 50.0, "Active muscles should generate positive elastic tendon force"
+    assert float(wp.to_torch(wd.qfrc_applied).abs().max()) > 1.0, "Tendon force should inject joint torque via ten_J"
+    # Masked reset should restore fiber length cleanly.
+    ct.reset(torch.tensor([True, False], device="cuda:0"), masked=True)
+    assert torch.isfinite(ct.l_m_norm).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MuJoCo-Warp")
+def test_compliant_tendon_torque_matches_rigid_direction():
+    model = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True).spec_fn().compile()
+    wm_r = mjwarp.put_model(model)
+    wd_r = mjwarp.make_data(model, nworld=1)
+    wp.to_torch(wd_r.act).fill_(0.5)
+    wp.to_torch(wd_r.ctrl).fill_(0.5)
+    mjwarp.forward(wm_r, wd_r)
+    qfrc_rigid = wp.to_torch(wd_r.qfrc_actuator)[0].cpu().numpy().copy()
+
+    wm_c = mjwarp.put_model(model)
+    wd_c = mjwarp.make_data(model, nworld=1)
+    sim_c = SimpleNamespace(wp_model=wm_c, wp_data=wd_c, wp_device=wp.get_device("cuda:0"), device="cuda:0")
+    ct = CompliantTendonPhysics(sim_c, model, decimation=20)
+    mjwarp.step1(wm_c, wd_c)
+    ct.reset(torch.tensor([0], device="cuda:0"))
+    wp.to_torch(wd_c.act).fill_(0.5)
+    wp.to_torch(wd_c.ctrl).fill_(0.5)
+    for _ in range(40):
+        mjwarp.step1(wm_c, wd_c)
+        ct.apply(scoped=False, sync_tendons=False, clear_qfrc=True)
+    qfrc_comp = wp.to_torch(wd_c.qfrc_applied)[0].cpu().numpy().copy()
+    cos_sim = float(np.dot(qfrc_rigid, qfrc_comp) / (np.linalg.norm(qfrc_rigid) * np.linalg.norm(qfrc_comp) + 1e-9))
+    assert cos_sim > 0.90, f"Compliant tendon torque direction mismatch: cos_sim={cos_sim:.4f}"

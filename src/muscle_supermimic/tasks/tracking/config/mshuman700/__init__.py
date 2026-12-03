@@ -4,7 +4,13 @@ from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.tasks.registry import register_mjlab_task
 
 from muscle_supermimic.rl.supermimic import SuperMimicRunner
-from muscle_supermimic.tasks.tracking.mdp.rewards import mimic_forward_speed, mimic_grf, mimic_grf_xy, muscle_effort
+from muscle_supermimic.tasks.tracking.mdp.rewards import (
+    metabolic_cost,
+    mimic_forward_speed,
+    mimic_grf,
+    mimic_grf_xy,
+    muscle_effort,
+)
 from muscle_supermimic.tasks.tracking.tracking_env_cfg import CMD
 
 from .env_cfgs import mshuman700_flat_tracking_env_cfg
@@ -103,6 +109,22 @@ _passive_mtp_rl.wm_shoe_prior = False
 register_mjlab_task(
     task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF-3D-Forward-Speed-Passive-MTP",
     env_cfg=_passive_mtp_env,
+    play_env_cfg=mshuman700_flat_tracking_env_cfg(
+        play=True, locomotion=True, muscle_obs=False, digital_shoes=True, passive_mtp=True,
+    ),
+    rl_cfg=_passive_mtp_rl,
+    runner_cls=SuperMimicRunner,
+)
+
+_passive_mtp_metab_env = deepcopy(_passive_mtp_env)
+_passive_mtp_metab_env.rewards["metabolic_cost"] = RewardTermCfg(
+    func=metabolic_cost,
+    weight=1.0,
+    params={**CMD, "w_exp": 1.0, "scale_w_kg": 20.0, "compliant_tendons": True, "use_uchida_recruitment": True},
+)
+register_mjlab_task(
+    task_id="Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF-3D-Forward-Speed-Passive-MTP-Metabolic",
+    env_cfg=_passive_mtp_metab_env,
     play_env_cfg=mshuman700_flat_tracking_env_cfg(
         play=True, locomotion=True, muscle_obs=False, digital_shoes=True, passive_mtp=True,
     ),
