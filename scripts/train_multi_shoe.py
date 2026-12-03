@@ -121,8 +121,10 @@ def main():
     )
     parser.add_argument("--fr3-calibration", type=Path, default=None)
     parser.add_argument("--dev3-calibration", type=Path, default=None)
-    parser.add_argument("--iterations", type=int, default=10000)
-    parser.add_argument("--envs", type=int, default=512)
+    parser.add_argument("--iterations", type=int, default=6000)
+    parser.add_argument("--envs", type=int, default=256)
+    parser.add_argument("--utd", type=float, default=2.0, help="Updates-to-data ratio (higher collects less often)")
+    parser.add_argument("--wm-batches", type=int, default=8, help="World-model gradient steps per iteration")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--eval-checkpoint", type=Path)
     parser.add_argument("--resume-checkpoint", type=Path)
@@ -204,8 +206,8 @@ def main():
     motion.motion_file = str(train_list)
     motion.compliant_tendons = not args.rigid_tendons
     if not args.no_anti_cocontract:
-        cfg.env.actions["muscles"].impedance_tau_act = 0.025
-        cfg.env.actions["muscles"].impedance_act_aware = True
+        cfg.agent.impedance_tau_act = 0.025
+        cfg.agent.impedance_act_aware = True
         cfg.env.rewards["muscle_effort"].weight = 2.0
     prior_motion = prior_env["commands"]["motion"]
     for key in ("sampling_mode", "lookahead", "stride", "gamma", "bin_seconds", "init_activation", "bin_fix", "fail_reset"):
@@ -213,6 +215,10 @@ def main():
     cfg.env.auto_reset = yaml.safe_load(prior_env["auto_reset"])
     apply_shoe_mount(motion.shoes, mount)
     cfg.env.scene.num_envs = args.envs
+    cfg.env.sim.nconmax = 8
+    cfg.env.sim.njmax = 64
+    cfg.agent.utd = float(args.utd)
+    cfg.agent.wm_batches = int(args.wm_batches)
     cfg.agent.wm_shoe_prior = True
     cfg.agent.wm_shoe_material = not args.no_material
     cfg.agent.wm_contact_residual = True

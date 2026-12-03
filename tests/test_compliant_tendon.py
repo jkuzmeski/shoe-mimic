@@ -75,3 +75,47 @@ def test_compliant_tendon_torque_matches_rigid_direction():
     qfrc_comp = wp.to_torch(wd_c.qfrc_applied)[0].cpu().numpy().copy()
     cos_sim = float(np.dot(qfrc_rigid, qfrc_comp) / (np.linalg.norm(qfrc_rigid) * np.linalg.norm(qfrc_comp) + 1e-9))
     assert cos_sim > 0.90, f"Compliant tendon torque direction mismatch: cos_sim={cos_sim:.4f}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MuJoCo-Warp")
+def test_compliant_tendon_uses_physics_dt_and_consistent_fiber_velocity():
+    # Template XML model has default timestep 0.002s, while training/eval runs at physics_dt=0.0005s.
+    template_model = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True).spec_fn().compile()
+    sim_model = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True).spec_fn().compile()
+    sim_model.opt.timestep = 0.0005
+    assert template_model.opt.timestep != sim_model.opt.timestep
+
+    wm = mjwarp.put_model(sim_model)
+    wd = mjwarp.make_data(sim_model, nworld=1)
+    sim = SimpleNamespace(
+        mj_model=sim_model, wp_model=wm, wp_data=wd, wp_device=wp.get_device("cuda:0"), device="cuda:0"
+    )
+
+    # Without explicit dt, should inherit sim.mj_model.opt.timestep (not template_model.opt.timestep).
+    ct_auto = CompliantTendonPhysics(sim, template_model, decimation=20)
+    assert ct_auto.dt == pytest.approx(0.0005)
+
+    # With explicit dt, integrated fiber displacement over decimation substeps must equal step_v_fiber * step_dt.
+    decimation = 20
+    dt = 0.0005
+    ct = CompliantTendonPhysics(sim, template_model, decimation=decimation, dt=dt)
+    assert ct.dt == pytest.approx(dt)
+    mjwarp.step1(wm, wd)
+    ct.reset(torch.tensor([0], device="cuda:0"))
+    lm0 = ct.l_m_norm.clone()
+    wp.to_torch(wd.ctrl).fill_(0.5)
+    wp.to_torch(wd.act).fill_(0.5)
+    ct.begin_step()
+    for _ in range(decimation):
+        mjwarp.step1(wm, wd)
+        ct.apply(scoped=False, sync_tendons=False, clear_qfrc=True)
+        mjwarp.step2(wm, wd)
+
+    l_opt = wp.to_torch(ct.l_opt_wp)
+    # Exclude any muscle that hit the [0.4, 1.6] clamp boundary.
+    unclamped = (ct.l_m_norm[0] > 0.41) & (ct.l_m_norm[0] < 1.59)
+    assert bool(unclamped.any())
+    dlf_dt = ((ct.l_m_norm[0] - lm0[0]) * l_opt) / (decimation * dt)
+    v_rec = ct.step_v_fiber[0]
+    err = (dlf_dt[unclamped] - v_rec[unclamped]).abs().max().item()
+    assert err < 1e-4, f"Integrated dl_f/dt disagrees with step_v_fiber by {err:.6f} m/s"

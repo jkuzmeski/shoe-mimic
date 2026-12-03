@@ -157,7 +157,9 @@ class MotionCommand(CommandTerm):
             self.shoe_contact = None
 
         self.compliant_tendons = (
-            CompliantTendonPhysics(env.sim, m, decimation=env.cfg.decimation) if cfg.compliant_tendons else None
+            CompliantTendonPhysics(env.sim, m, decimation=env.cfg.decimation, dt=env.physics_dt)
+            if cfg.compliant_tendons
+            else None
         )
 
         # simulator addresses (global, from the scene's model)

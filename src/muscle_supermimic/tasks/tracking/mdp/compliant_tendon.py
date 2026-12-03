@@ -183,6 +183,7 @@ class CompliantTendonPhysics:
         model: mujoco.MjModel,
         *,
         decimation: int,
+        dt: float | None = None,
         strain_at_fmax: float = TENDON_STRAIN_AT_FMAX,
         toe_beta: float = TENDON_TOE_BETA,
         vmax_lopt_s: float = VMAX_OPENSIM_LOPT_S,
@@ -191,7 +192,13 @@ class CompliantTendonPhysics:
         self.sim = sim
         self.nworld = int(sim.wp_data.ten_length.shape[0])
         self.nm = int(model.nu)
-        self.dt = float(model.opt.timestep)
+        sim_mj_model = getattr(sim, "mj_model", None)
+        if dt is not None:
+            self.dt = float(dt)
+        elif sim_mj_model is not None:
+            self.dt = float(sim_mj_model.opt.timestep)
+        else:
+            self.dt = float(model.opt.timestep)
         self.inv_decimation = 1.0 / max(int(decimation), 1)
         self.eps0 = float(strain_at_fmax)
         self.beta = float(toe_beta)

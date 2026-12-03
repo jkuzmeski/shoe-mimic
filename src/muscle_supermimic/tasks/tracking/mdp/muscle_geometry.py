@@ -192,7 +192,15 @@ class MuscleGeometry:
         self.tri_has_side = side >= 0
         self.tri_side = side.clamp(min=0)
         self.tri_cyl = t([x[5] for x in triples])
+        self.num_bodies = len(bodies)
         self.num_muscles = m.nu
+        self._wrench_mb = torch.cat((
+            self.pair_col * self.num_bodies + self.site_body[self.pair_s1],
+            self.pair_col * self.num_bodies + self.site_body[self.pair_s0],
+            self.tri_col * self.num_bodies + self.site_body[self.tri_s0],
+            self.tri_col * self.num_bodies + self.site_body[self.tri_s1],
+            self.tri_col * self.num_bodies + self.geom_body[self.tri_g],
+        ))
         # muscle curves: gainprm = (range0, range1, force, scale, lmin, lmax, vmax, fpmax, fvmax)
         g = m.actuator_gainprm
         self.range0, self.range1, self.F0 = t(g[:, 0], dtype=dtype), t(g[:, 1], dtype=dtype), t(g[:, 2], dtype=dtype)
@@ -247,34 +255,48 @@ class MuscleGeometry:
         lead = q.shape[:-1]
         P, Rb, Jv, Jw = self.kin.forward_jacobian(q)
         sb = self.site_body
-        X = P[..., sb, :] + mv3(Rb[..., sb, :, :], self.site_pos)
-        JX = Jv[..., sb, :, :] + torch.cross(Jw[..., sb, :, :], (X - P[..., sb, :]).unsqueeze(-2), dim=-1)
+        r_site = mv3(Rb[..., sb, :, :], self.site_pos)
+        X = P[..., sb, :] + r_site
         L = q.new_zeros(lead + (self.num_muscles,))
-        J_L = q.new_zeros(lead + (self.num_muscles, self.kin.num_q))
+        nb = self.num_bodies
+        # Accumulate per-(muscle, body) 6D spatial wrenches using u . (Jv + Jw x r) = u . Jv + (r x u) . Jw,
+        # avoiding materializing per-site (..., n_sites, nq, 3) Jacobians.
+        W = q.new_zeros(lead + (self.num_muscles * nb, 6))
+
         d = X[..., self.pair_s1, :] - X[..., self.pair_s0, :]
         n = _norm(d)
         u = d / n.unsqueeze(-1)
-        d_J = JX[..., self.pair_s1, :, :] - JX[..., self.pair_s0, :, :]
         L = L.index_add(-1, self.pair_col, n)
-        J_L = J_L.index_add(-2, self.pair_col, (u.unsqueeze(-2) * d_J).sum(-1))
+        r0_p, r1_p = r_site[..., self.pair_s0, :], r_site[..., self.pair_s1, :]
+        w_p1 = torch.cat((u, torch.cross(r1_p, u, dim=-1)), -1)
+        w_p0 = torch.cat((-u, torch.cross(u, r0_p, dim=-1)), -1)
+
         gb = self.geom_body[self.tri_g]
-        gpos = P[..., gb, :] + mv3(Rb[..., gb, :, :], self.geom_pos[self.tri_g])
+        gp = P[..., gb, :]
+        gpos = gp + mv3(Rb[..., gb, :, :], self.geom_pos[self.tri_g])
         gR = mm3(Rb[..., gb, :, :], self.geom_R[self.tri_g])
         x0, x1, sd = X[..., self.tri_s0, :], X[..., self.tri_s1, :], X[..., self.tri_side, :]
         wl, t0, t1 = self._wrap(x0, x1, gpos, gR, sd)
         wrapped = wl >= 0
-        gp, J_gv, J_gw = P[..., gb, :], Jv[..., gb, :, :], Jw[..., gb, :, :]
-        J_t0 = J_gv + torch.cross(J_gw, (t0 - gp).unsqueeze(-2), dim=-1)
-        J_t1 = J_gv + torch.cross(J_gw, (t1 - gp).unsqueeze(-2), dim=-1)
-        J_x0, J_x1 = JX[..., self.tri_s0, :, :], JX[..., self.tri_s1, :, :]
         da, db, ds = t0 - x0, x1 - t1, x1 - x0
-        na, nb, ns = _norm(da), _norm(db), _norm(ds)
-        rate_w = ((da / na.unsqueeze(-1)).unsqueeze(-2) * (J_t0 - J_x0)).sum(-1) + (
-            (db / nb.unsqueeze(-1)).unsqueeze(-2) * (J_x1 - J_t1)
-        ).sum(-1)
-        rate_s = ((ds / ns.unsqueeze(-1)).unsqueeze(-2) * (J_x1 - J_x0)).sum(-1)
-        L = L.index_add(-1, self.tri_col, torch.where(wrapped, na + wl + nb, ns))
-        J_L = J_L.index_add(-2, self.tri_col, torch.where(wrapped.unsqueeze(-1), rate_w, rate_s))
+        na, nb_len, ns = _norm(da), _norm(db), _norm(ds)
+        L = L.index_add(-1, self.tri_col, torch.where(wrapped, na + wl + nb_len, ns))
+        ua = da / na.unsqueeze(-1)
+        ub = db / nb_len.unsqueeze(-1)
+        us = ds / ns.unsqueeze(-1)
+        w_mask = wrapped.unsqueeze(-1)
+        u0 = torch.where(w_mask, ua, us)
+        u1 = torch.where(w_mask, ub, us)
+        r0_t, r1_t = r_site[..., self.tri_s0, :], r_site[..., self.tri_s1, :]
+        w_t0 = torch.cat((-u0, torch.cross(u0, r0_t, dim=-1)), -1)
+        w_t1 = torch.cat((u1, torch.cross(r1_t, u1, dim=-1)), -1)
+        ug = torch.where(w_mask, ua - ub, 0.0)
+        tg = torch.where(w_mask, torch.cross(t0 - gp, ua, dim=-1) - torch.cross(t1 - gp, ub, dim=-1), 0.0)
+        w_tg = torch.cat((ug, tg), -1)
+        W = W.index_add(-2, self._wrench_mb, torch.cat((w_p1, w_p0, w_t0, w_t1, w_tg), -2))
+
+        J_body = torch.cat((Jv, Jw), dim=-1).transpose(-2, -1).reshape(*lead, nb * 6, self.kin.num_q)
+        J_L = torch.matmul(W.reshape(*lead, self.num_muscles, nb * 6), J_body)
         Ld = (J_L * qd.unsqueeze(-2)).sum(-1)
         return L, Ld, J_L
 

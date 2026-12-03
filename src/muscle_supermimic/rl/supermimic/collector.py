@@ -158,12 +158,13 @@ class Collector:
                 cmd.shoe_contact.begin_step()
             if cmd.compliant_tendons is not None:
                 cmd.compliant_tendons.begin_step()
-            for _ in range(u.cfg.decimation):
+            dec = u.cfg.decimation
+            for sub in range(dec):
                 mjwarp.step1(sim.wp_model, sim.wp_data)
                 if cmd.compliant_tendons is not None:
                     cmd.compliant_tendons.clear_qfrc()
                 if cmd.shoe_contact is not None:
-                    cmd.shoe_contact.apply(scoped=True, sync_kinematics=False)
+                    cmd.shoe_contact.apply(scoped=True, sync_kinematics=False, record_end_of_step=(sub == dec - 1))
                 if cmd.compliant_tendons is not None:
                     cmd.compliant_tendons.apply(scoped=True, sync_tendons=False, clear_qfrc=False)
                 mjwarp.step2(sim.wp_model, sim.wp_data)
