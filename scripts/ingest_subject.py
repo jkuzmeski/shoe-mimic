@@ -409,7 +409,7 @@ def export_visual3d_trials(
     return trial_dirs
 
 
-def compute_consensus_scale(trial_dirs: list[Path], mass_kg: float) -> dict:
+def compute_consensus_scale(trial_dirs: list[Path], mass_kg: float, *, scale_feet: bool = False) -> dict:
     """Average SubjectScale across all static trials for robust subject-level anthropometry."""
     scales = [estimate_subject_scale(td) for td in trial_dirs]
     return {
@@ -423,10 +423,14 @@ def compute_consensus_scale(trial_dirs: list[Path], mass_kg: float) -> dict:
             round(float(np.mean([s.tibia_scale[0] for s in scales])), 5),
             round(float(np.mean([s.tibia_scale[1] for s in scales])), 5),
         ],
-        "foot_scale": [
-            round(float(np.mean([s.foot_scale[0] for s in scales])), 5),
-            round(float(np.mean([s.foot_scale[1] for s in scales])), 5),
-        ],
+        "foot_scale": (
+            [
+                round(float(np.mean([s.foot_scale[0] for s in scales])), 5),
+                round(float(np.mean([s.foot_scale[1] for s in scales])), 5),
+            ]
+            if scale_feet
+            else [1.0, 1.0]
+        ),
     }
 
 
@@ -498,6 +502,91 @@ def _foot_kinematics_from_clips(model, clips: list[Path], stride: int = 2) -> di
     }
 
 
+def _fit_toe_rest_deg(
+    model_mtp,
+    neutral_mtp,
+    shoe,
+    side: str,
+    plantar_path: str | None,
+    offset_m: tuple[float, float, float],
+    pitch_deg: float,
+    roll_deg: float = 0.0,
+    yaw_deg: float = 0.0,
+) -> tuple[float, float]:
+    """Find per-shoe passive MTP rest angle in [-12, 0] deg (negative = toe-up) minimizing |median toe gap|."""
+    if not plantar_path or not Path(plantar_path).is_file():
+        return 0.0, 0.0
+    import trimesh
+    import warp as wp
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+        _moving_plantar_rays,
+        _ToeSurface,
+        mounted_anchors,
+    )
+
+    wp.init()
+    dev = "cuda" if wp.is_cuda_available() else "cpu"
+    anc = mounted_anchors(shoe, side, offset_m, pitch_deg, roll_deg, yaw_deg, model=model_mtp)
+    rest = shoe.column_bed.rest_length_m
+    with np.load(plantar_path, allow_pickle=False) as pm:
+        verts, faces = pm["vertices_m"], pm["triangles"]
+        up = np.asarray(pm["axis_local"], dtype=np.float64)
+    toe_joint = model_mtp.joint(f"mtp_angle_{side}").id
+    heel = model_mtp.body(f"calcn_{side}").id
+    heel_basis = neutral_mtp.xmat[heel].reshape(3, 3)
+    pivot = (neutral_mtp.xanchor[toe_joint] - neutral_mtp.xpos[heel]) @ heel_basis
+    axis = neutral_mtp.xaxis[toe_joint] @ heel_basis
+    normal = np.cross(axis, up)
+    toe_v, toe_f, _ = trimesh.intersections.slice_faces_plane(verts, faces, normal, pivot)
+    if not len(toe_f):
+        return 0.0, 0.0
+    toe_v32 = toe_v.astype(np.float32)
+    center = (toe_v32.max(axis=0) + toe_v32.min(axis=0)) * 0.5
+    radius = float(np.linalg.norm(toe_v32 - center, axis=1).max() + 0.001)
+    mesh_wp = wp.Mesh(
+        points=wp.array(toe_v32, dtype=wp.vec3, device=dev),
+        indices=wp.array(toe_f.astype(np.int32).ravel(), device=dev),
+    )
+    mtp = _ToeSurface()
+    mtp.mesh = mesh_wp.id
+    mtp.center = wp.vec3(*center)
+    mtp.radius = radius
+    mtp.pivot = wp.vec3(*pivot)
+    mtp.axis = wp.vec3(*axis)
+    mtp.qadr = 0
+    mtp.q0 = 0.0
+    mtp.cutoff = 0.05
+    mtp.free = 0
+    mtp.pressed = 2
+    n = len(anc)
+    anc_wp = wp.array(anc.astype(np.float32), dtype=wp.vec3, device=dev)
+    rest_wp = wp.array(rest.astype(np.float32), dtype=float, device=dev)
+    hconn = wp.zeros(n, dtype=int, device=dev)
+    hgap = wp.full(n, 1e9, dtype=float, device=dev)
+    conn = wp.empty(n, dtype=int, device=dev)
+    gap = wp.empty(n, dtype=float, device=dev)
+    on_toe = wp.empty(n, dtype=wp.bool, device=dev)
+    env0 = wp.zeros(1, dtype=wp.int32, device=dev)
+
+    best_abs_med, best_deg, best_med_mm = 1e9, 0.0, 0.0
+    for deg in np.linspace(-12.0, 0.0, 25):
+        qpos = wp.full((1, 1), float(np.deg2rad(deg)), dtype=float, device=dev)
+        wp.launch(
+            _moving_plantar_rays,
+            (1, n),
+            inputs=[env0, mtp, qpos, wp.vec3(*up), n, anc_wp, rest_wp, hconn, hgap],
+            outputs=[conn, gap, on_toe],
+            device=dev,
+        )
+        ot = on_toe.numpy()
+        if ot.sum() < 10:
+            continue
+        med_mm = float(np.median(gap.numpy()[ot]) * 1e3)
+        if abs(med_mm) < best_abs_med:
+            best_abs_med, best_deg, best_med_mm = abs(med_mm), float(deg), med_mm
+    return round(best_deg, 2), round(best_med_mm, 2)
+
+
 def calibrate_subject_shoe_mounts(
     scale_dict: dict,
     base_cal_path: Path,
@@ -507,17 +596,33 @@ def calibrate_subject_shoe_mounts(
     *,
     max_clips: int = 3,
 ) -> dict:
-    """Fast vectorized per-subject calibration of shoe mount [dx, dy, dz, pitch_deg] per foot."""
+    """Fast vectorized per-subject calibration of shoe mount [dx, dy, dz, pitch_deg, toe_rest_deg] per foot."""
     import mujoco
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_mshuman700_cfg
 
     t_start = time.perf_counter()
     base_cal = json.loads(base_cal_path.read_text(encoding="utf-8"))
     base_mount = dict(base_cal["shoe_mount"])
-    clips = train_clips[:max_clips]
+    bilateral_clips: list[Path] = []
+    for p in train_clips:
+        with np.load(p, allow_pickle=False) as d:
+            fz, fv = d["grf_z_n"], d["grf_z_valid"].astype(bool)
+            r_ok = fv[:, 0].any() and float(fz[fv[:, 0], 0].max()) > 500.0
+            l_ok = fv[:, 1].any() and float(fz[fv[:, 1], 1].max()) > 500.0
+            if r_ok and l_ok:
+                bilateral_clips.append(p)
+        if len(bilateral_clips) >= max_clips:
+            break
+    clips = bilateral_clips or train_clips[:max_clips]
     if not clips:
         raise ValueError(f"No training clips available to calibrate {shoe_name}")
 
     model = mshuman700.compiled_model(locomotion=True, subject_scale=scale_dict)
+    model_mtp = get_mshuman700_cfg(
+        locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=scale_dict
+    ).spec_fn().compile()
+    neutral_mtp = mujoco.MjData(model_mtp)
+    mujoco.mj_forward(model_mtp, neutral_mtp)
     kin = _foot_kinematics_from_clips(model, clips, stride=2)
     neutral = mujoco.MjData(model)
     mujoco.mj_kinematics(model, neutral)
@@ -621,15 +726,23 @@ def calibrate_subject_shoe_mounts(
             fz_pred = fn.sum(axis=1)
             return fz_pred, fn
 
-        # Exclude late-stance toe-off frames where locked-MTP reference clips dip the rigid forefoot
-        # into the floor while the heel is already lifted (in sim, passive MTP bends freely here).
+        # Exclude late-stance push-off/toe-off frames where locked-MTP reference clips pitch the
+        # foot nose-down (>11.5 deg, rf[:,2,0] < -0.20) or lift the heel while dipping the rigid toe.
         x_mid = float(0.5 * (base_pts[:, 0].min() + base_pts[:, 0].max()))
         heel_mask = base_pts[:, 0] <= x_mid
         anc0 = base_pts @ foot_r0
         heel_z0 = (pf[:, 2:3] + rf[:, 2, :] @ anc0[heel_mask].T).min(axis=1)
         toe_z0 = (pf[:, 2:3] + rf[:, 2, :] @ anc0[~heel_mask].T).min(axis=1)
-        fit_valid = valid & ~((heel_z0 > 0.015) & (toe_z0 < 0.005))
-        if fit_valid.sum() < 50:
+        foot_up_z = (rf @ p_axis)[:, 2] if tilted else rf[:, 2, 2]
+        fit_valid = (
+            valid
+            & (foot_up_z > 0.75)
+            & (rf[:, 2, 0] > -0.20)
+            & ~((heel_z0 > 0.015) & (toe_z0 < 0.005))
+        )
+        if fit_valid.sum() < 25:
+            fit_valid = valid & (foot_up_z > 0.75)
+        if fit_valid.sum() < 25:
             fit_valid = valid
 
         def fz_rmse(dx: float, dy: float, dz: float, pitch: float) -> float:
@@ -643,7 +756,7 @@ def calibrate_subject_shoe_mounts(
 
         # Stage A: Global coarse grid over (dz_mm, pitch_deg) + Nelder-Mead polish
         best_grid = (1e12, 0.0, 0.0)
-        for dz_mm in range(-20, 15, 2):
+        for dz_mm in range(-32, 15, 2):
             for pitch_d in range(-6, 5, 2):
                 r = fz_rmse(0.0, 0.0, dz_mm * 1e-3, float(pitch_d))
                 if r < best_grid[0]:
@@ -651,13 +764,13 @@ def calibrate_subject_shoe_mounts(
 
         res_zp = minimize(
             lambda x: fz_rmse(0.0, 0.0, float(x[0]) * 1e-3, float(x[1]))
-            if (-25.0 <= x[0] <= 15.0 and -6.0 <= x[1] <= 4.0)
+            if (-35.0 <= x[0] <= 15.0 and -6.0 <= x[1] <= 4.0)
             else 1e9,
             np.array([best_grid[1], best_grid[2]]),
             method="Nelder-Mead",
             options={"xatol": 0.25, "fatol": 0.5, "maxiter": 60},
         )
-        best_dz = float(np.clip(res_zp.x[0], -25.0, 15.0)) * 1e-3
+        best_dz = float(np.clip(res_zp.x[0], -35.0, 15.0)) * 1e-3
         best_pitch = float(np.clip(res_zp.x[1], -6.0, 4.0))
         best_dx, best_dy = 0.0, 0.0
         best_rmse = fz_rmse(best_dx, best_dy, best_dz, best_pitch)
@@ -691,26 +804,40 @@ def calibrate_subject_shoe_mounts(
             cand_dy = float(np.clip(res_xy.x[1], -20.0, 20.0)) * 1e-3
             res_zp2 = minimize(
                 lambda x: fz_rmse(cand_dx, cand_dy, float(x[0]) * 1e-3, float(x[1]))
-                if (-25.0 <= x[0] <= 15.0 and -12.0 <= x[1] <= 12.0)
+                if (-35.0 <= x[0] <= 15.0 and -6.0 <= x[1] <= 4.0)
                 else 1e9,
                 np.array([best_dz * 1e3, best_pitch]),
                 method="Nelder-Mead",
                 options={"xatol": 0.25, "fatol": 0.5, "maxiter": 40},
             )
-            cand_dz = float(np.clip(res_zp2.x[0], -25.0, 15.0)) * 1e-3
-            cand_pitch = float(np.clip(res_zp2.x[1], -12.0, 12.0))
+            cand_dz = float(np.clip(res_zp2.x[0], -35.0, 15.0)) * 1e-3
+            cand_pitch = float(np.clip(res_zp2.x[1], -6.0, 4.0))
             cand_rmse = fz_rmse(cand_dx, cand_dy, cand_dz, cand_pitch)
             if cand_rmse <= best_rmse * 1.05:
                 best_dx, best_dy, best_dz, best_pitch, best_rmse = cand_dx, cand_dy, cand_dz, cand_pitch, cand_rmse
 
         after_rmse = best_rmse
+        toe_rest_deg, toe_med_gap_mm = _fit_toe_rest_deg(
+            model_mtp,
+            neutral_mtp,
+            shoe,
+            side,
+            plantar_path,
+            (best_dx, best_dy, best_dz),
+            best_pitch,
+            float(base_mount.get(f"{prefix}_roll_deg", 0.0)),
+            float(base_mount.get(f"{prefix}_yaw_deg", 0.0)),
+        )
         cal_mount[f"{prefix}_offset_m"] = [round(best_dx, 5), round(best_dy, 5), round(best_dz, 5)]
         cal_mount[f"{prefix}_pitch_deg"] = round(best_pitch, 3)
+        cal_mount[f"{prefix}_toe_rest_deg"] = toe_rest_deg
         metrics[prefix] = {
             "fz_rmse_before_n": round(before_rmse, 2),
             "fz_rmse_after_n": round(after_rmse, 2),
             "offset_m": cal_mount[f"{prefix}_offset_m"],
             "pitch_deg": cal_mount[f"{prefix}_pitch_deg"],
+            "toe_rest_deg": toe_rest_deg,
+            "toe_median_gap_mm": toe_med_gap_mm,
         }
 
     elapsed = time.perf_counter() - t_start
@@ -728,9 +855,9 @@ def calibrate_subject_shoe_mounts(
     print(
         f"[Calibrate {shoe_name}] {elapsed:.2f}s | "
         f"R: {metrics['right']['fz_rmse_before_n']}->{metrics['right']['fz_rmse_after_n']} N "
-        f"(off={metrics['right']['offset_m']}, pitch={metrics['right']['pitch_deg']}°) | "
+        f"(off={metrics['right']['offset_m']}, pitch={metrics['right']['pitch_deg']}°, toe={metrics['right']['toe_rest_deg']}°) | "
         f"L: {metrics['left']['fz_rmse_before_n']}->{metrics['left']['fz_rmse_after_n']} N "
-        f"(off={metrics['left']['offset_m']}, pitch={metrics['left']['pitch_deg']}°)",
+        f"(off={metrics['left']['offset_m']}, pitch={metrics['left']['pitch_deg']}°, toe={metrics['left']['toe_rest_deg']}°)",
         flush=True,
     )
     return summary

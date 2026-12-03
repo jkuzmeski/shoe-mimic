@@ -103,6 +103,8 @@ class ShoeProfileCfg:
     bristle_damping_time_s: float | None = None
     right_mass_kg: float | None = None
     left_mass_kg: float | None = None
+    right_toe_rest_deg: float | None = None
+    left_toe_rest_deg: float | None = None
 
 
 @dataclass(kw_only=True)
@@ -126,6 +128,8 @@ class ShoeContactCfg:
     bristle_damping_time_s: float | None = None
     right_mass_kg: float | None = None
     left_mass_kg: float | None = None
+    right_toe_rest_deg: float = 0.0
+    left_toe_rest_deg: float = 0.0
     shoes: tuple[ShoeProfileCfg, ...] = ()
     env_weights: tuple[float, ...] = ()
 
@@ -153,6 +157,8 @@ class ShoeContactCfg:
                     bristle_damping_time_s=self.bristle_damping_time_s,
                     right_mass_kg=self.right_mass_kg,
                     left_mass_kg=self.left_mass_kg,
+                    right_toe_rest_deg=self.right_toe_rest_deg,
+                    left_toe_rest_deg=self.left_toe_rest_deg,
                 ),
             )
         return tuple(
@@ -168,6 +174,8 @@ class ShoeContactCfg:
                 ),
                 right_mass_kg=self.right_mass_kg if p.right_mass_kg is None else p.right_mass_kg,
                 left_mass_kg=self.left_mass_kg if p.left_mass_kg is None else p.left_mass_kg,
+                right_toe_rest_deg=self.right_toe_rest_deg if p.right_toe_rest_deg is None else p.right_toe_rest_deg,
+                left_toe_rest_deg=self.left_toe_rest_deg if p.left_toe_rest_deg is None else p.left_toe_rest_deg,
             )
             for p in self.shoes
         )
@@ -202,7 +210,10 @@ def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
         mesh_key = f"{side}_plantar_mesh"
         if mesh_key in shoe_mount:
             setattr(cfg, mesh_key, str(shoe_mount[mesh_key]))
-    for key in ("friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s", "right_mass_kg", "left_mass_kg"):
+    for key in (
+        "friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s",
+        "right_mass_kg", "left_mass_kg", "right_toe_rest_deg", "left_toe_rest_deg",
+    ):
         if key in shoe_mount and shoe_mount[key] is not None:
             setattr(cfg, key, float(shoe_mount[key]))
 
@@ -374,6 +385,7 @@ class _ToeSurface:
     free: int
     pressed: int
     spring: float
+    springref: float
     damping: float
     inertia_over_dt: float
     max_rate: float
@@ -436,7 +448,7 @@ def _apply_toe_torque(
         stop = toe.max_angle if direction > 0.0 else toe.min_angle
         rate = wp.clamp((stop - angle) * direction / toe.dt, 0.0, toe.max_rate)
         torque_limit = (toe.inertia_over_dt + toe.damping) * rate - toe.inertia_over_dt * velocity
-        torque_limit = wp.max(torque_limit + toe.spring * angle * direction, 0.0)
+        torque_limit = wp.max(torque_limit + toe.spring * (angle - toe.springref) * direction, 0.0)
         effort[env, toe.vadr] = direction * wp.min(wp.abs(total), torque_limit)
 
 
@@ -559,6 +571,17 @@ class ShoeContact:
                     self.sim.model.body_iquat[g.envs_t, body_id] = torch.as_tensor(q_tot, dtype=torch.float32, device=env.device)
             mjwarp.set_const(self.sim.wp_model, self.sim.wp_data)
 
+        if any(
+            abs(val - float(self.sim.mj_model.qpos_spring[qadr])) > 1e-9
+            for g in self._groups
+            for qadr, val in g.toe_spring_updates
+        ):
+            if "qpos_spring" not in self.sim._expanded_fields:
+                self.sim.expand_model_fields(("qpos_spring",))
+            for g in self._groups:
+                for qadr, val in g.toe_spring_updates:
+                    self.sim.model.qpos_spring[g.envs_t, qadr] = float(val)
+
         # Keep single-group attributes directly reachable for scripts/tests using one shoe pair.
         self.feet = self._groups[0].feet
         self._moving_toes = self._groups[0].moving_toes
@@ -577,7 +600,8 @@ class ShoeContact:
         if not right or not left:
             raise ValueError("Set both Digital Shoe artifact paths or use SHOEMIMIC_RIGHT_SHOE and SHOEMIMIC_LEFT_SHOE")
         values = (prof.friction, prof.right_pitch_deg, prof.left_pitch_deg, prof.right_roll_deg, prof.left_roll_deg,
-                  prof.right_yaw_deg, prof.left_yaw_deg, *prof.right_offset_m, *prof.left_offset_m)
+                  prof.right_yaw_deg, prof.left_yaw_deg, prof.right_toe_rest_deg, prof.left_toe_rest_deg,
+                  *prof.right_offset_m, *prof.left_offset_m)
         if not np.isfinite(values).all() or prof.friction < 0:
             raise ValueError("Shoe mount values must be finite and friction must be finite and nonnegative")
 
@@ -591,16 +615,18 @@ class ShoeContact:
         group_reset_wp = wp.from_torch(group_reset, dtype=wp.bool)
 
         feet, moving_toes, body_f, reaction, fore_mask = [], [], [], [], []
-        probes, coms, mat_props, body_inertia_updates = [], [], [], []
+        probes, coms, mat_props, body_inertia_updates, toe_spring_updates = [], [], [], [], []
         uses_plantar = False
         damping_time_s = 4 * env.physics_dt if prof.bristle_damping_time_s is None else prof.bristle_damping_time_s
         neutral_kin = mujoco.MjData(self.sim.mj_model)
         mujoco.mj_kinematics(self.sim.mj_model, neutral_kin)
-        for side, path, mesh_path, offset, angles, mass_override in (
+        for side, path, mesh_path, offset, angles, mass_override, toe_rest_deg in (
             ("r", right, prof.right_plantar_mesh, prof.right_offset_m,
-             (prof.right_pitch_deg, prof.right_roll_deg, prof.right_yaw_deg), prof.right_mass_kg),
+             (prof.right_pitch_deg, prof.right_roll_deg, prof.right_yaw_deg), prof.right_mass_kg,
+             float(prof.right_toe_rest_deg)),
             ("l", left, prof.left_plantar_mesh, prof.left_offset_m,
-             (prof.left_pitch_deg, prof.left_roll_deg, prof.left_yaw_deg), prof.left_mass_kg),
+             (prof.left_pitch_deg, prof.left_roll_deg, prof.left_yaw_deg), prof.left_mass_kg,
+             float(prof.left_toe_rest_deg)),
         ):
             s_foot = foot_scale_from_model(model, side)
             shoe = scale_shoe_footprint(load_foot_shoe(path, side), s_foot)
@@ -690,7 +716,9 @@ class ShoeContact:
                     mtp.inertia_over_dt = float(inertia[local_dof, local_dof]) / self.dt
                     mtp.damping = float(model.dof_damping[local_dof])
                     mtp.spring = float(model.jnt_stiffness[toe_joint])
+                    mtp.springref = float(np.deg2rad(toe_rest_deg))
                     mtp.min_angle, mtp.max_angle = (float(x) - mtp.q0 for x in model.jnt_range[toe_joint])
+                    toe_spring_updates.append((mtp.qadr, mtp.q0 + mtp.springref))
                     mtp.max_rate = 0.2 * geometry.spacing_m / (self.dt * float(np.abs(moment_arm[distal]).max()))
                     toe = SimpleNamespace(
                         surface=mtp, mesh=toe_mesh, up=wp.vec3(*up),
@@ -728,6 +756,7 @@ class ShoeContact:
             mat_props=torch.tensor(mat_props, dtype=torch.float32, device=env.device),
             uses_plantar_mesh=uses_plantar,
             body_inertia_updates=body_inertia_updates,
+            toe_spring_updates=toe_spring_updates,
         )
 
     def shoe_prior_data(self, include_material: bool = False) -> tuple[torch.Tensor, ...]:

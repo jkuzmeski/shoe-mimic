@@ -298,9 +298,9 @@ def get_spec(
             else:
                 joint.stiffness[0] = 30.0
                 joint.damping[0] = 0.5
-                # Gentle 6 deg toe-up rest angle (negative mtp_angle = dorsiflexion) and 5 deg droop limit
-                # to match running-shoe toe spring on the column bed and prevent swing-phase toe stubs.
-                joint.springref = float(np.deg2rad(-6.0))
+                # Per-shoe toe-up rest angle is applied in ShoeContact (qpos_spring); keep the
+                # base model neutral with a 5 deg droop limit to prevent swing-phase toe stubs.
+                joint.springref = 0.0
                 joint.range[:] = [float(np.deg2rad(-35.0)), float(np.deg2rad(5.0))]
                 # Smooth limit stop over ~10 substeps to prevent bounce when exploration hits the extension bound.
                 joint.solref_limit[0] = 0.005
