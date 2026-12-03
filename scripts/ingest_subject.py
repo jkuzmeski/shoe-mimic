@@ -23,7 +23,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import numpy as np
+from scipy.optimize import minimize
 
+from muscle_supermimic.assets.robots import mshuman700
+from muscle_supermimic.assets.robots.model_info import ModelInfo
+from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+    foot_scale_from_model,
+    load_foot_shoe,
+    mount_rotation,
+    scale_shoe_footprint,
+)
 from muscle_supermimic.tasks.tracking.scripts.import_visual3d import (
     estimate_subject_scale,
     import_clip,
@@ -414,7 +423,10 @@ def compute_consensus_scale(trial_dirs: list[Path], mass_kg: float) -> dict:
             round(float(np.mean([s.tibia_scale[0] for s in scales])), 5),
             round(float(np.mean([s.tibia_scale[1] for s in scales])), 5),
         ],
-        "foot_scale": [1.0, 1.0],
+        "foot_scale": [
+            round(float(np.mean([s.foot_scale[0] for s in scales])), 5),
+            round(float(np.mean([s.foot_scale[1] for s in scales])), 5),
+        ],
     }
 
 
@@ -422,6 +434,295 @@ def _shoe_artifacts_from_cal(cal_path: Path) -> tuple[Path, Path]:
     cal = json.loads(cal_path.read_text(encoding="utf-8"))
     mount = cal["shoe_mount"]
     return Path(mount["right_artifact"]), Path(mount["left_artifact"])
+
+
+def _ogden_pressure(stretch: np.ndarray, mu: float, a: float, beta: float, om2nu: float) -> np.ndarray:
+    """Vectorized Ogden-Hill equilibrium pressure [Pa] matching shoe_contact._ogden_p_and_dp."""
+    if abs(a) < 1e-3:
+        return (2.0 * mu / stretch) * ((-beta * om2nu - 1.0) * np.log(stretch))
+    ab = a * beta * om2nu
+    return (2.0 * mu / (a * stretch)) * (np.power(stretch, -ab) - np.power(stretch, a))
+
+
+def _foot_kinematics_from_clips(model, clips: list[Path], stride: int = 2) -> dict:
+    """Precompute calcn_r/calcn_l world poses and measured GRF/CoP across clips once."""
+    import mujoco
+
+    info = ModelInfo(model)
+    data = mujoco.MjData(model)
+    foot_ids = [model.body("calcn_r").id, model.body("calcn_l").id]
+    pfs, rfs, fzs, fz_valids, cops, cop_valids = [], [], [], [], [], []
+    for clip_path in clips:
+        with np.load(clip_path, allow_pickle=False) as d:
+            rp = d["root_pos"][::stride]
+            rq = d["root_quat"][::stride]
+            jp_raw = d["joint_pos"][::stride]
+            jnames = [str(x) for x in d["joint_names"]]
+            jp = np.zeros((len(rp), len(info.indep_names)), dtype=np.float64)
+            name_to_col = {n: idx for idx, n in enumerate(info.indep_names)}
+            for src_i, jn in enumerate(jnames):
+                if jn in name_to_col:
+                    jp[:, name_to_col[jn]] = jp_raw[:, src_i]
+            fz = d["grf_z_n"][::stride]
+            fzv = d["grf_z_valid"][::stride].astype(bool)
+            cop = d["cop_xy_m"][::stride] if "cop_xy_m" in d else np.zeros((len(rp), 2, 2))
+            copv = d["cop_valid"][::stride].astype(bool) if "cop_valid" in d else np.zeros((len(rp), 2), dtype=bool)
+        full_jp = info.full_joint_pos(jp)[0]
+        n = len(rp)
+        pf = np.empty((n, 2, 3), dtype=np.float64)
+        rf = np.empty((n, 2, 3, 3), dtype=np.float64)
+        q0_root = model.qpos0[3:7].copy()
+        q_buf = np.empty(4, dtype=np.float64)
+        for i in range(n):
+            data.qpos[:3] = rp[i]
+            mujoco.mju_mulQuat(q_buf, rq[i], q0_root)
+            data.qpos[3:7] = q_buf
+            data.qpos[7:] = full_jp[i]
+            mujoco.mj_kinematics(model, data)
+            for s, bid in enumerate(foot_ids):
+                pf[i, s] = data.xpos[bid]
+                rf[i, s] = data.xmat[bid].reshape(3, 3)
+        pfs.append(pf)
+        rfs.append(rf)
+        fzs.append(fz)
+        fz_valids.append(fzv)
+        cops.append(cop)
+        cop_valids.append(copv)
+    return {
+        "pf": np.concatenate(pfs, axis=0),
+        "rf": np.concatenate(rfs, axis=0),
+        "fz": np.concatenate(fzs, axis=0),
+        "fz_valid": np.concatenate(fz_valids, axis=0),
+        "cop": np.concatenate(cops, axis=0),
+        "cop_valid": np.concatenate(cop_valids, axis=0),
+    }
+
+
+def calibrate_subject_shoe_mounts(
+    scale_dict: dict,
+    base_cal_path: Path,
+    shoe_name: str,
+    train_clips: list[Path],
+    out_path: Path,
+    *,
+    max_clips: int = 3,
+) -> dict:
+    """Fast vectorized per-subject calibration of shoe mount [dx, dy, dz, pitch_deg] per foot."""
+    import mujoco
+
+    t_start = time.perf_counter()
+    base_cal = json.loads(base_cal_path.read_text(encoding="utf-8"))
+    base_mount = dict(base_cal["shoe_mount"])
+    clips = train_clips[:max_clips]
+    if not clips:
+        raise ValueError(f"No training clips available to calibrate {shoe_name}")
+
+    model = mshuman700.compiled_model(locomotion=True, subject_scale=scale_dict)
+    kin = _foot_kinematics_from_clips(model, clips, stride=2)
+    neutral = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, neutral)
+
+    cal_mount = dict(base_mount)
+    metrics: dict[str, dict] = {}
+    for side_idx, (side, prefix) in enumerate((("r", "right"), ("l", "left"))):
+        s_foot = foot_scale_from_model(model, side)
+        shoe = scale_shoe_footprint(load_foot_shoe(base_mount[f"{prefix}_artifact"], side), s_foot)
+        bed = shoe.column_bed
+        mat = shoe.material
+
+        # Precompute neutral anchor base (matching shoe_contact.mounted_anchors)
+        foot_id = model.body(f"calcn_{side}").id
+        heel_id = model.geom(f"calcn_skin_1_{side}").id
+        toe_id = model.geom(f"toes_skin_2_{side}").id
+        bonded = bed.anchor_bottom_m[bed.top_bonded]
+        heel_rows = bonded[:, 0] <= np.quantile(bonded[:, 0], 0.25)
+        insole_z = float(np.median(bonded[heel_rows, 2] + bed.rest_length_m[bed.top_bonded][heel_rows]))
+        x0 = (neutral.geom_xpos[heel_id, 0] + neutral.geom_xpos[toe_id, 0] - bonded[:, 0].min() - bonded[:, 0].max()) / 2.0
+        y0 = neutral.geom_xpos[heel_id, 1] - float(np.median(bonded[heel_rows, 1]))
+        heel_depth = model.geom_size[heel_id, 0] + model.geom_size[heel_id, 1] * abs(neutral.geom_xmat[heel_id, 8])
+        z0 = neutral.geom_xpos[heel_id, 2] - heel_depth - insole_z
+        trans0 = np.array([x0, y0, z0]) - neutral.xpos[foot_id]
+        base_pts = bed.anchor_bottom_m + trans0
+        foot_r0 = neutral.xmat[foot_id].reshape(3, 3)
+
+        rest = np.asarray(bed.rest_length_m, dtype=np.float64)
+        area = np.broadcast_to(np.asarray(bed.area_m2, dtype=np.float64), rest.shape).copy()
+        gap0 = np.zeros_like(rest)
+        p_axis = np.array([0.0, 0.0, 1.0])
+        tilted = False
+        plantar_path = base_mount.get(f"{prefix}_plantar_mesh")
+        if plantar_path and Path(plantar_path).is_file():
+            with np.load(plantar_path, allow_pickle=False) as pm:
+                ng = np.asarray(pm["neutral_gap_m"], dtype=np.float64)
+                active = np.isfinite(ng) & (ng >= -0.02) & (ng <= 0.03)
+                gap0 = np.where(active, np.maximum(ng, 0.0), 0.0)
+                area = np.where(active, area, 0.0)
+                p_axis = np.asarray(pm["axis_local"], dtype=np.float64)
+                tilted = True
+        else:
+            area = np.where(bed.top_bonded, area, 0.0)
+
+        keep = area > 0.0
+        base_pts = base_pts[keep]
+        rest = rest[keep]
+        area = area[keep]
+        gap0 = gap0[keep]
+
+        g_eq = (
+            float(mat.equilibrium_shear_modulus_override_pa)
+            if mat.equilibrium_shear_modulus_override_pa > 0.0
+            else float(mat.instantaneous_shear_modulus_pa * mat.equilibrium_fraction)
+        )
+        alpha = float(mat.hyperfoam_exponent)
+        g_eq2 = float(mat.instantaneous_shear_modulus_2_pa * mat.equilibrium_fraction)
+        alpha2 = float(mat.hyperfoam_exponent_2)
+        nu = float(mat.effective_poisson_ratio)
+        om2nu = 1.0 - 2.0 * nu
+        beta = nu / om2nu
+        s_floor = 0.08
+        solid_pa = 2.0e7
+
+        pf = kin["pf"][:, side_idx]  # (T, 3)
+        rf = kin["rf"][:, side_idx]  # (T, 3, 3)
+        ref_fz = kin["fz"][:, side_idx]
+        valid = kin["fz_valid"][:, side_idx]
+        ref_cop = kin["cop"][:, side_idx]
+        cop_valid = kin["cop_valid"][:, side_idx] & valid & (ref_fz > 100.0)
+
+        if tilted:
+            up_z = (rf @ p_axis)[:, 2]
+            t_up = np.clip((up_z - 0.10) / 0.35, 0.0, 1.0)
+            w_up = np.where(up_z > 0.10, t_up * t_up * (3.0 - 2.0 * t_up), 0.0)
+            inv_cos = np.where(up_z > 0.10, 1.0 / np.maximum(up_z, 0.45), 0.0)
+            scale_t = w_up * inv_cos
+        else:
+            inv_cos = np.ones(len(pf), dtype=np.float64)
+            scale_t = np.ones(len(pf), dtype=np.float64)
+
+        def eval_mount(dx: float, dy: float, dz: float, pitch: float) -> tuple[np.ndarray, np.ndarray]:
+            rot = mount_rotation(pitch_deg=pitch)
+            anc = (base_pts @ rot.T + np.array([dx, dy, dz])) @ foot_r0  # (C, 3)
+            zc = pf[:, 2:3] + rf[:, 2, :] @ anc.T  # (T, C)
+            pen = (-zc) * inv_cos[:, None] - gap0[None, :]
+            active_m = pen > 0.0
+            fn = np.zeros_like(pen)
+            if np.any(active_m):
+                strain = pen[active_m] / np.broadcast_to(rest[None, :], pen.shape)[active_m]
+                stretch = np.maximum(1.0 - strain, s_floor)
+                p = _ogden_pressure(stretch, g_eq, alpha, beta, om2nu) + _ogden_pressure(
+                    stretch, g_eq2, alpha2, beta, om2nu
+                )
+                over = strain > (1.0 - s_floor)
+                if np.any(over):
+                    p = np.where(over, p + solid_pa * (strain - (1.0 - s_floor)), p)
+                ar_b = np.broadcast_to(area[None, :], pen.shape)[active_m]
+                sc_b = np.broadcast_to(scale_t[:, None], pen.shape)[active_m]
+                fn[active_m] = p * ar_b * sc_b
+            fz_pred = fn.sum(axis=1)
+            return fz_pred, fn
+
+        def fz_rmse(dx: float, dy: float, dz: float, pitch: float) -> float:
+            fz_pred, _ = eval_mount(dx, dy, dz, pitch)
+            err = fz_pred[valid] - ref_fz[valid]
+            return float(np.sqrt(np.mean(err * err)))
+
+        init_off = list(base_mount[f"{prefix}_offset_m"])
+        init_pitch = float(base_mount[f"{prefix}_pitch_deg"])
+        before_rmse = fz_rmse(init_off[0], init_off[1], init_off[2], init_pitch)
+
+        # Stage A: Global coarse grid over (dz_mm, pitch_deg) + Nelder-Mead polish
+        best_grid = (1e12, 0.0, 0.0)
+        for dz_mm in range(-22, 11, 2):
+            for pitch_d in range(-10, 11, 2):
+                r = fz_rmse(0.0, 0.0, dz_mm * 1e-3, float(pitch_d))
+                if r < best_grid[0]:
+                    best_grid = (r, float(dz_mm), float(pitch_d))
+
+        res_zp = minimize(
+            lambda x: fz_rmse(0.0, 0.0, float(x[0]) * 1e-3, float(x[1]))
+            if (-25.0 <= x[0] <= 15.0 and -12.0 <= x[1] <= 12.0)
+            else 1e9,
+            np.array([best_grid[1], best_grid[2]]),
+            method="Nelder-Mead",
+            options={"xatol": 0.25, "fatol": 0.5, "maxiter": 60},
+        )
+        best_dz = float(np.clip(res_zp.x[0], -25.0, 15.0)) * 1e-3
+        best_pitch = float(np.clip(res_zp.x[1], -12.0, 12.0))
+        best_dx, best_dy = 0.0, 0.0
+        best_rmse = fz_rmse(best_dx, best_dy, best_dz, best_pitch)
+
+        # Stage B: Refine (dx_mm, dy_mm) against CoP XY when available (keep only if Fz RMSE stays good)
+        if cop_valid.sum() >= 20:
+            rot_b = mount_rotation(pitch_deg=best_pitch)
+            pf_c = pf[cop_valid]
+            rf_c = rf[cop_valid]
+            rcop_c = ref_cop[cop_valid]
+
+            def loss_xy(x: np.ndarray) -> float:
+                dx, dy = float(x[0]) * 1e-3, float(x[1]) * 1e-3
+                if not (-0.025 <= dx <= 0.025 and -0.020 <= dy <= 0.020):
+                    return 1e6
+                fz_p, fn_p = eval_mount(dx, dy, best_dz, best_pitch)
+                fn_c = fn_p[cop_valid]
+                fz_c = np.maximum(fz_p[cop_valid], 1e-3)
+                anc = (base_pts @ rot_b.T + np.array([dx, dy, best_dz])) @ foot_r0
+                xy_w = pf_c[:, None, :2] + np.einsum("tij,cj->tci", rf_c[:, :2, :], anc)
+                cop_pred = np.einsum("tc,tci->ti", fn_c, xy_w) / fz_c[:, None]
+                return float(np.sqrt(np.mean((cop_pred - rcop_c) ** 2)))
+
+            res_xy = minimize(
+                loss_xy,
+                np.array([0.0, 0.0]),
+                method="Nelder-Mead",
+                options={"xatol": 0.5, "fatol": 1e-4, "maxiter": 40},
+            )
+            cand_dx = float(np.clip(res_xy.x[0], -25.0, 25.0)) * 1e-3
+            cand_dy = float(np.clip(res_xy.x[1], -20.0, 20.0)) * 1e-3
+            res_zp2 = minimize(
+                lambda x: fz_rmse(cand_dx, cand_dy, float(x[0]) * 1e-3, float(x[1]))
+                if (-25.0 <= x[0] <= 15.0 and -12.0 <= x[1] <= 12.0)
+                else 1e9,
+                np.array([best_dz * 1e3, best_pitch]),
+                method="Nelder-Mead",
+                options={"xatol": 0.25, "fatol": 0.5, "maxiter": 40},
+            )
+            cand_dz = float(np.clip(res_zp2.x[0], -25.0, 15.0)) * 1e-3
+            cand_pitch = float(np.clip(res_zp2.x[1], -12.0, 12.0))
+            cand_rmse = fz_rmse(cand_dx, cand_dy, cand_dz, cand_pitch)
+            if cand_rmse <= best_rmse * 1.05:
+                best_dx, best_dy, best_dz, best_pitch, best_rmse = cand_dx, cand_dy, cand_dz, cand_pitch, cand_rmse
+
+        after_rmse = best_rmse
+        cal_mount[f"{prefix}_offset_m"] = [round(best_dx, 5), round(best_dy, 5), round(best_dz, 5)]
+        cal_mount[f"{prefix}_pitch_deg"] = round(best_pitch, 3)
+        metrics[prefix] = {
+            "fz_rmse_before_n": round(before_rmse, 2),
+            "fz_rmse_after_n": round(after_rmse, 2),
+            "offset_m": cal_mount[f"{prefix}_offset_m"],
+            "pitch_deg": cal_mount[f"{prefix}_pitch_deg"],
+        }
+
+    elapsed = time.perf_counter() - t_start
+    summary = {
+        "subject_scale": scale_dict,
+        "shoe_name": shoe_name,
+        "base_calibration": str(base_cal_path.resolve()),
+        "fit_clips": [str(p.resolve()) for p in clips],
+        "shoe_mount": cal_mount,
+        "prescribed_replay_metrics": metrics,
+        "elapsed_s": round(elapsed, 2),
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"[Calibrate {shoe_name}] {elapsed:.2f}s | "
+        f"R: {metrics['right']['fz_rmse_before_n']}->{metrics['right']['fz_rmse_after_n']} N "
+        f"(off={metrics['right']['offset_m']}, pitch={metrics['right']['pitch_deg']}°) | "
+        f"L: {metrics['left']['fz_rmse_before_n']}->{metrics['left']['fz_rmse_after_n']} N "
+        f"(off={metrics['left']['offset_m']}, pitch={metrics['left']['pitch_deg']}°)",
+        flush=True,
+    )
+    return summary
 
 
 def _fmt_sec(sec: float) -> str:
@@ -441,6 +742,8 @@ def main() -> None:
     parser.add_argument("--max-seg-err-deg", type=float, default=30.0, help="Reject clips with median segment error above this (catches marker swaps)")
     parser.add_argument("--force-export", action="store_true", help="Re-run Visual3D export even if files exist")
     parser.add_argument("--force-retarget", action="store_true", help="Re-run retargeting and GRF attachment")
+    parser.add_argument("--force-calibrate", action="store_true", help="Re-run per-subject shoe mount calibration")
+    parser.add_argument("--skip-calibrate", action="store_true", help="Skip per-subject shoe mount calibration")
     args = parser.parse_args()
 
     subject = args.subject.upper()
@@ -531,6 +834,25 @@ def main() -> None:
     (out / "multi-train.txt").write_text("\n".join(str(p.resolve()) for p in train_clips) + "\n", encoding="utf-8")
     (out / "multi-held-out.txt").write_text("\n".join(str(p.resolve()) for p in held_clips) + "\n", encoding="utf-8")
 
+    # 5. Fast per-subject shoe-mount calibration
+    shoe_cal_paths: dict[str, str] = {}
+    shoe_cal_metrics: dict[str, dict] = {}
+    if not args.skip_calibrate:
+        cal_dir = out / "shoe_calibrations"
+        for shoe_name, base_cal in (("FR3", args.fr3_calibration), ("Dev3", args.dev3_calibration)):
+            shoe_train = [p for p in train_clips if f"/{shoe_name.lower()}/" in str(p).replace("\\", "/").lower()]
+            if not shoe_train:
+                continue
+            cal_out = cal_dir / f"{shoe_name}_summary.json"
+            if args.force_calibrate or not cal_out.is_file():
+                cal_summary = calibrate_subject_shoe_mounts(
+                    scale_dict, base_cal, shoe_name, shoe_train, cal_out
+                )
+            else:
+                cal_summary = json.loads(cal_out.read_text(encoding="utf-8"))
+            shoe_cal_paths[shoe_name] = str(cal_out.resolve())
+            shoe_cal_metrics[shoe_name] = cal_summary.get("prescribed_replay_metrics", {})
+
     dataset_manifest = {
         "subject": subject,
         "cmz": str(cmz_path),
@@ -542,6 +864,8 @@ def main() -> None:
         "train_list": str((out / "multi-train.txt").resolve()),
         "held_out_list": str((out / "multi-held-out.txt").resolve()),
         "experimental_metabolics": str((out / "experimental_metabolics.json").resolve()),
+        "shoe_calibrations": shoe_cal_paths,
+        "shoe_calibration_metrics": shoe_cal_metrics,
         "retarget_qc": qc_summary,
         "rejected_clips": rejected_clips,
     }

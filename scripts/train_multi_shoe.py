@@ -119,8 +119,8 @@ def main():
         default=None,
         help="Ingested subject directory from scripts/ingest_subject.py (uses subject_scale.json + multi-*.txt)",
     )
-    parser.add_argument("--fr3-calibration", type=Path, default=FR3_CALIBRATION)
-    parser.add_argument("--dev3-calibration", type=Path, default=DEV3_CALIBRATION)
+    parser.add_argument("--fr3-calibration", type=Path, default=None)
+    parser.add_argument("--dev3-calibration", type=Path, default=None)
     parser.add_argument("--iterations", type=int, default=10000)
     parser.add_argument("--envs", type=int, default=512)
     parser.add_argument("--smoke", action="store_true")
@@ -149,15 +149,28 @@ def main():
         if checkpoint.parent == args.out.resolve():
             parser.error("Use a new output directory for the resumed run")
 
-    fr3_cal = json.loads(args.fr3_calibration.read_text(encoding="utf-8"))
-    dev3_cal = json.loads(args.dev3_calibration.read_text(encoding="utf-8"))
     if args.subject_dir is not None:
         sdir = args.subject_dir.resolve()
         subject_scale = json.loads((sdir / "subject_scale.json").read_text(encoding="utf-8"))
         train_list = sdir / "multi-train.txt"
         held_list = sdir / "multi-held-out.txt"
         args.out.mkdir(parents=True, exist_ok=True)
+        fr3_cal_path = args.fr3_calibration or (
+            sdir / "shoe_calibrations" / "FR3_summary.json"
+            if (sdir / "shoe_calibrations" / "FR3_summary.json").is_file()
+            else FR3_CALIBRATION
+        )
+        dev3_cal_path = args.dev3_calibration or (
+            sdir / "shoe_calibrations" / "Dev3_summary.json"
+            if (sdir / "shoe_calibrations" / "Dev3_summary.json").is_file()
+            else DEV3_CALIBRATION
+        )
+        fr3_cal = json.loads(fr3_cal_path.read_text(encoding="utf-8"))
+        dev3_cal = json.loads(dev3_cal_path.read_text(encoding="utf-8"))
+        print(f"[Subject] {sdir.name}: FR3 cal={fr3_cal_path.name}, Dev3 cal={dev3_cal_path.name}", flush=True)
     else:
+        fr3_cal = json.loads((args.fr3_calibration or FR3_CALIBRATION).read_text(encoding="utf-8"))
+        dev3_cal = json.loads((args.dev3_calibration or DEV3_CALIBRATION).read_text(encoding="utf-8"))
         if fr3_cal["subject_scale"] != dev3_cal["subject_scale"]:
             raise ValueError("FR3 and Dev3 subject_scale must match for shared skeleton multi-shoe training")
         subject_scale = fr3_cal["subject_scale"]

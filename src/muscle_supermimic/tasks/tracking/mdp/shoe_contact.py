@@ -229,6 +229,40 @@ def material_feature_vector(mat, cfg) -> list[float]:
     ]
 
 
+_TEMPLATE_CALCN_TO_TOES_M = 0.1788235
+
+
+def foot_scale_from_model(model: mujoco.MjModel | None, side: str) -> float:
+    """Infer isotropic foot scale applied to calcn_{side}/toes_{side} from a compiled MuJoCo model."""
+    if model is None:
+        return 1.0
+    cal_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"calcn_{side}")
+    toe_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"toes_{side}")
+    if cal_id < 0 or toe_id < 0:
+        return 1.0
+    d = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, d)
+    dist = float(np.linalg.norm(d.xpos[toe_id] - d.xpos[cal_id]))
+    s = dist / _TEMPLATE_CALCN_TO_TOES_M
+    return 1.0 if abs(s - 1.0) < 1e-3 else s
+
+
+def scale_shoe_footprint(shoe, s_foot: float):
+    """Scale a digital shoe's XY footprint and column area by s_foot while preserving midsole stack height."""
+    if abs(s_foot - 1.0) < 1e-3:
+        return shoe
+    bed = shoe.column_bed
+    bonded = bed.anchor_bottom_m[bed.top_bonded]
+    center_xy = bonded[:, :2].mean(axis=0)
+    anc = bed.anchor_bottom_m.copy()
+    anc[:, :2] = (anc[:, :2] - center_xy) * s_foot + center_xy
+    area = np.asarray(bed.area_m2, dtype=np.float64) * (s_foot * s_foot)
+    bed_kwargs = {"anchor_bottom_m": anc, "area_m2": float(area) if np.ndim(bed.area_m2) == 0 else area}
+    if hasattr(bed, "spacing_m"):
+        bed_kwargs["spacing_m"] = float(bed.spacing_m) * s_foot
+    return replace(shoe, column_bed=replace(bed, **bed_kwargs))
+
+
 def load_foot_shoe(path, side: str):
     try:
         from digital_shoe.artifact import load_artifact
@@ -568,7 +602,8 @@ class ShoeContact:
             ("l", left, prof.left_plantar_mesh, prof.left_offset_m,
              (prof.left_pitch_deg, prof.left_roll_deg, prof.left_yaw_deg), prof.left_mass_kg),
         ):
-            shoe = load_foot_shoe(path, side)
+            s_foot = foot_scale_from_model(model, side)
+            shoe = scale_shoe_footprint(load_foot_shoe(path, side), s_foot)
             body = int(robot.indexing.body_ids[robot.body_names.index(f"calcn_{side}")])
             geometry = shoe.column_bed
             anchors = mounted_anchors(shoe, side, offset, *angles, model=model)
@@ -606,7 +641,8 @@ class ShoeContact:
                 with np.load(mesh_path, allow_pickle=False) as mesh:
                     if mesh["side"].item() != side:
                         raise ValueError(f"{mesh_path}: plantar mesh side must be {side!r}")
-                    plantar_kwargs["plantar_surface"] = (mesh["vertices_m"], mesh["triangles"])
+                    plantar_verts = mesh["vertices_m"] * s_foot if abs(s_foot - 1.0) >= 1e-3 else mesh["vertices_m"]
+                    plantar_kwargs["plantar_surface"] = (plantar_verts, mesh["triangles"])
                     plantar_kwargs["plantar_axis_local"] = tuple(mesh["axis_local"])
                 if toe_joint >= 0:
                     import trimesh

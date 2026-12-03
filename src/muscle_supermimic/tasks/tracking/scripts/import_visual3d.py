@@ -15,7 +15,12 @@ from scipy.spatial.transform import Rotation
 from muscle_supermimic.assets.robots import mshuman700
 from muscle_supermimic.assets.robots.model_info import ModelInfo
 from muscle_supermimic.assets.robots.mshuman700 import SubjectScale, resolve_subject_scale
-from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mounted_anchors
+from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+    foot_scale_from_model,
+    load_foot_shoe,
+    mounted_anchors,
+    scale_shoe_footprint,
+)
 from muscle_supermimic.tasks.tracking.scripts.retarget_myofullbody import lowest_foot_point
 from muscle_supermimic.tasks.tracking.tracking_env_cfg import DECIMATION, TIMESTEP
 
@@ -52,11 +57,30 @@ def estimate_subject_scale(trial: str | Path, manifest: dict | None = None) -> S
         sh_tmpl = float(np.linalg.norm(d.xpos[tmpl.body(f"tibia_{s}").id] - d.xpos[tmpl.body(f"talus_{s}").id]))
         femur_scales.append(round(float(np.linalg.norm(sc[i, 0] - sc[i, 1])) / th_tmpl, 5))
         tibia_scales.append(round(float(np.linalg.norm(sc[i, 1] - sc[i, 2])) / sh_tmpl, 5))
+
+    foot_scales = [1.0, 1.0]
+    static_targets_path = trial / "static_all_targets.txt"
+    if static_targets_path.is_file():
+        try:
+            _, fvals = read_table(
+                static_targets_path, ("RCAL1", "RTOE", "LCAL1", "LTOE"), ("X", "Y", "Z"), "TARGET", "ORIGINAL"
+            )
+            fmed = np.nanmedian(fvals, axis=0)
+            # Nominal MS-Human-700 outer shoe length (CAL1->TOE) is 0.255 m (matching F01 = 1.00).
+            ref_foot_len_m = 0.255
+            for i, (ci, ti) in enumerate(((0, 1), (2, 3))):
+                flen = float(np.linalg.norm(fmed[ti] - fmed[ci]))
+                if np.isfinite(flen) and flen > 0.15:
+                    foot_scales[i] = round(float(np.clip(flen / ref_foot_len_m, 0.75, 1.35)), 5)
+        except Exception:
+            pass
+
     return SubjectScale(
         mass_kg=round(mass_kg, 4),
         pelvis_width_scale=round(hip_w_subj / hip_w_tmpl, 5),
         femur_scale=tuple(femur_scales),
         tibia_scale=tuple(tibia_scales),
+        foot_scale=tuple(foot_scales),
     )
 
 
@@ -357,7 +381,7 @@ def import_clip(
         targets[:, i] = np.stack(rotations[1 + 3 * i:4 + 3 * i], axis=1) @ static_targets[i]
         if shoe_artifacts is not None:
             side = SIDES[i].lower()
-            shoe = load_foot_shoe(shoe_artifacts[i], side)
+            shoe = scale_shoe_footprint(load_foot_shoe(shoe_artifacts[i], side), foot_scale_from_model(model, side))
             mount = (0.,) * 6 if shoe_mounts is None else shoe_mounts[i]
             anchors = mounted_anchors(shoe, side, mount[:3], *mount[3:], model=model)
             static_rotation = static_targets[i, 2]
@@ -455,7 +479,10 @@ def import_clip(
             from muscle_supermimic.tasks.tracking.scripts.calibrate_shoe import zero_slip_reference
 
             shod_model = mshuman700.compiled_model(locomotion=True, digital_shoes=True, subject_scale=resolved_scale)
-            shoes_map = {s: load_foot_shoe(p, s) for s, p in zip(("r", "l"), shoe_artifacts, strict=True)}
+            shoes_map = {
+                s: scale_shoe_footprint(load_foot_shoe(p, s), foot_scale_from_model(model, s))
+                for s, p in zip(("r", "l"), shoe_artifacts, strict=True)
+            }
             angles = shoe_mounts if shoe_mounts is not None else ((0.,) * 6,) * 2
             mounts_map = {side: (mount[:3], *mount[3:]) for side, mount in zip(("r", "l"), angles, strict=True)}
             fixed, slip_report = zero_slip_reference(
