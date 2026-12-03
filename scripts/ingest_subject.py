@@ -621,9 +621,20 @@ def calibrate_subject_shoe_mounts(
             fz_pred = fn.sum(axis=1)
             return fz_pred, fn
 
+        # Exclude late-stance toe-off frames where locked-MTP reference clips dip the rigid forefoot
+        # into the floor while the heel is already lifted (in sim, passive MTP bends freely here).
+        x_mid = float(0.5 * (base_pts[:, 0].min() + base_pts[:, 0].max()))
+        heel_mask = base_pts[:, 0] <= x_mid
+        anc0 = base_pts @ foot_r0
+        heel_z0 = (pf[:, 2:3] + rf[:, 2, :] @ anc0[heel_mask].T).min(axis=1)
+        toe_z0 = (pf[:, 2:3] + rf[:, 2, :] @ anc0[~heel_mask].T).min(axis=1)
+        fit_valid = valid & ~((heel_z0 > 0.015) & (toe_z0 < 0.005))
+        if fit_valid.sum() < 50:
+            fit_valid = valid
+
         def fz_rmse(dx: float, dy: float, dz: float, pitch: float) -> float:
             fz_pred, _ = eval_mount(dx, dy, dz, pitch)
-            err = fz_pred[valid] - ref_fz[valid]
+            err = fz_pred[fit_valid] - ref_fz[fit_valid]
             return float(np.sqrt(np.mean(err * err)))
 
         init_off = list(base_mount[f"{prefix}_offset_m"])
@@ -632,22 +643,22 @@ def calibrate_subject_shoe_mounts(
 
         # Stage A: Global coarse grid over (dz_mm, pitch_deg) + Nelder-Mead polish
         best_grid = (1e12, 0.0, 0.0)
-        for dz_mm in range(-22, 11, 2):
-            for pitch_d in range(-10, 11, 2):
+        for dz_mm in range(-20, 15, 2):
+            for pitch_d in range(-6, 5, 2):
                 r = fz_rmse(0.0, 0.0, dz_mm * 1e-3, float(pitch_d))
                 if r < best_grid[0]:
                     best_grid = (r, float(dz_mm), float(pitch_d))
 
         res_zp = minimize(
             lambda x: fz_rmse(0.0, 0.0, float(x[0]) * 1e-3, float(x[1]))
-            if (-25.0 <= x[0] <= 15.0 and -12.0 <= x[1] <= 12.0)
+            if (-25.0 <= x[0] <= 15.0 and -6.0 <= x[1] <= 4.0)
             else 1e9,
             np.array([best_grid[1], best_grid[2]]),
             method="Nelder-Mead",
             options={"xatol": 0.25, "fatol": 0.5, "maxiter": 60},
         )
         best_dz = float(np.clip(res_zp.x[0], -25.0, 15.0)) * 1e-3
-        best_pitch = float(np.clip(res_zp.x[1], -12.0, 12.0))
+        best_pitch = float(np.clip(res_zp.x[1], -6.0, 4.0))
         best_dx, best_dy = 0.0, 0.0
         best_rmse = fz_rmse(best_dx, best_dy, best_dz, best_pitch)
 
