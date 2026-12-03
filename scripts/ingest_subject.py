@@ -942,16 +942,21 @@ def main() -> None:
                         if p.exists():
                             p.unlink()
                 if not raw_clip.is_file():
-                    rep = import_clip(
-                        tdir,
-                        raw_clip,
-                        start=sf,
-                        frames=clip_frames,
-                        speed=None,
-                        shoe_artifacts=shoe_artifacts[tr["shoe"]],
-                        zero_slip=True,
-                        subject_scale=str(scale_path),
-                    )
+                    try:
+                        rep = import_clip(
+                            tdir,
+                            raw_clip,
+                            start=sf,
+                            frames=clip_frames,
+                            speed=None,
+                            shoe_artifacts=shoe_artifacts[tr["shoe"]],
+                            zero_slip=True,
+                            subject_scale=str(scale_path),
+                        )
+                    except ValueError as exc:
+                        rejected_clips.append({"clip": str(grf_clip.relative_to(out)), "reason": str(exc)})
+                        print(f"[SKIP WINDOW] {tr['name']} {split} {tag}: {exc}", flush=True)
+                        continue
                 else:
                     rep = json.loads(raw_clip.with_suffix(".qc.json").read_text(encoding="utf-8"))
                 seg_err = rep.get("pre_projection_qc", {}).get("segment_median_error_deg")
@@ -966,7 +971,12 @@ def main() -> None:
                 qc_summary.append({"clip": str(grf_clip.relative_to(out)), "max_seg_deg": round(max_seg, 2), "jc_mm": jc_err})
                 if not grf_clip.is_file():
                     grf_clip.parent.mkdir(parents=True, exist_ok=True)
-                    prepare_grf(raw_clip, grf_clip, full_contact=True)
+                    try:
+                        prepare_grf(raw_clip, grf_clip, full_contact=True)
+                    except ValueError as exc:
+                        rejected_clips.append({"clip": str(grf_clip.relative_to(out)), "reason": str(exc)})
+                        print(f"[SKIP GRF] {tr['name']} {split} {tag}: {exc}", flush=True)
+                        continue
                 (train_clips if split == "train" else held_clips).append(grf_clip)
 
     (out / "multi-train.txt").write_text("\n".join(str(p.resolve()) for p in train_clips) + "\n", encoding="utf-8")

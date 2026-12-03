@@ -84,7 +84,15 @@ def estimate_subject_scale(trial: str | Path, manifest: dict | None = None) -> S
     )
 
 
-def read_table(path: Path, signals: tuple[str, ...], axes: tuple[str, ...], kind: str, folder: str):
+def read_table(
+    path: Path,
+    signals: tuple[str, ...],
+    axes: tuple[str, ...],
+    kind: str,
+    folder: str,
+    *,
+    allow_missing: bool = False,
+):
     """Read selected Visual3D signals with exact component and frame alignment."""
     with path.open(encoding="utf-8-sig") as stream:
         source, labels, kinds, folders, components = (
@@ -92,23 +100,39 @@ def read_table(path: Path, signals: tuple[str, ...], axes: tuple[str, ...], kind
         )
         if components[0] != "ITEM" or len({len(row) for row in (source, labels, kinds, folders, components)}) != 1:
             raise ValueError(f"{path}: invalid Visual3D header")
-        columns = []
+        col_map: list[int | None] = []
+        present_cols: list[int] = []
         for label in signals:
             for axis in axes:
                 matches = [
                     i for i in range(1, len(labels))
                     if (labels[i], kinds[i], folders[i], components[i]) == (label, kind, folder, axis)
                 ]
-                if len(matches) != 1:
+                if len(matches) == 1:
+                    col_map.append(matches[0])
+                    present_cols.append(matches[0])
+                elif allow_missing and len(matches) == 0:
+                    col_map.append(None)
+                else:
                     raise ValueError(f"{path}: expected one {kind}/{folder}/{label}/{axis} column")
-                columns.append(matches[0])
-        recordings = {source[i] for i in columns}
+        if not present_cols:
+            raise ValueError(f"{path}: none of the requested signals were found")
+        recordings = {source[i] for i in present_cols}
         if len(recordings) != 1 or "" in recordings:
             raise ValueError(f"{path}: selected signals must come from one recording")
-        rows = np.genfromtxt(stream, delimiter="\t", usecols=(0, *columns), ndmin=2)
+        rows = np.genfromtxt(stream, delimiter="\t", usecols=(0, *present_cols), ndmin=2)
     if len(rows) < 1 or not np.array_equal(rows[:, 0], np.arange(1, len(rows) + 1)):
         raise ValueError(f"{path}: expected consecutive ITEM numbers starting at one")
-    return source[columns[0]], rows[:, 1:].reshape(len(rows), len(signals), len(axes))
+    if len(present_cols) == len(col_map):
+        out = rows[:, 1:]
+    else:
+        out = np.full((len(rows), len(col_map)), np.nan, dtype=np.float64)
+        src_idx = 1
+        for dst_idx, col in enumerate(col_map):
+            if col is not None:
+                out[:, dst_idx] = rows[:, src_idx]
+                src_idx += 1
+    return source[present_cols[0]], out.reshape(len(rows), len(signals), len(axes))
 
 
 def lab_rotation(forward: str, up: str) -> np.ndarray:
@@ -132,8 +156,7 @@ def segment_frame(left: np.ndarray, up: np.ndarray) -> np.ndarray:
     return np.stack((x, np.cross(z, x), z), axis=-1)
 
 
-def cluster_motion(static: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Fit proper rotations from the standing marker cluster to each dynamic frame."""
+def _kabsch_batch(static: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     reference = static - static.mean(axis=0)
     observed = motion - motion.mean(axis=-2, keepdims=True)
     u, s, vh = np.linalg.svd(observed.swapaxes(-1, -2) @ reference)
@@ -143,6 +166,30 @@ def cluster_motion(static: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, 
     rotation = u @ vh
     error = np.linalg.norm(observed - reference @ rotation.swapaxes(-1, -2), axis=-1)
     return rotation, np.sqrt(np.mean(error**2, axis=-1))
+
+
+def cluster_motion(static: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Fit proper rotations from the standing marker cluster to each dynamic frame.
+
+    Supports partial marker dropout by solving Kabsch per unique finite-marker pattern
+    whenever at least 3 non-collinear markers in the cluster are finite on each frame.
+    """
+    static_ok = np.isfinite(static).all(axis=-1)
+    motion_ok = np.isfinite(motion).all(axis=-1) & static_ok[None, :]
+    if motion_ok.all():
+        return _kabsch_batch(static, motion)
+    if np.any(motion_ok.sum(axis=-1) < 3):
+        raise ValueError("Selected frames have fewer than 3 finite markers in a rigid cluster")
+    n_frames = len(motion)
+    rotations = np.empty((n_frames, 3, 3), dtype=np.float64)
+    rms = np.empty(n_frames, dtype=np.float64)
+    patterns, inv = np.unique(motion_ok, axis=0, return_inverse=True)
+    for pat_idx, mask in enumerate(patterns):
+        frames = np.flatnonzero(inv == pat_idx)
+        r_sub, e_sub = _kabsch_batch(static[mask], motion[frames][:, mask])
+        rotations[frames] = r_sub
+        rms[frames] = e_sub
+    return rotations, rms
 
 
 def project_shod(
@@ -301,7 +348,10 @@ def import_clip(
         ("motion_joint_centers.txt", centers, "LINK_MODEL_BASED", "ORIGINAL"),
         ("static_joint_centers.txt", centers, "LINK_MODEL_BASED", "ORIGINAL"),
     ):
-        signal_source, values = read_table(trial / filename, names, axes, kind, folder)
+        allow_missing = filename == "motion_processed_targets.txt"
+        signal_source, values = read_table(
+            trial / filename, names, axes, kind, folder, allow_missing=allow_missing
+        )
         if filename.startswith("motion"):
             if len(values) != len(time) or signal_source != source:
                 raise ValueError(f"{filename}: kinematics do not match the motion clock's trial")
@@ -310,13 +360,16 @@ def import_clip(
             static_record = (signal_source, len(values))
         elif static_record != (signal_source, len(values)):
             raise ValueError("Static markers and joint centers must come from the same calibration trial")
-        if not np.isfinite(values).all():
-            raise ValueError(f"{filename}: selected frames contain missing or nonfinite kinematics")
+        if filename != "motion_processed_targets.txt" and filename != "static_all_targets.txt":
+            if not np.isfinite(values).all():
+                raise ValueError(f"{filename}: selected frames contain missing or nonfinite kinematics")
         tables[filename] = values @ to_world.T
         files.append(filename)
 
     dynamic = tables["motion_processed_targets.txt"]
-    static = np.median(tables["static_all_targets.txt"], axis=0)
+    static = np.nanmedian(tables["static_all_targets.txt"], axis=0)
+    if not np.isfinite(static[len(dynamic_names):]).all():
+        raise ValueError("static_all_targets.txt: required anatomical landmarks are nonfinite")
     hip_knee_ankle = tables["motion_joint_centers.txt"].reshape(-1, 2, 3, 3)
     static_centers = np.median(tables["static_joint_centers.txt"], axis=0).reshape(2, 3, 3)
     rotations, rms = [], []
@@ -387,7 +440,20 @@ def import_clip(
             static_rotation = static_targets[i, 2]
             static_calcn = ankle + foot_frame @ (data.xpos[segment_ids[i, 2]] - rest_ankle)
             sole_z = float((anchors @ static_rotation.T)[:, 2].min() + static_calcn[2])
-            heel_pos = dynamic[:, foot_cols[LOWER_HEEL]].mean(axis=1)
+            heel_dyn = dynamic[:, foot_cols[LOWER_HEEL]]
+            if np.isfinite(heel_dyn).all():
+                heel_pos = heel_dyn.mean(axis=1)
+            else:
+                foot_dyn = dynamic[:, foot_cols]
+                heel_pos = np.empty((len(clock), 3), dtype=np.float64)
+                f_rot = rotations[3 + 3 * i]
+                static_ok = np.isfinite(foot).all(axis=-1)
+                for fi in range(len(clock)):
+                    if np.isfinite(heel_dyn[fi]).all():
+                        heel_pos[fi] = heel_dyn[fi].mean(axis=0)
+                    else:
+                        ok = static_ok & np.isfinite(foot_dyn[fi]).all(axis=-1)
+                        heel_pos[fi] = foot_dyn[fi, ok].mean(axis=0) + f_rot[fi] @ (heel - foot[ok].mean(axis=0))
             foot_pos = heel_pos + rotations[3 + 3 * i] @ (static_calcn - heel)
             foot_pos[:, 2] -= sole_z
             shoe_targets.append((foot_pos, sole_z))
