@@ -393,6 +393,8 @@ def import_clip(
 
         result = least_squares(residual, previous, bounds=(info.q_lo[fit], info.q_hi[fit]), ftol=1e-5, max_nfev=50)
         if not result.success:
+            result = least_squares(residual, result.x, bounds=(info.q_lo[fit], info.q_hi[fit]), ftol=1e-4, max_nfev=200)
+        if not result.success:
             raise RuntimeError(f"Leg pose fit failed: {result.message}")
         previous = result.x
         residual(previous)
