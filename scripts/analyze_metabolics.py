@@ -112,17 +112,25 @@ def analyze_rollout(
             scaled_model, qpos, act, fps, params, compliant_tendons=(compliant_tendons and not has_sim_tendons)
         )
         if has_sim_tendons and compliant_tendons:
-            # Use exact series-elastic fascicle kinematics and tendon force recorded from MuJoCo-Warp physics.
+            # Use exact series-elastic fascicle kinematics and active contractile force F_CE = max(F_T - F_passive, 0)
+            # recorded from MuJoCo-Warp physics (passive titin recoil consumes zero ATP).
             v_fib = sim_v_fiber_all[:T_valid, ci].astype(np.float64)
             f_ten = sim_f_tendon_all[:T_valid, ci].astype(np.float64)
             lm = sim_l_m_norm_all[:T_valid, ci].astype(np.float64)
+            x_p = (lm - 1.0) / 0.3
+            fp_norm = np.where(lm <= 1.0, 0.0, np.where(lm <= 1.3, 0.5 * x_p * x_p, 0.5 + (lm - 1.3) / 0.3))
+            f_ce = np.maximum(f_ten - params.f_max[None, :] * fp_norm, 0.0)
             states["v_fiber"] = v_fib
             states["v_norm"] = v_fib / np.maximum(params.l_opt[None, :], 1e-6)
             states["l_norm"] = lm
-            states["f_act"] = f_ten
+            states["f_act"] = f_ce
 
-        umb = umberger2010_uchida2016(states, params, use_uchida_recruitment=True)
-        umb_vanilla = umberger2010_uchida2016(states, params, use_uchida_recruitment=False)
+        umb = umberger2010_uchida2016(
+            states, params, use_uchida_recruitment=True, include_negative_mechanical_work=True
+        )
+        umb_vanilla = umberger2010_uchida2016(
+            states, params, use_uchida_recruitment=False, include_negative_mechanical_work=True
+        )
         bha = bhargava2004(states, params)
 
         trim = int(1.0 * fps) if T_valid >= int(3.0 * fps) else 0
