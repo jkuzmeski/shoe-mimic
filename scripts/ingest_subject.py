@@ -878,6 +878,8 @@ def main() -> None:
     parser.add_argument("--dev3-calibration", type=Path, default=DEFAULT_DEV3_CAL)
     parser.add_argument("--trials", type=int, nargs="+", default=[1, 2], help="Trial numbers to ingest (default: 1 2)")
     parser.add_argument("--max-seg-err-deg", type=float, default=30.0, help="Reject clips with median segment error above this (catches marker swaps)")
+    parser.add_argument("--max-root-vel-mps", type=float, default=12.0, help="Reject clips with single-frame root speed above this [m/s]")
+    parser.add_argument("--max-joint-vel-dps", type=float, default=2500.0, help="Reject clips with single-frame joint speed above this [deg/s]")
     parser.add_argument("--force-export", action="store_true", help="Re-run Visual3D export even if files exist")
     parser.add_argument("--force-retarget", action="store_true", help="Re-run retargeting and GRF attachment")
     parser.add_argument("--force-calibrate", action="store_true", help="Re-run per-subject shoe mount calibration")
@@ -968,7 +970,22 @@ def main() -> None:
                     )
                     print(f"[QC REJECT] {tr['name']} {split} {tag}: max_seg_med={max_seg:.1f} deg > {args.max_seg_err_deg}", flush=True)
                     continue
-                qc_summary.append({"clip": str(grf_clip.relative_to(out)), "max_seg_deg": round(max_seg, 2), "jc_mm": jc_err})
+                with np.load(raw_clip, allow_pickle=True) as clip_data:
+                    clip_fps = float(clip_data["fps"])
+                    max_rv = float((np.linalg.norm(np.diff(clip_data["root_pos"], axis=0), axis=1) * clip_fps).max())
+                    max_dq = float(np.rad2deg(np.abs(np.diff(clip_data["joint_pos"], axis=0)) * clip_fps).max())
+                if max_rv > args.max_root_vel_mps or max_dq > args.max_joint_vel_dps:
+                    rejected_clips.append(
+                        {"clip": str(grf_clip.relative_to(out)), "max_root_vel_mps": round(max_rv, 2), "max_joint_vel_dps": round(max_dq, 1)}
+                    )
+                    print(
+                        f"[QC REJECT] {tr['name']} {split} {tag}: max_rv={max_rv:.1f} m/s, max_dq={max_dq:.0f} deg/s",
+                        flush=True,
+                    )
+                    continue
+                qc_summary.append(
+                    {"clip": str(grf_clip.relative_to(out)), "max_seg_deg": round(max_seg, 2), "max_rv": round(max_rv, 2), "max_dq": round(max_dq, 1), "jc_mm": jc_err}
+                )
                 if not grf_clip.is_file():
                     grf_clip.parent.mkdir(parents=True, exist_ok=True)
                     try:

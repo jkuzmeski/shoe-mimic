@@ -211,14 +211,17 @@ def project_shod(
     rotation_error = np.empty(foot_pos.shape[:2])
     prior = np.array([0.0, 0.0, 0.0 if subject_scale is not None else 0.045])
     lo = np.r_[[-0.045, -0.045, -0.04], info.q_lo]
-    hi = np.r_[[0.045, 0.045, 0.135], info.q_hi]
+    hi = np.r_[[0.045, 0.045, 0.06 if subject_scale is not None else 0.135], info.q_hi]
     previous = np.clip(np.r_[prior, reference[0]], lo, hi)
     margin = 0.01 * (hi - lo)
     if np.linalg.norm(previous) < 1e-6:
         # An all-neutral seed with knees at their limits gives TRF a near-zero initial trust region.
         previous = np.clip(previous, lo + margin, hi - margin)
     position_weight = np.array([2.0, 2.0, 6.0])
-    pelvis_weight = np.array([0.45, 0.45, 0.28])
+    pelvis_weight = np.array([1.0, 1.0, 1.0]) if subject_scale is not None else np.array([0.45, 0.45, 0.28])
+    angle_weight = 0.15
+    smooth_pelvis = np.array([1.5, 1.5, 1.5])
+    smooth_angle = 0.12
     basis = np.eye(len(info.indep_ids))
     dofs = model.jnt_dofadr[info.joint_ids]
     jacp, jacr = np.empty((3, model.nv)), np.empty((3, model.nv))
@@ -228,22 +231,33 @@ def project_shod(
         data.qpos[7:] = info.full_joint_pos(x[3:])[0]
         mujoco.mj_kinematics(model, data)
 
-    def residual(x: np.ndarray, root: np.ndarray, angles: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray:
+    def residual(
+        x: np.ndarray, root: np.ndarray, angles: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray,
+        prev_x: np.ndarray | None,
+    ) -> np.ndarray:
         pose(x, root)
         current_rot = data.xmat[feet].reshape(2, 3, 3)
+        smooth_p = (x[:3] - prev_x[:3]) * smooth_pelvis if prev_x is not None else np.zeros(3)
+        smooth_q = smooth_angle * (x[3:] - prev_x[3:]) if prev_x is not None else np.zeros_like(x[3:])
         return np.r_[
             ((data.xpos[feet] - target_pos) * position_weight).ravel(),
             (0.22 * (current_rot - target_rot)).ravel(),
             (x[:3] - prior) * pelvis_weight,
-            0.018 * (x[3:] - angles),
+            angle_weight * (x[3:] - angles),
+            smooth_p,
+            smooth_q,
         ]
 
-    def jacobian(x: np.ndarray, root: np.ndarray, *_targets: np.ndarray) -> np.ndarray:
+    def jacobian(
+        x: np.ndarray, root: np.ndarray, _angles: np.ndarray, _target_pos: np.ndarray, _target_rot: np.ndarray,
+        prev_x: np.ndarray | None,
+    ) -> np.ndarray:
         pose(x, root)
         mujoco.mj_comPos(model, data)
         # Map the MuJoCo Jacobians through the same knee couplers used for the pose.
         _, joint_rates = info.full_joint_pos(np.broadcast_to(x[3:], basis.shape), basis)
-        jac = np.zeros((27 + len(basis), len(x)))
+        nq = len(basis)
+        jac = np.zeros((30 + 2 * nq, len(x)))
         for side, foot in enumerate(feet):
             mujoco.mj_jacBody(model, data, jacp, jacr, int(foot))
             rows = slice(side * 3, (side + 1) * 3)
@@ -254,7 +268,10 @@ def project_shod(
             d_rot = np.cross(omega.T[:, None, :], axes[None, :, :]).transpose(2, 1, 0)
             jac[6 + side * 9:15 + side * 9, 3:] = 0.22 * d_rot.reshape(9, -1)
         jac[24:27, :3] = np.diag(pelvis_weight)
-        jac[27:, 3:] = 0.018 * basis
+        jac[27:27 + nq, 3:] = angle_weight * basis
+        if prev_x is not None:
+            jac[27 + nq:30 + nq, :3] = np.diag(smooth_pelvis)
+            jac[30 + nq:, 3:] = smooth_angle * basis
         return jac
 
     retries = 0
@@ -262,7 +279,8 @@ def project_shod(
         zip(root_pos, root_body_quat, reference, foot_pos, foot_rot, strict=True)
     ):
         data.qpos[3:7] = quat
-        args = (root, angles, target_pos, target_rot)
+        prev_x = previous if i > 0 else None
+        args = (root, angles, target_pos, target_rot, prev_x)
         result = least_squares(residual, previous, jac=jacobian, args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=55)
         if result.status == 0:
             retries += 1
@@ -381,6 +399,32 @@ def import_clip(
         rms.append(error)
         column += len(cluster)
 
+    # Guard hip joint centers against thigh-cluster label swaps in Visual3D: only substitute the
+    # rigid pelvis-tracked hip center when the thigh cluster is corrupted (>12 mm RMS) or the
+    # hip socket jumps >60 mm away from the pelvis (avoiding soft-tissue threshold chatter).
+    pelvis_sta = static[: len(PELVIS)]
+    pelvis_dyn = dynamic[:, : len(PELVIS)]
+    pelvis_ok = np.isfinite(pelvis_sta).all(axis=-1)
+    thigh_rms = (rms[1], rms[4])
+    if np.isfinite(pelvis_dyn[:, pelvis_ok]).all():
+        pelvis_sta_mean = pelvis_sta[pelvis_ok].mean(axis=0)
+        pelvis_dyn_mean = pelvis_dyn[:, pelvis_ok].mean(axis=1)
+        for side_i in range(2):
+            hip_pred = pelvis_dyn_mean + np.einsum("tij,j->ti", rotations[0], static_centers[side_i, 0] - pelvis_sta_mean)
+            bad_hip = (thigh_rms[side_i] > 0.012) | (np.linalg.norm(hip_knee_ankle[:, side_i, 0] - hip_pred, axis=-1) > 0.060)
+            if np.any(bad_hip):
+                hip_knee_ankle[bad_hip, side_i, 0] = hip_pred[bad_hip]
+    else:
+        for fi in range(len(clock)):
+            ok = pelvis_ok & np.isfinite(pelvis_dyn[fi]).all(axis=-1)
+            if ok.sum() < 3:
+                continue
+            p_sta_m, p_dyn_m = pelvis_sta[ok].mean(axis=0), pelvis_dyn[fi, ok].mean(axis=0)
+            for side_i in range(2):
+                hip_pred = p_dyn_m + rotations[0][fi] @ (static_centers[side_i, 0] - p_sta_m)
+                if thigh_rms[side_i][fi] > 0.012 or np.linalg.norm(hip_knee_ankle[fi, side_i, 0] - hip_pred) > 0.060:
+                    hip_knee_ankle[fi, side_i, 0] = hip_pred
+
     resolved_scale = (
         estimate_subject_scale(trial, manifest)
         if isinstance(subject_scale, str) and subject_scale.lower() == "auto"
@@ -468,10 +512,21 @@ def import_clip(
     segment_error = np.empty((len(clock), 2, 3))
     center_error = np.empty_like(segment_error)
 
-    def fit_pose(root: np.ndarray, target: np.ndarray, center: np.ndarray):
+    leg_rms = np.stack(rms[1:], axis=1).reshape(len(clock), 2, 3)
+
+    def fit_pose(
+        root: np.ndarray,
+        target: np.ndarray,
+        center: np.ndarray,
+        seg_weights: np.ndarray | None = None,
+        smooth_weight: float = 0.0,
+        max_nfev: int = 50,
+    ):
         nonlocal previous
         data.qpos[3:7] = Rotation.from_matrix(root @ rest_body).as_quat(scalar_first=True)
         directions = unit(np.diff(center, axis=1))
+        w = np.ones((2, 3, 1, 1)) if seg_weights is None else seg_weights[:, :, None, None]
+        prev = previous.copy()
 
         def residual(angles: np.ndarray) -> np.ndarray:
             q[fit] = angles
@@ -479,9 +534,12 @@ def import_clip(
             mujoco.mj_kinematics(model, data)
             body_rot = data.xmat[segment_ids].reshape(2, 3, 3, 3)
             bone_dir = unit(np.diff(data.xpos[center_ids], axis=1))
-            return np.concatenate(((body_rot - target).ravel(), 2.0 * (bone_dir - directions).ravel()))
+            parts = [(w * (body_rot - target)).ravel(), 2.0 * (bone_dir - directions).ravel()]
+            if smooth_weight > 0.0:
+                parts.append(smooth_weight * (angles - prev))
+            return np.concatenate(parts)
 
-        result = least_squares(residual, previous, bounds=(info.q_lo[fit], info.q_hi[fit]), ftol=1e-5, max_nfev=50)
+        result = least_squares(residual, previous, bounds=(info.q_lo[fit], info.q_hi[fit]), ftol=1e-5, max_nfev=max_nfev)
         if not result.success:
             result = least_squares(residual, result.x, bounds=(info.q_lo[fit], info.q_hi[fit]), ftol=1e-4, max_nfev=200)
         if not result.success:
@@ -494,9 +552,16 @@ def import_clip(
     static_quat = Rotation.from_matrix(pelvis_static).as_quat(scalar_first=True)
     ground_offset = lowest_foot_point(model, static_root[None], static_quat[None], q[None])[0]
     root_pos[:, 2] -= ground_offset
+    # Nudge the initial dynamic seed strictly off joint bounds (standing knees sit at q_lo = 0, which
+    # traps scipy TRF's trust region for ~15 frames at the start of running clips).
+    fit_margin = 0.05 * (info.q_hi[fit] - info.q_lo[fit])
+    previous = np.clip(previous, info.q_lo[fit] + fit_margin, info.q_hi[fit] - fit_margin)
     for i, (root, target, center) in enumerate(zip(root_rotation, targets, hip_knee_ankle, strict=True)):
         data.qpos[:3] = root_pos[i]
-        fit_pose(root, target, center)
+        # Ignore corrupted marker-cluster orientations (e.g. QTM label swaps with >12 mm Kabsch RMS)
+        # so fit_pose tracks clean joint-center bone vectors + continuity instead of flipping 180 deg.
+        sw = (leg_rms[i] <= 0.012).astype(np.float64)
+        fit_pose(root, target, center, seg_weights=sw, smooth_weight=0.05 if i > 0 else 0.0, max_nfev=200 if i == 0 else 50)
         joint_pos[i] = q
         relative = data.xmat[segment_ids].reshape(2, 3, 3, 3).swapaxes(-1, -2) @ target
         segment_error[i] = np.rad2deg(Rotation.from_matrix(relative.reshape(-1, 3, 3)).magnitude()).reshape(2, 3)
