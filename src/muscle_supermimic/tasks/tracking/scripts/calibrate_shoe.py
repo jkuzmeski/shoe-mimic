@@ -83,18 +83,19 @@ def zero_slip_reference(
 
     contact_masks = []
     v_slips = []
-    min_stance_frames = max(3, int(round(0.025 * fps)))  # real stance lasts ~200 ms; short grazes are swing blips
+    min_stance_frames = min(n_frames, max(3, int(round(0.035 * fps))))  # real stance lasts ~200 ms; short grazes are swing blips
+    max_gap_frames = max(2, int(round(0.020 * fps)))
     for si, s in enumerate(("r", "l")):
         v_slip, raw_contact = _weighted_slip(si, foot_pos[:, si])
         v_slips.append(v_slip)
         stance_like = raw_contact & (np.linalg.norm(v_slip, axis=-1) <= 2.2)
         if stance_labels is not None:
             stance_like = stance_like | stance_labels[:, si]
-        # Keep only sustained stance runs (>= 25 ms) so brief swing-toe grazes are ignored cleanly.
+        # Keep only sustained stance runs (>= 35 ms) so brief swing-toe grazes are ignored cleanly.
         idx_c = np.flatnonzero(stance_like)
         filtered = np.zeros(n_frames, dtype=bool)
         if len(idx_c):
-            for run in np.split(idx_c, np.flatnonzero(np.diff(idx_c) > 2) + 1):
+            for run in np.split(idx_c, np.flatnonzero(np.diff(idx_c) > max_gap_frames) + 1):
                 if len(run) >= min_stance_frames or (stance_labels is not None and stance_labels[run, si].any()):
                     filtered[run] = True
         contact_masks.append(filtered)
@@ -115,13 +116,25 @@ def zero_slip_reference(
             v_corr[f] = -v_slips[si_active][f]
             in_stance[f] = True
 
+    # Softly cap extreme single-frame edge slip corrections (e.g. noisy force-plate boundary frames).
+    v_norm = np.linalg.norm(v_corr, axis=-1, keepdims=True)
+    v_corr = np.where(v_norm > 2.2, v_corr * (2.2 / np.maximum(v_norm, 1e-12)), v_corr)
+
     st_idx = np.flatnonzero(in_stance)
     delta_p = np.zeros((n_frames, 2), dtype=np.float64)
     if len(st_idx):
-        segs = np.split(st_idx, np.flatnonzero(np.diff(st_idx) > 2) + 1)
+        segs = np.split(st_idx, np.flatnonzero(np.diff(st_idx) > max_gap_frames) + 1)
+        taper_base = max(1, int(round(0.010 * fps)))
         for seg in segs:
             a, b = int(seg[0]), int(seg[-1])
-            vc = v_corr[a : b + 1]
+            vc = v_corr[a : b + 1].copy()
+            taper = min(taper_base, (b - a + 1) // 4)
+            if taper > 0:
+                ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(taper, dtype=np.float64) / taper))
+                if a > 0:
+                    vc[:taper] *= ramp[:, None]
+                if b < n_frames - 1:
+                    vc[-taper:] *= ramp[::-1, None]
             seg_shift = np.zeros_like(vc)
             seg_shift[1:] = np.cumsum(0.5 * (vc[:-1] + vc[1:]), axis=0) / fps
             seg_shift -= seg_shift.mean(axis=0, keepdims=True)
@@ -129,7 +142,8 @@ def zero_slip_reference(
         for idx_s in range(len(segs) - 1):
             b, na = int(segs[idx_s][-1]), int(segs[idx_s + 1][0])
             if na > b + 1:
-                alpha = np.linspace(0.0, 1.0, na - b + 1)[:, None]
+                t_bridge = np.linspace(0.0, 1.0, na - b + 1)[:, None]
+                alpha = t_bridge * t_bridge * (3.0 - 2.0 * t_bridge)
                 delta_p[b : na + 1] = (1.0 - alpha) * delta_p[b] + alpha * delta_p[na]
         delta_p[: segs[0][0]] = delta_p[segs[0][0]]
         delta_p[segs[-1][-1] :] = delta_p[segs[-1][-1]]
