@@ -301,7 +301,7 @@ def get_spec(
                 # Per-shoe toe-up rest angle is applied in ShoeContact (qpos_spring); keep the
                 # base model neutral with a 5 deg droop limit to prevent swing-phase toe stubs.
                 joint.springref = 0.0
-                joint.range[:] = [float(np.deg2rad(-35.0)), float(np.deg2rad(5.0))]
+                joint.range[:] = [float(np.deg2rad(-55.0)), float(np.deg2rad(5.0))]
                 # Smooth limit stop over ~10 substeps to prevent bounce when exploration hits the extension bound.
                 joint.solref_limit[0] = 0.005
                 heel = spec.body(f"calcn_{side}")

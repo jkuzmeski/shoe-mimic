@@ -208,7 +208,9 @@ def main():
     motion.motion_file = str(train_list)
     motion.compliant_tendons = not args.rigid_tendons
     if not args.no_anti_cocontract:
-        cfg.agent.impedance_tau_act = 0.025
+        # Muscle activation/deactivation (10/40 ms) and 2000 Hz compliant tendons already provide
+        # physiological lag; keep activation-aware allocation without double-filtering impedance commands.
+        cfg.agent.impedance_tau_act = 0.0
         cfg.agent.impedance_act_aware = True
         cfg.env.rewards["muscle_effort"].weight = 2.0
     prior_motion = prior_env["commands"]["motion"]
