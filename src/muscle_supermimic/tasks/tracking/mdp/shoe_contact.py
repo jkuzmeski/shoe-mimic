@@ -913,6 +913,156 @@ class ShoeContact:
             return tuple(x.squeeze(0) for x in out)
         return out + ((self.mat_props,) if include_material else ())
 
+    @torch.no_grad()
+    def init_mtp_angles(self, foot_pos: torch.Tensor, foot_rot: torch.Tensor) -> torch.Tensor:
+        """Precompute ground-conforming passive MTP reset angles ``(num_shoes, T, 2)`` in ``[min_angle, toe_rest]``.
+
+        For each ``(shoe, frame, foot)``, returns ``q0 + toe_rest`` when distal toe columns clear the floor,
+        and otherwise the quasi-static equilibrium dorsiflexion angle in ``[min_angle, toe_rest]`` where the
+        passive MTP spring balances the substep-0 Hyperfoam/Maxwell distal-toe contact torque.
+        """
+        from digital_shoe.material import maxwell_coefficients
+        from digital_shoe.runtime import SOLID_MODULUS_PA
+
+        dev = self.touch.device
+        T = int(foot_pos.shape[0])
+        out = torch.zeros((self.num_shoes, T, 2), dtype=torch.float32, device=dev)
+        if T == 0 or not self.has_moving_toes:
+            return out
+
+        solid_pa = float(SOLID_MODULUS_PA)
+        foot_pos = foot_pos.to(device=dev, dtype=torch.float32)
+        foot_rot = foot_rot.to(device=dev, dtype=torch.float32)
+
+        def eval_lut_row(lut_ot: torch.Tensor, lut_gp: torch.Tensor, lut_min: float, inv_step: float,
+                         max_bin: int, angle: float) -> tuple[torch.Tensor, torch.Tensor]:
+            pos = min(max((angle - lut_min) * inv_step, 0.0), float(max_bin))
+            k0 = int(pos)
+            k1 = min(k0 + 1, max_bin)
+            frac = pos - float(k0)
+            both = lut_ot[k0] & lut_ot[k1]
+            k_near = k0 if frac < 0.5 else k1
+            ot_row = torch.where(both, True, lut_ot[k_near])
+            gp_row = torch.where(both, (1.0 - frac) * lut_gp[k0] + frac * lut_gp[k1], lut_gp[k_near])
+            return ot_row, gp_row
+
+        for s_idx, g in enumerate(self._groups):
+            for side_i, ((_, bed, _, _), toe) in enumerate(zip(g.feet, g.moving_toes, strict=True)):
+                if toe is None:
+                    continue
+                q0 = float(toe.surface.q0)
+                min_ang = float(toe.surface.min_angle)
+                max_ang = float(toe.surface.max_angle)
+                rest_ang = float(np.clip(toe.surface.springref, min_ang, max_ang))
+                if rest_ang <= min_ang + 1.0e-7:
+                    out[s_idx, :, side_i] = q0 + rest_ang
+                    continue
+
+                lut_ot = wp.to_torch(toe.lut_on_toe)
+                lut_gp = wp.to_torch(toe.lut_gap)
+                n_bins = toe.lut_max_bin + 1
+                lut_ang = torch.linspace(
+                    toe.lut_min, toe.lut_min + toe.lut_max_bin / toe.lut_inv_step, n_bins, device=dev,
+                )
+                inner = ((lut_ang > min_ang + 1.0e-6) & (lut_ang < rest_ang - 1.0e-6)).nonzero(as_tuple=False).squeeze(-1)
+                ot_lo, gp_lo = eval_lut_row(lut_ot, lut_gp, toe.lut_min, toe.lut_inv_step, toe.lut_max_bin, min_ang)
+                ot_hi, gp_hi = eval_lut_row(lut_ot, lut_gp, toe.lut_min, toe.lut_inv_step, toe.lut_max_bin, rest_ang)
+                ang_v = torch.cat((
+                    torch.tensor([min_ang], dtype=torch.float32, device=dev),
+                    lut_ang[inner],
+                    torch.tensor([rest_ang], dtype=torch.float32, device=dev),
+                ))
+                ot_all = torch.cat((ot_lo.unsqueeze(0), lut_ot[inner], ot_hi.unsqueeze(0)), dim=0)
+                gp_all = torch.cat((gp_lo.unsqueeze(0), lut_gp[inner], gp_hi.unsqueeze(0)), dim=0)
+
+                arm = wp.to_torch(toe.moment_arm)
+                toe_mask = ot_all.any(dim=0) & (arm < 0.0)
+                if not bool(toe_mask.any()):
+                    out[s_idx, :, side_i] = q0 + rest_ang
+                    continue
+
+                ot = ot_all[:, toe_mask]
+                gp = gp_all[:, toe_mask]
+                arm_t = arm[toe_mask]
+                anc_t = torch.as_tensor(np.asarray(bed.anchor_local, dtype=np.float32).copy(), device=dev)[toe_mask]
+                rl_t = torch.as_tensor(np.asarray(bed.rest_len, dtype=np.float32).copy(), device=dev)[toe_mask]
+                ar_t = torch.as_tensor(
+                    np.broadcast_to(np.asarray(bed.area, dtype=np.float32), (bed.column_count,)).copy(), device=dev,
+                )[toe_mask]
+                p_axis = torch.as_tensor(np.asarray(bed.plantar_axis_local, dtype=np.float32).copy(), device=dev)
+                ground_h = float(bed.config.ground_height_m)
+
+                p0 = bed.bed.params.numpy()[0]
+                s_floor = float(p0["stretch_floor"])
+                onset_s = float(p0["onset_stretch"])
+                onset_p = float(p0["onset_pressure"])
+                g1, a1 = float(p0["g_eq"]), float(p0["alpha"])
+                g2, a2 = float(p0["g_eq2"]), float(p0["alpha2"])
+                beta, om2nu = float(p0["beta"]), float(p0["one_minus_two_poisson"])
+                floor_cap = onset_s > 0.0 and onset_s < s_floor
+                _, ramp = maxwell_coefficients(self.dt, float(p0["tau_s"]))
+                gain = float(p0["overstress"]) * float(ramp)
+                sl_mod, sl_yld = float(p0["slider_modulus"]), float(p0["slider_yield"])
+                k_spr = float(toe.surface.spring)
+                K = int(ang_v.shape[0])
+                n_iter = int(math.ceil(math.log2(max(K, 2)))) + 1
+
+                def eval_tau(clr_b: torch.Tensor, w_b: torch.Tensor, bi: torch.Tensor) -> torch.Tensor:
+                    pen = torch.where(ot[bi], (-clr_b - gp[bi]).clamp(min=0.0), 0.0)
+                    strain = (pen / rl_t[None, :]).clamp(max=10.0)
+                    stretch = (1.0 - strain).clamp(min=s_floor)
+                    if abs(a1) < 1.0e-3:
+                        p = (2.0 * g1 / stretch) * ((-beta * om2nu - 1.0) * torch.log(stretch))
+                    else:
+                        p = (2.0 * g1 / (a1 * stretch)) * (stretch.pow(-a1 * beta * om2nu) - stretch.pow(a1))
+                    if g2 != 0.0:
+                        if abs(a2) < 1.0e-3:
+                            p = p + (2.0 * g2 / stretch) * ((-beta * om2nu - 1.0) * torch.log(stretch))
+                        else:
+                            p = p + (2.0 * g2 / (a2 * stretch)) * (stretch.pow(-a2 * beta * om2nu) - stretch.pow(a2))
+                    if floor_cap:
+                        p = torch.where(strain > (1.0 - s_floor), p + solid_pa * (strain - (1.0 - s_floor)), p)
+                    else:
+                        p = torch.where((1.0 - strain) < onset_s, onset_p + solid_pa * (strain - (1.0 - onset_s)), p)
+                    p = p.clamp(min=0.0) * (1.0 + gain)
+                    if sl_mod > 0.0:
+                        p = p + (sl_mod * strain).clamp(max=sl_yld)
+                    carried = torch.where(pen > 0.0, p * ar_t[None, :] * w_b[:, None], 0.0)
+                    return (carried * arm_t[None, :]).sum(dim=-1) - k_spr * (ang_v[bi] - rest_ang)
+
+                for start in range(0, T, 4096):
+                    end = min(start + 4096, T)
+                    pf = foot_pos[start:end, side_i]
+                    Rf = foot_rot[start:end, side_i]
+                    up_z = (Rf @ p_axis)[:, 2]
+                    can_land = up_z > 0.10
+                    t_up = ((up_z - 0.10) / 0.35).clamp(0.0, 1.0)
+                    w_up = t_up * t_up * (3.0 - 2.0 * t_up)
+                    cos_eff = up_z.clamp(min=0.45)
+                    zc = pf[:, 2:3] + Rf[:, 2, :] @ anc_t.T
+                    clr = torch.where(can_land[:, None], (zc - ground_h) / cos_eff[:, None], 1.0e10)
+
+                    q_chunk = torch.full((end - start,), rest_ang, dtype=torch.float32, device=dev)
+                    top_bi = torch.full((end - start,), K - 1, dtype=torch.long, device=dev)
+                    active = (eval_tau(clr, w_up, top_bi) < 0.0).nonzero(as_tuple=False).squeeze(-1)
+                    if active.numel() > 0:
+                        clr_a, w_a = clr[active], w_up[active]
+                        lo_b = torch.zeros(active.numel(), dtype=torch.long, device=dev)
+                        hi_b = torch.full((active.numel(),), K - 1, dtype=torch.long, device=dev)
+                        for _ in range(n_iter):
+                            mid = (lo_b + hi_b + 1) // 2
+                            go_up = eval_tau(clr_a, w_a, mid) >= 0.0
+                            lo_b = torch.where(go_up, mid, lo_b)
+                            hi_b = torch.where(go_up, hi_b, (mid - 1).clamp(min=0))
+                        t0 = eval_tau(clr_a, w_a, lo_b)
+                        next_b = (lo_b + 1).clamp(max=K - 1)
+                        t1 = eval_tau(clr_a, w_a, next_b)
+                        frac = (t0 / (t0 - t1).clamp(min=1.0e-9)).clamp(0.0, 1.0)
+                        q_interp = ang_v[lo_b] + frac * (ang_v[next_b] - ang_v[lo_b])
+                        q_chunk[active] = torch.where(t0 >= 0.0, q_interp, ang_v[0]).clamp(min_ang, rest_ang)
+                    out[s_idx, start:end, side_i] = q0 + q_chunk
+        return out
+
     def begin_step(self) -> None:
         self.wrench_impulse.zero_()
         if self.has_moving_toes:

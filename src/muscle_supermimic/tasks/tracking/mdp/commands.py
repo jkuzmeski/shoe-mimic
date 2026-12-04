@@ -155,6 +155,10 @@ class MotionCommand(CommandTerm):
             self.env_shoe_id = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
             self._shoe_bin_mask = None
             self.shoe_contact = None
+        self._mtp_indep_idx: torch.Tensor | None = None
+        self._q_mtp_init: torch.Tensor | None = None
+        if self.shoe_contact is not None and self.shoe_contact.has_moving_toes:
+            self._init_passive_mtp_resets(m)
 
         self.compliant_tendons = (
             CompliantTendonPhysics(env.sim, m, decimation=env.cfg.decimation, dt=env.physics_dt)
@@ -338,12 +342,49 @@ class MotionCommand(CommandTerm):
         self.write_reference_state(env_ids, frames)
         self.start_bin[env_ids] = bins
 
+    def _init_passive_mtp_resets(self, model) -> None:
+        """Precompute per-(shoe, frame) ground-conforming passive MTP angles for reset initialization."""
+        side_cols, side_slots = [], []
+        for slot, side in enumerate(("r", "l")):
+            name = f"mtp_angle_{side}"
+            if name in self.info.indep_names and any(g.moving_toes[slot] is not None for g in self.shoe_contact._groups):
+                side_cols.append(self.info.indep_names.index(name))
+                side_slots.append(slot)
+        if not side_cols:
+            return
+        tracked = [self.kin.body_names[i] for i in self.kin.tracked_idx]
+        if "calcn_r" in tracked and "calcn_l" in tracked:
+            r_idx, l_idx = tracked.index("calcn_r"), tracked.index("calcn_l")
+            foot_pos = torch.stack((self.motion.body_p[:, r_idx], self.motion.body_p[:, l_idx]), dim=1)
+            foot_rot = torch.stack((self.motion.body_R[:, r_idx], self.motion.body_R[:, l_idx]), dim=1)
+        else:
+            kin_f = SkeletonKinematics((self.info.root_name, "calcn_r", "calcn_l"), self.device, model)
+            bp, bR = [], []
+            m = self.motion
+            with torch.no_grad():
+                for s in range(0, m.num_frames, 65536):
+                    e = min(s + 65536, m.num_frames)
+                    out = kin_f.forward(m.root_p[s:e], m.root_R[s:e], m.root_v[s:e], m.root_w[s:e], m.q[s:e], m.qd[s:e])
+                    bp.append(out[0][:, 1:3])
+                    bR.append(out[1][:, 1:3])
+            foot_pos, foot_rot = torch.cat(bp), torch.cat(bR)
+        q_mtp = self.shoe_contact.init_mtp_angles(foot_pos, foot_rot)
+        self._mtp_indep_idx = torch.tensor(side_cols, dtype=torch.long, device=self.device)
+        self._q_mtp_init = q_mtp[:, :, side_slots].contiguous()
+
+    def _reset_joint_state(self, q: torch.Tensor, qd: torch.Tensor, shoe_ids: torch.Tensor, frames: torch.Tensor):
+        q = torch.clamp(q, self.kin.q_lo, self.kin.q_hi)
+        if self._q_mtp_init is not None:
+            q_mtp = self._q_mtp_init[shoe_ids, frames]
+            q = q.index_copy(1, self._mtp_indep_idx, q_mtp)
+            qd = qd.index_copy(1, self._mtp_indep_idx, q_mtp.new_zeros(q_mtp.shape))
+        return self.kin.full_joint_state(q, qd)
+
     def write_reference_state(self, env_ids: torch.Tensor, frames: torch.Tensor) -> None:
         if self.shoe_contact is not None:
             self.shoe_contact.reset(env_ids)
         p, R, v, w, q, qd = (x.clone() for x in self.motion.ref_state(frames))
-        q = torch.clamp(q, self.kin.q_lo, self.kin.q_hi)
-        q_full, qd_full = self.kin.full_joint_state(q, qd)
+        q_full, qd_full = self._reset_joint_state(q, qd, self.env_shoe_id[env_ids], frames)
         quat = mat_to_quat(R @ self.kin.R_off.T)
         root = torch.cat((p + self._env.scene.env_origins[env_ids], quat, v, w), -1)
         self.robot.write_root_state_to_sim(root, env_ids=env_ids)
@@ -394,8 +435,7 @@ class MotionCommand(CommandTerm):
         if self.shoe_contact is not None:
             self.shoe_contact.reset(done, masked=True)
         p, R, v, w, q, qd = self.motion.ref_state(frames)
-        q = torch.clamp(q, self.kin.q_lo, self.kin.q_hi)
-        q_full, qd_full = self.kin.full_joint_state(q, qd)
+        q_full, qd_full = self._reset_joint_state(q, qd, self.env_shoe_id, frames)
         quat = mat_to_quat(R @ self.kin.R_off.T)
         idx, d = self.robot.indexing, done.unsqueeze(-1)
         fq, fv, jq, jv = idx.free_joint_q_adr, idx.free_joint_v_adr, idx.joint_q_adr, idx.joint_v_adr
