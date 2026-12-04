@@ -80,7 +80,11 @@ def analyze_rollout(
     has_sim_tendons = sim_v_fiber_all is not None and sim_f_tendon_all is not None and sim_l_m_norm_all is not None
 
     # Build unscaled & scaled specs so anatomical l_opt scales with subject geometry.
-    unscaled_model = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True).spec_fn().compile()
+    unscaled_model = (
+        get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=SubjectScale())
+        .spec_fn()
+        .compile()
+    )
     scaled_model = (
         get_mshuman700_cfg(
             locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=subject_scale

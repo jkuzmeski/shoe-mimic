@@ -122,17 +122,19 @@ def main():
     parser.add_argument("--fr3-calibration", type=Path, default=None)
     parser.add_argument("--dev3-calibration", type=Path, default=None)
     parser.add_argument("--iterations", type=int, default=8000)
-    parser.add_argument("--envs", type=int, default=256)
-    parser.add_argument("--utd", type=float, default=2.0, help="Updates-to-data ratio (higher collects less often)")
-    parser.add_argument("--wm-batches", type=int, default=8, help="World-model gradient steps per iteration")
+    parser.add_argument("--envs", type=int, default=1024)
+    parser.add_argument("--utd", type=float, default=1.0, help="Updates-to-data ratio (higher collects less often)")
+    parser.add_argument("--wm-batches", type=int, default=12, help="World-model gradient steps per iteration")
+    parser.add_argument("--wm-batch", type=int, default=None, help="World-model minibatch size (default: agent.yaml)")
+    parser.add_argument("--pi-batch", type=int, default=None, help="Policy/critic imagination batch size (default: agent.yaml)")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--eval-checkpoint", type=Path)
     parser.add_argument("--resume-checkpoint", type=Path)
     parser.add_argument("--stress-steps", type=int, default=0)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--no-material", action="store_true", help="Disable per-shoe 14D material descriptor ablation")
-    parser.add_argument("--metabolic-weight", type=float, default=5.0, help="Metabolic cost reward weight (0 disables)")
-    parser.add_argument("--metabolic-scale", type=float, default=25.0, help="Metabolic reward exponential scale (W/kg)")
+    parser.add_argument("--metabolic-weight", type=float, default=3.5, help="Metabolic cost reward weight (0 disables)")
+    parser.add_argument("--metabolic-scale", type=float, default=15.0, help="Metabolic reward exponential scale (W/kg)")
     parser.add_argument("--rigid-tendons", action="store_true", help="Disable compliant series-elastic tendon physics")
     parser.add_argument("--no-anti-cocontract", action="store_true", help="Disable activation-smoothing / effort preset")
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
@@ -219,6 +221,10 @@ def main():
     cfg.env.sim.njmax = 64
     cfg.agent.utd = float(args.utd)
     cfg.agent.wm_batches = int(args.wm_batches)
+    if args.wm_batch is not None:
+        cfg.agent.wm_batch = int(args.wm_batch)
+    if args.pi_batch is not None:
+        cfg.agent.pi_batch = int(args.pi_batch)
     cfg.agent.wm_shoe_prior = True
     cfg.agent.wm_shoe_material = not args.no_material
     cfg.agent.wm_contact_residual = True
