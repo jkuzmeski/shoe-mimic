@@ -194,6 +194,20 @@ def _smooth_rms_weight(value: np.ndarray | float, lo: float, hi: float) -> np.nd
     return 1.0 - t * t * (3.0 - 2.0 * t)
 
 
+def _smooth_temporal(values: np.ndarray, radius: int) -> np.ndarray:
+    """Symmetric Hann-window smoothing along axis 0 that preserves constant values (e.g. all-1.0)."""
+    if radius <= 0 or len(values) < 3:
+        return values.copy()
+    r = min(radius, len(values) - 1)
+    k = np.hanning(2 * r + 3)[1:-1]
+    k /= k.sum()
+    padded = np.pad(values, ((r, r),) + ((0, 0),) * (values.ndim - 1), mode="edge")
+    out = np.zeros_like(values, dtype=np.float64)
+    for offset, w in enumerate(k):
+        out += w * padded[offset : offset + len(values)]
+    return out
+
+
 def _cluster_motion_robust(static: np.ndarray, motion: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit proper rotations from the standing marker cluster to each dynamic frame.
 
@@ -205,6 +219,7 @@ def _cluster_motion_robust(static: np.ndarray, motion: np.ndarray) -> tuple[np.n
     motion_ok = np.isfinite(motion).all(axis=-1) & static_ok[None, :]
     if np.any(motion_ok.sum(axis=-1) < 3):
         raise ValueError("Selected frames have fewer than 3 finite markers in a rigid cluster")
+
     def _solve_masked(mask_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if mask_2d.all():
             return _kabsch_batch(static, motion)
@@ -245,38 +260,80 @@ def _cluster_motion_robust(static: np.ndarray, motion: np.ndarray) -> tuple[np.n
 
     weights = motion_ok.astype(np.float64)
     suspect = np.flatnonzero((rms > 0.007) & (motion_ok.sum(axis=-1) >= 4))
-    for fi in suspect:
-        mask = motion_ok[fi]
-        active = np.flatnonzero(mask)
-        e_all = float(rms[fi])
-        e_loo = np.full(len(active), e_all, dtype=np.float64)
-        for j, drop in enumerate(active):
-            sub = mask.copy()
-            sub[drop] = False
-            try:
-                _, e_sub = _kabsch_batch(static[sub], motion[fi : fi + 1, sub])
-            except ValueError:
-                continue
-            e_loo[j] = float(e_sub[0])
-        e_min = float(e_loo.min())
-        if e_min >= 0.012:
-            continue
-        excess = np.sqrt(np.maximum(0.0, e_all * e_all - e_loo * e_loo))
-        drop_prob = (
-            (1.0 - _smooth_rms_weight(excess, 0.007, 0.015))
-            * _smooth_rms_weight(e_loo, 0.006, 0.012)
-            * _smooth_rms_weight(e_loo - e_min, 0.002, 0.006)
-        )
-        if np.any(drop_prob > 1e-6):
-            w_fi = weights[fi].copy()
-            w_fi[active] = 1.0 - drop_prob
-            try:
-                r_w, e_w = _kabsch_batch(static[mask], motion[fi : fi + 1, mask], w_fi[mask][None, :])
-            except ValueError:
-                continue
-            rotations[fi] = r_w[0]
-            rms[fi] = float(e_w[0])
-            weights[fi] = w_fi
+    if len(suspect):
+        # Require temporal rotation agreement (< 45 deg, trace > 1 + 2*cos(45 deg)) against the
+        # nearest trusted neighbor so a 2-marker pair swap on a 4-marker cluster cannot masquerade
+        # as a zero-RMS 180-deg-flipped 3-point triangle.
+        min_trace = 1.0 + 2.0 * np.cos(np.deg2rad(45.0))
+        trusted = rms <= 0.012
+        runs = np.split(suspect, np.flatnonzero(np.diff(suspect) > 1) + 1)
+        for run in runs:
+            a, b = int(run[0]), int(run[-1])
+            if a > 0 and trusted[a - 1]:
+                order_run, ref_rot = run, rotations[a - 1].copy()
+            elif b + 1 < len(motion) and trusted[b + 1]:
+                order_run, ref_rot = run[::-1], rotations[b + 1].copy()
+            else:
+                order_run, ref_rot = run, None
+            for fi in order_run:
+                mask = motion_ok[fi]
+                active = np.flatnonzero(mask)
+                if len(active) == 4 and ref_rot is None:
+                    continue
+                e_all = float(rms[fi])
+                e_loo = np.full(len(active), e_all, dtype=np.float64)
+                for j, drop in enumerate(active):
+                    sub = mask.copy()
+                    sub[drop] = False
+                    try:
+                        r_sub, e_sub = _kabsch_batch(static[sub], motion[fi : fi + 1, sub])
+                    except ValueError:
+                        continue
+                    if ref_rot is not None and float(np.trace(r_sub[0].T @ ref_rot)) < min_trace:
+                        continue
+                    e_loo[j] = float(e_sub[0])
+                e_min = float(e_loo.min())
+                if e_min >= 0.012:
+                    continue
+                excess = np.sqrt(np.maximum(0.0, e_all * e_all - e_loo * e_loo))
+                drop_prob = (
+                    (1.0 - _smooth_rms_weight(excess, 0.007, 0.015))
+                    * _smooth_rms_weight(e_loo, 0.006, 0.012)
+                    * _smooth_rms_weight(e_loo - e_min, 0.002, 0.006)
+                )
+                if np.any(drop_prob > 1e-6):
+                    w_fi = weights[fi].copy()
+                    w_fi[active] = 1.0 - drop_prob
+                    try:
+                        r_w, e_w = _kabsch_batch(static[mask], motion[fi : fi + 1, mask], w_fi[mask][None, :])
+                    except ValueError:
+                        continue
+                    if ref_rot is not None and float(np.trace(r_w[0].T @ ref_rot)) < min_trace:
+                        continue
+                    rotations[fi] = r_w[0]
+                    rms[fi] = float(e_w[0])
+                    weights[fi] = w_fi
+                    if rms[fi] <= 0.012:
+                        ref_rot = rotations[fi].copy()
+                        trusted[fi] = True
+
+        # Temporally smooth downweighted marker weights so an outlier marker re-entering the
+        # cluster cannot tilt the segment in 1-2 frames (preserving exact 0 for dropped/NaN markers).
+        if np.any(weights[motion_ok] < 1.0 - 1e-6):
+            w_smooth = np.minimum(weights, _smooth_temporal(weights, radius=4)) * motion_ok
+            changed = np.flatnonzero(np.any(np.abs(w_smooth - weights) > 1e-4, axis=-1))
+            for fi in changed:
+                mask = motion_ok[fi]
+                w_fi = w_smooth[fi, mask]
+                if np.count_nonzero(w_fi > 1e-3) < 3:
+                    continue
+                try:
+                    r_w, e_w = _kabsch_batch(static[mask], motion[fi : fi + 1, mask], w_fi[None, :])
+                except ValueError:
+                    continue
+                rotations[fi] = r_w[0]
+                rms[fi] = float(e_w[0])
+                weights[fi] = w_smooth[fi]
     return rotations, rms, weights
 
 
@@ -333,7 +390,7 @@ def project_shod(
         previous = np.clip(previous, lo + margin, hi - margin)
     position_weight = np.array([2.0, 2.0, 6.0])
     pelvis_weight = np.array([1.0, 1.0, 1.0]) if subject_scale is not None else np.array([0.45, 0.45, 0.28])
-    angle_weight = 0.018
+    angle_weight = 0.025
     smooth_pelvis = np.array([0.25, 0.25, 0.25])
     smooth_angle = 0.005
     fw_all = np.ones((len(root_pos), 2), dtype=np.float64) if foot_weight is None else np.asarray(foot_weight, dtype=np.float64)
@@ -346,14 +403,24 @@ def project_shod(
         data.qpos[7:] = info.full_joint_pos(x[3:])[0]
         mujoco.mj_kinematics(model, data)
 
+    def _smooth_q_weight(fw: np.ndarray) -> float:
+        # Damp changes in the shod joint correction (q - angles) during degraded-foot ramps so
+        # returning foot constraints cannot snap hip/subtalar DoFs without lagging real swing motion.
+        return float(smooth_angle + 0.80 * (1.0 - float(np.min(fw))))
+
     def residual(
         x: np.ndarray, root: np.ndarray, angles: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray,
-        prev_x: np.ndarray | None, fw: np.ndarray,
+        prev_x: np.ndarray | None, prev_angles: np.ndarray | None, fw: np.ndarray,
     ) -> np.ndarray:
         pose(x, root)
         current_rot = data.xmat[feet].reshape(2, 3, 3)
+        sq = _smooth_q_weight(fw)
         smooth_p = (x[:3] - prev_x[:3]) * smooth_pelvis if prev_x is not None else np.zeros(3)
-        smooth_q = smooth_angle * (x[3:] - prev_x[3:]) if prev_x is not None else np.zeros_like(x[3:])
+        smooth_q = (
+            sq * ((x[3:] - angles) - (prev_x[3:] - prev_angles))
+            if prev_x is not None and prev_angles is not None
+            else np.zeros_like(x[3:])
+        )
         return np.r_[
             ((data.xpos[feet] - target_pos) * position_weight * fw[:, None]).ravel(),
             (0.22 * fw[:, None, None] * (current_rot - target_rot)).ravel(),
@@ -365,7 +432,7 @@ def project_shod(
 
     def jacobian(
         x: np.ndarray, root: np.ndarray, _angles: np.ndarray, _target_pos: np.ndarray, _target_rot: np.ndarray,
-        prev_x: np.ndarray | None, fw: np.ndarray,
+        prev_x: np.ndarray | None, _prev_angles: np.ndarray | None, fw: np.ndarray,
     ) -> np.ndarray:
         pose(x, root)
         mujoco.mj_comPos(model, data)
@@ -387,16 +454,17 @@ def project_shod(
         jac[27:27 + nq, 3:] = angle_weight * basis
         if prev_x is not None:
             jac[27 + nq:30 + nq, :3] = np.diag(smooth_pelvis)
-            jac[30 + nq:, 3:] = smooth_angle * basis
+            jac[30 + nq:, 3:] = _smooth_q_weight(fw) * basis
         return jac
 
     retries = 0
+    prev_ref: np.ndarray | None = None
     for i, (root, quat, angles, target_pos, target_rot, fw) in enumerate(
         zip(root_pos, root_body_quat, reference, foot_pos, foot_rot, fw_all, strict=True)
     ):
         data.qpos[3:7] = quat
         prev_x = previous if i > 0 else None
-        args = (root, angles, target_pos, target_rot, prev_x, fw)
+        args = (root, angles, target_pos, target_rot, prev_x, prev_ref, fw)
         result = least_squares(residual, previous, jac=jacobian, args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=55)
         if result.status == 0:
             retries += 1
@@ -407,6 +475,7 @@ def project_shod(
         if not result.success:
             raise RuntimeError(f"Shod pose fit failed at clip frame {i}: {result.message}")
         previous = result.x
+        prev_ref = angles
         pose(previous, root)
         positions[i] = data.qpos[:3]
         joints[i] = previous[3:]
@@ -656,6 +725,7 @@ def import_clip(
             pred_dir = np.einsum("tij,j->ti", rotations[1 + 3 * side_i + seg_i], sta_dir)
             cos_align = np.sum(pred_dir * meas_dir, axis=-1)
             leg_weights[:, side_i, seg_i] *= _smooth_rms_weight(1.0 - cos_align, 0.25, 0.50)
+    leg_weights = _smooth_temporal(leg_weights, max(1, int(round(0.030 * fps))))
 
     def fit_pose(
         root: np.ndarray,
@@ -703,7 +773,9 @@ def import_clip(
         data.qpos[:3] = root_pos[i]
         # Smoothly downweight corrupted or flipped marker-cluster orientations so fit_pose tracks
         # clean joint-center bone vectors + continuity without binary threshold snaps.
-        fit_pose(root, target, center, seg_weights=leg_weights[i], smooth_weight=0.05 if i > 0 else 0.0, max_nfev=200 if i == 0 else 50)
+        sw = leg_weights[i]
+        smooth_w = (0.05 + 0.35 * (1.0 - float(np.min(sw)))) if i > 0 else 0.0
+        fit_pose(root, target, center, seg_weights=sw, smooth_weight=smooth_w, max_nfev=200 if i == 0 else 50)
         joint_pos[i] = q
         relative = data.xmat[segment_ids].reshape(2, 3, 3, 3).swapaxes(-1, -2) @ target
         segment_error[i] = np.rad2deg(Rotation.from_matrix(relative.reshape(-1, 3, 3)).magnitude()).reshape(2, 3)
@@ -743,10 +815,12 @@ def import_clip(
         foot_pos = np.stack([pos for pos, _ in shoe_targets], axis=1) + (root_pos - lab_pelvis)[:, None]
         # Each standing shoe already defines its own sole datum.
         foot_pos[:, :, 2] += ground_offset
+        # Smoothly ramp degraded foot weights (~100 ms) and cube so re-entry stiffness grows gradually.
+        foot_w = _smooth_temporal(leg_weights[:, :, 2], max(1, int(round(0.050 * fps)))) ** 3
         root_pos, joint_pos, joint_names, quality = project_shod(
             root_pos, Rotation.from_matrix(root_rotation @ rest_body).as_quat(scalar_first=True),
             joint_pos[:, fit], foot_pos, targets[:, :, 2], subject_scale=resolved_scale,
-            foot_weight=leg_weights[:, :, 2],
+            foot_weight=foot_w,
         )
         root_pos[:, 2] += shoe_height_offset
         if zero_slip:

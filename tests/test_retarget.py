@@ -295,6 +295,14 @@ def test_cluster_motion_rejects_transient_and_persistent_single_marker_outliers(
     assert ang_err_p.max() < 1e-4
     assert rms_p.max() < 1e-6
 
+    # Case 4: 2-marker pair swap on a 4-marker cluster must NOT be hidden as a 0-mm 180-deg flip.
+    sta4 = np.array([[0.05, 0.04, 0.0], [-0.05, 0.04, 0.0], [0.00, 0.06, -0.12], [0.04, 0.03, -0.16]])
+    mot4 = np.tile(sta4, (12, 1, 1))
+    mot4[4:7, [0, 1]] = mot4[4:7, [1, 0]]
+    _, rms4 = cluster_motion(sta4, mot4)
+    assert rms4[4:7].min() > 0.020
+    assert rms4[:4].max() < 1e-6 and rms4[7:].max() < 1e-6
+
 
 def test_import_clip_guards_hip_knee_and_heel_against_marker_swaps(tmp_path, monkeypatch):
     """Pelvis-tracked hip, thigh-tracked knee, and outlier-aware heel prevent velocity/floor spikes."""
