@@ -202,3 +202,67 @@ def test_prescribed_replay_clip_qc_rejects_midstance_penetration_spike(tmp_path:
     assert res[ok_path]["passed"]
     assert not res[spike_path]["passed"]
     assert res[spike_path]["max_peak_fz_bw"] > 4.5
+
+
+def test_apply_clip_root_z_shift_is_idempotent(tmp_path: Path):
+    """Applying a 1-DOF motion root_z shift multiple times never double-shifts root_pos[:, 2]."""
+    from scripts.ingest_subject import _apply_clip_root_z_shift
+
+    clip = tmp_path / "clip.npz"
+    rp0 = np.array([[0.0, 0.0, 0.95], [0.1, 0.0, 0.98]], dtype=np.float32)
+    np.savez(clip, root_pos=rp0)
+    _apply_clip_root_z_shift(clip, -0.010)
+    _apply_clip_root_z_shift(clip, -0.010)
+    with np.load(clip) as d:
+        np.testing.assert_allclose(d["root_pos"][:, 2], rp0[:, 2] - 0.010, atol=1e-6)
+        assert float(d["canonical_root_z_shift_m"]) == pytest.approx(-0.010, abs=1e-6)
+    _apply_clip_root_z_shift(clip, -0.004)
+    with np.load(clip) as d:
+        np.testing.assert_allclose(d["root_pos"][:, 2], rp0[:, 2] - 0.004, atol=1e-6)
+
+
+def test_canonical_zero_warp_mounts_are_symmetric_and_scale_invariant():
+    """Canonical FR3 & Dev3 share ONE plantar surface, have zero runtime warp, exact L/R mirror, and 0 cols < -10 mm."""
+    import mujoco
+    from muscle_supermimic.assets.robots import mshuman700
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import SubjectScale
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, scale_shoe_footprint
+    from scripts.ingest_subject import DEFAULT_CANONICAL_MOUNTS, _compute_live_plantar_gaps, _resolve_canonical_mount
+
+    if not DEFAULT_CANONICAL_MOUNTS.is_file():
+        pytest.skip("Canonical mounts manifest not present")
+
+    manifest = json.loads(DEFAULT_CANONICAL_MOUNTS.read_text(encoding="utf-8"))
+    fr3 = _resolve_canonical_mount(manifest["shoes"]["FR3"])
+    dev3 = _resolve_canonical_mount(manifest["shoes"]["Dev3"])
+
+    # Identical shared plantar meshes across all shoe models, zero runtime offset/rotation warp.
+    assert fr3["right_plantar_mesh"] == dev3["right_plantar_mesh"]
+    assert fr3["left_plantar_mesh"] == dev3["left_plantar_mesh"]
+    for m in (fr3, dev3):
+        assert m["right_offset_m"] == [0.0, 0.0, 0.0]
+        assert m["left_offset_m"] == [0.0, 0.0, 0.0]
+        for k in ("right_pitch_deg", "left_pitch_deg", "right_roll_deg", "left_roll_deg", "right_yaw_deg", "left_yaw_deg"):
+            assert m[k] == 0.0
+
+    for sf in (0.92, 1.00, 1.15):
+        model = mshuman700.compiled_model(locomotion=True, subject_scale=SubjectScale(foot_scale=(sf, sf)))
+        neutral = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, neutral)
+        for m in (fr3, dev3):
+            gaps = {}
+            for side, prefix in (("r", "right"), ("l", "left")):
+                shoe = scale_shoe_footprint(load_foot_shoe(m[f"{prefix}_artifact"], side), sf)
+                with np.load(m[f"{prefix}_plantar_mesh"], allow_pickle=False) as pm:
+                    g = _compute_live_plantar_gaps(
+                        model, neutral, shoe, side,
+                        pm["vertices_m"], pm["triangles"], pm["axis_local"],
+                        (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, float(m[f"{prefix}_toe_rest_deg"]),
+                    )
+                valid = g[np.isfinite(g)]
+                assert len(valid) > 500
+                assert int((valid < -0.010).sum()) == 0
+                gaps[prefix] = valid
+            # Exact L/R mirror symmetry!
+            assert len(gaps["right"]) == len(gaps["left"])
+            assert abs(float(np.median(gaps["right"])) - float(np.median(gaps["left"]))) < 1e-4

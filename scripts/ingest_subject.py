@@ -40,6 +40,7 @@ DEFAULT_PUMA_ROOT = Path(
 )
 DEFAULT_V3D_APP = Path(r"C:\Program Files\Visual3D x64\Visual3D.exe")
 DEFAULT_PARVO_ZIP = ROOT / "data" / "PrePost.zip"
+DEFAULT_CANONICAL_MOUNTS = ROOT / "data" / "canonical_shoes" / "canonical_mounts.json"
 DEFAULT_FR3_CAL = ROOT / "logs/fr3-feetfinder-plantar-pilot/auto-plantar-v2/summary.json"
 DEFAULT_DEV3_CAL = ROOT / "logs/dev3-feetfinder-plantar-pilot/auto-plantar-v2/summary.json"
 
@@ -405,7 +406,7 @@ def export_visual3d_trials(
     return trial_dirs
 
 
-def compute_consensus_scale(trial_dirs: list[Path], mass_kg: float, *, scale_feet: bool = False) -> dict:
+def compute_consensus_scale(trial_dirs: list[Path], mass_kg: float, *, scale_feet: bool = True) -> dict:
     """Average SubjectScale across all static trials for robust subject-level anthropometry."""
     scales = [estimate_subject_scale(td) for td in trial_dirs]
     return {
@@ -622,6 +623,84 @@ def _stance_fit_mask(
     return valid & (foot_up_z > 0.75)
 
 
+def _compute_live_plantar_gaps(
+    model,
+    neutral,
+    shoe,
+    side: str,
+    patch_verts: np.ndarray,
+    patch_faces: np.ndarray,
+    axis_local: np.ndarray,
+    offset_m: tuple[float, float, float],
+    pitch_deg: float,
+    roll_deg: float,
+    yaw_deg: float,
+    toe_rest_deg: float,
+) -> np.ndarray:
+    """Compute exact Warp plantar column gaps for a shared canonical plantar mesh and scaled shoe."""
+    import trimesh
+    import warp as wp
+    from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M, TOP_FREE, TOP_PRESSED, _raycast_plantar
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+        _moving_plantar_rays,
+        _ToeSurface,
+        foot_scale_from_model,
+        mounted_anchors,
+    )
+
+    wp.init()
+    s_foot = foot_scale_from_model(model, side)
+    anchors = mounted_anchors(shoe, side, offset_m, pitch_deg, roll_deg, yaw_deg, model=model)
+    rl = shoe.column_bed.rest_length_m.astype(np.float32)
+    n = len(anchors)
+
+    toe_joint = model.joint(f"mtp_angle_{side}").id
+    heel_body = model.body(f"calcn_{side}").id
+    heel_basis = neutral.xmat[heel_body].reshape(3, 3)
+    pivot = (neutral.xanchor[toe_joint] - neutral.xpos[heel_body]) @ heel_basis
+    axis = neutral.xaxis[toe_joint] @ heel_basis
+    up = np.asarray(axis_local, dtype=np.float64)
+    normal = np.cross(axis, up)
+    verts = patch_verts * s_foot if abs(s_foot - 1.0) >= 1e-3 else patch_verts
+    heel_v, heel_f, _ = trimesh.intersections.slice_faces_plane(verts, patch_faces, -normal, pivot)
+    toe_v, toe_f, _ = trimesh.intersections.slice_faces_plane(verts, patch_faces, normal, pivot)
+
+    dev = "cpu"
+    hv32 = np.ascontiguousarray(heel_v, dtype=np.float32)
+    tv32 = np.ascontiguousarray(toe_v, dtype=np.float32)
+    h_mesh = wp.Mesh(points=wp.array(hv32, dtype=wp.vec3, device=dev), indices=wp.array(heel_f.astype(np.int32).ravel(), device=dev))
+    t_mesh = wp.Mesh(points=wp.array(tv32, dtype=wp.vec3, device=dev), indices=wp.array(toe_f.astype(np.int32).ravel(), device=dev))
+    h_ctr = 0.5 * (hv32.max(0) + hv32.min(0))
+    h_rad = float(np.linalg.norm(hv32 - h_ctr, axis=1).max() + 0.001)
+    anc_wp = wp.array(anchors.astype(np.float32), dtype=wp.vec3, device=dev)
+    rl_wp = wp.array(rl, dtype=wp.float32, device=dev)
+    h_conn = wp.empty(n, dtype=wp.int32, device=dev)
+    h_gap = wp.empty(n, dtype=wp.float32, device=dev)
+    wp.launch(_raycast_plantar, n, inputs=[h_mesh.id, wp.vec3(*h_ctr), h_rad, wp.vec3(*up), anc_wp, rl_wp], outputs=[h_conn, h_gap], device=dev)
+
+    t_ctr = 0.5 * (tv32.max(0) + tv32.min(0))
+    t_rad = float(np.linalg.norm(tv32 - t_ctr, axis=1).max() + 0.001)
+    mtp = _ToeSurface()
+    mtp.mesh = t_mesh.id
+    mtp.center = wp.vec3(*t_ctr)
+    mtp.radius = t_rad
+    mtp.pivot = wp.vec3(*pivot)
+    mtp.axis = wp.vec3(*axis)
+    mtp.qadr = 0
+    mtp.q0 = 0.0
+    mtp.cutoff = float(PLANTAR_RAY_MAX_GAP_M)
+    mtp.free = int(TOP_FREE)
+    mtp.pressed = int(TOP_PRESSED)
+
+    q_arr = wp.array(np.array([[np.deg2rad(toe_rest_deg)]], dtype=np.float32), dtype=wp.float32, device=dev)
+    env_wp = wp.array(np.array([0], dtype=np.int32), dtype=wp.int32, device=dev)
+    c_out = wp.empty(n, dtype=wp.int32, device=dev)
+    g_out = wp.empty(n, dtype=wp.float32, device=dev)
+    ot_out = wp.empty(n, dtype=wp.bool, device=dev)
+    wp.launch(_moving_plantar_rays, (1, n), inputs=[env_wp, mtp, q_arr, wp.vec3(*up), n, anc_wp, rl_wp, h_conn, h_gap], outputs=[c_out, g_out, ot_out], device=dev)
+    return np.where(c_out.numpy() == int(TOP_PRESSED), g_out.numpy(), np.nan).astype(np.float64)
+
+
 def _prepare_side_contact_model(
     model,
     neutral,
@@ -657,12 +736,25 @@ def _prepare_side_contact_model(
     tilted = False
     if plantar_path and Path(plantar_path).is_file():
         with np.load(plantar_path, allow_pickle=False) as pm:
-            ng = np.asarray(pm["neutral_gap_m"], dtype=np.float64)
+            p_axis_base = np.asarray(pm["axis_local"], dtype=np.float64)
+            if "neutral_gap_m" in pm.files:
+                ng = np.asarray(pm["neutral_gap_m"], dtype=np.float64)
+            else:
+                ng = _compute_live_plantar_gaps(
+                    model, neutral, shoe, side,
+                    np.asarray(pm["vertices_m"], dtype=np.float32),
+                    np.asarray(pm["triangles"], dtype=np.int32),
+                    p_axis_base,
+                    tuple(float(v) for v in base_mount.get(f"{prefix}_offset_m", (0.0, 0.0, 0.0))),
+                    float(base_mount.get(f"{prefix}_pitch_deg", 0.0)),
+                    float(base_mount.get(f"{prefix}_roll_deg", 0.0)),
+                    float(base_mount.get(f"{prefix}_yaw_deg", 0.0)),
+                    float(base_mount.get(f"{prefix}_toe_rest_deg", 0.0)),
+                )
             # Match ColumnBed's PLANTAR_RAY_MAX_GAP_M (0.015 m) and signed top_bound = -top_gap.
             active = np.isfinite(ng) & (ng >= -0.02) & (ng <= 0.015)
             gap0 = np.where(active, ng, 0.0)
             area = np.where(active, area, 0.0)
-            p_axis_base = np.asarray(pm["axis_local"], dtype=np.float64)
             tilted = True
     else:
         area = np.where(bed.top_bonded, area, 0.0)
@@ -1189,6 +1281,175 @@ def calibrate_subject_shoe_mounts(
     return summary
 
 
+def _resolve_canonical_mount(canonical_shoe: dict) -> dict:
+    """Resolve relative paths in canonical_mounts.json into a complete, zero-warp shoe_mount dict."""
+    mount = {}
+    for k, v in canonical_shoe.items():
+        if k in ("right_artifact", "left_artifact", "right_plantar_mesh", "left_plantar_mesh"):
+            p = Path(v)
+            mount[k] = str((p if p.is_absolute() else ROOT / p).resolve())
+        elif k in (
+            "right_offset_m", "left_offset_m",
+            "right_pitch_deg", "left_pitch_deg",
+            "right_roll_deg", "left_roll_deg",
+            "right_yaw_deg", "left_yaw_deg",
+            "right_mass_kg", "left_mass_kg",
+            "right_toe_rest_deg", "left_toe_rest_deg",
+            "friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s",
+        ):
+            mount[k] = v
+    return mount
+
+
+def _apply_clip_root_z_shift(clip_path: Path, target_shift_m: float) -> None:
+    """Idempotently set a calibrated clip's constant canonical_root_z_shift_m on root_pos[:, 2]."""
+    with np.load(clip_path, allow_pickle=True) as data:
+        payload = {k: data[k].copy() for k in data.files}
+    prev_shift = float(payload.get("canonical_root_z_shift_m", 0.0))
+    delta = float(target_shift_m) - prev_shift
+    if abs(delta) < 1e-7 and "canonical_root_z_shift_m" in payload:
+        return
+    rp = payload["root_pos"].astype(np.float64, copy=True)
+    rp[:, 2] += delta
+    payload["root_pos"] = rp.astype(payload["root_pos"].dtype)
+    payload["canonical_root_z_shift_m"] = np.asarray(float(target_shift_m), dtype=np.float32)
+    tmp_path = clip_path.with_suffix(".tmp.npz")
+    np.savez_compressed(tmp_path, **payload)
+    tmp_path.replace(clip_path)
+
+
+def align_canonical_shoe_motion(
+    scale_dict: dict,
+    canonical_shoe: dict,
+    shoe_name: str,
+    train_clips: list[Path],
+    all_clips: list[Path],
+    out_summary: Path,
+    *,
+    max_fit_clips: int = 4,
+) -> dict:
+    """Keep the physical shoe mount 100% canonical (zero-warp) and align ONLY a 1-DOF constant motion root_z datum."""
+    import mujoco
+    from scipy.optimize import minimize_scalar
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+        foot_scale_from_model,
+        load_foot_shoe,
+        scale_shoe_footprint,
+    )
+
+    t0 = time.perf_counter()
+    mount = _resolve_canonical_mount(canonical_shoe)
+    model = mshuman700.compiled_model(locomotion=True, subject_scale=scale_dict)
+    neutral = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, neutral)
+
+    # Group clips by trial (e.g. FR3_1, FR3_2): each trial has its own Visual3D static calibration & floor datum.
+    trial_groups: dict[str, list[Path]] = {}
+    for cp in all_clips:
+        trial_groups.setdefault(cp.stem, []).append(cp)
+
+    side_models = []
+    for side, prefix in (("r", "right"), ("l", "left")):
+        s_foot = foot_scale_from_model(model, side)
+        shoe = scale_shoe_footprint(load_foot_shoe(mount[f"{prefix}_artifact"], side), s_foot)
+        cm = _prepare_side_contact_model(model, neutral, shoe, side, mount[f"{prefix}_plantar_mesh"], mount, prefix)
+        side_models.append((prefix, cm))
+
+    train_set = {p.resolve() for p in train_clips}
+    trial_shifts: dict[str, float] = {}
+    used_fit_clips: list[Path] = []
+    all_before: dict[str, list[np.ndarray]] = {"right": [], "left": []}
+    all_after: dict[str, list[np.ndarray]] = {"right": [], "left": []}
+    all_ref: dict[str, list[np.ndarray]] = {"right": [], "left": []}
+
+    for trial_name, trial_all in sorted(trial_groups.items()):
+        trial_train = [p for p in trial_all if p.resolve() in train_set] or trial_all
+        fit_clips = _select_calibration_clips(trial_train, max_clips=max(2, max_fit_clips // max(len(trial_groups), 1)))
+        used_fit_clips.extend(fit_clips)
+        for cp in fit_clips:
+            _apply_clip_root_z_shift(cp, 0.0)
+        kin = _foot_kinematics_from_clips(model, fit_clips, stride=2)
+        side_fit_data = []
+        for s_idx, (prefix, cm) in enumerate(side_models):
+            pf, rf, ref_fz, valid = kin["pf"][:, s_idx], kin["rf"][:, s_idx], kin["fz"][:, s_idx], kin["fz_valid"][:, s_idx]
+            foot_up_z = (rf @ cm["p_axis_base"])[:, 2] if cm["tilted"] else rf[:, 2, 2]
+            fm = _stance_fit_mask(rf, ref_fz, valid, foot_up_z)
+            if fm.sum() >= 5:
+                side_fit_data.append((prefix, cm, pf[fm], rf[fm], ref_fz[fm]))
+
+        if side_fit_data:
+            def _obj_joint(dz_m: float) -> float:
+                errs = []
+                for _, cm, p, r, fz_ref in side_fit_data:
+                    ps = p.copy()
+                    ps[:, 2] += dz_m
+                    fzp, _ = _eval_side_mount(cm, ps, r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                    errs.append((fzp - fz_ref) ** 2)
+                return float(np.sqrt(np.mean(np.concatenate(errs))))
+
+            res_z = minimize_scalar(_obj_joint, bounds=(-0.020, 0.010), method="bounded")
+            dz_trial = float(res_z.x)
+        else:
+            dz_trial = 0.0
+        trial_shifts[trial_name] = round(dz_trial, 6)
+        for cp in trial_all:
+            _apply_clip_root_z_shift(cp, dz_trial)
+        for prefix, cm, p, r, fz_ref in side_fit_data:
+            fz_b, _ = _eval_side_mount(cm, p, r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            ps = p.copy()
+            ps[:, 2] += dz_trial
+            fz_a, _ = _eval_side_mount(cm, ps, r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            all_before[prefix].append(fz_b)
+            all_after[prefix].append(fz_a)
+            all_ref[prefix].append(fz_ref)
+
+    root_z_shift_m = float(np.mean(list(trial_shifts.values()))) if trial_shifts else 0.0
+    fit_clips = used_fit_clips
+    metrics = {}
+    for prefix, cm in side_models:
+        if not all_ref[prefix]:
+            continue
+        fz_before = np.concatenate(all_before[prefix])
+        fz_after = np.concatenate(all_after[prefix])
+        fz_ref = np.concatenate(all_ref[prefix])
+        gap_mm = cm["gap0"] * 1e3
+        metrics[prefix] = {
+            "fz_rmse_before_n": round(float(np.sqrt(np.mean((fz_before - fz_ref) ** 2))), 2),
+            "fz_rmse_after_n": round(float(np.sqrt(np.mean((fz_after - fz_ref) ** 2))), 2),
+            "offset_m": [0.0, 0.0, 0.0],
+            "pitch_deg": 0.0,
+            "toe_rest_deg": float(mount[f"{prefix}_toe_rest_deg"]),
+            "min_gap_mm": round(float(gap_mm.min()), 2),
+            "cols_below_neg10mm": int((gap_mm < -10.0).sum()),
+            "n_fit_frames": int(len(fz_ref)),
+        }
+
+    elapsed = time.perf_counter() - t0
+    summary = {
+        "attachment_mode": "canonical_zero_warp",
+        "subject_scale": scale_dict,
+        "shoe_name": shoe_name,
+        "motion_root_z_shift_m": round(root_z_shift_m, 6),
+        "motion_root_z_shift_by_trial_m": trial_shifts,
+        "fit_clips": [str(p.resolve()) for p in fit_clips],
+        "shoe_mount": mount,
+        "prescribed_replay_metrics": metrics,
+        "elapsed_s": round(elapsed, 2),
+    }
+    out_summary.parent.mkdir(parents=True, exist_ok=True)
+    out_summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    r_m = metrics.get("right", {})
+    l_m = metrics.get("left", {})
+    print(
+        f"[Canonical {shoe_name}] {elapsed:.2f}s | mount=ZERO-WARP (toe={mount['right_toe_rest_deg']:+.2f}°) | "
+        f"motion root_z={root_z_shift_m*1e3:+.2f}mm | "
+        f"R: {r_m.get('fz_rmse_before_n')}->{r_m.get('fz_rmse_after_n')} N (<-10mm={r_m.get('cols_below_neg10mm')}) | "
+        f"L: {l_m.get('fz_rmse_before_n')}->{l_m.get('fz_rmse_after_n')} N (<-10mm={l_m.get('cols_below_neg10mm')})",
+        flush=True,
+    )
+    return summary
+
+
 def _prescribed_replay_clip_qc(
     scale_dict: dict,
     cal_summary: dict,
@@ -1373,6 +1634,10 @@ def main() -> None:
     parser.add_argument("--puma-root", type=Path, default=DEFAULT_PUMA_ROOT)
     parser.add_argument("--parvo-zip", type=Path, default=DEFAULT_PARVO_ZIP)
     parser.add_argument("--v3d-app", type=Path, default=DEFAULT_V3D_APP)
+    parser.add_argument("--canonical-mounts", type=Path, default=DEFAULT_CANONICAL_MOUNTS,
+                        help="Canonical zero-warp shoe manifest (ONE plantar surface + fixed FR3/Dev3 mounts)")
+    parser.add_argument("--legacy-warp-mounts", action="store_true",
+                        help="Use legacy per-subject (dz, pitch) shoe-mount warping instead of canonical mounts")
     parser.add_argument("--fr3-calibration", type=Path, default=DEFAULT_FR3_CAL)
     parser.add_argument("--dev3-calibration", type=Path, default=DEFAULT_DEV3_CAL)
     parser.add_argument("--trials", type=int, nargs="+", default=[1, 2], help="Trial numbers to ingest (default: 1 2)")
@@ -1381,13 +1646,17 @@ def main() -> None:
     parser.add_argument("--max-foot-rms-mm", type=float, default=10.0, help="Reject clips with foot cluster median RMS above this [mm]")
     parser.add_argument("--max-root-vel-mps", type=float, default=12.0, help="Reject clips with single-frame root speed above this [m/s]")
     parser.add_argument("--max-joint-vel-dps", type=float, default=2500.0, help="Reject clips with single-frame joint speed above this [deg/s]")
-    parser.add_argument("--max-fz-rmse-n", type=float, default=350.0, help="Reject clips with post-cal midstance prescribed-replay Fz RMSE above this [N]")
-    parser.add_argument("--max-peak-fz-bw", type=float, default=4.5, help="Reject clips with post-cal midstance peak Fz above this multiple of body weight")
+    parser.add_argument("--max-fz-rmse-n", type=float, default=None, help="Reject clips with post-align midstance prescribed-replay Fz RMSE above this [N]")
+    parser.add_argument("--max-peak-fz-bw", type=float, default=None, help="Reject clips with post-align midstance peak Fz above this multiple of body weight")
     parser.add_argument("--force-export", action="store_true", help="Re-run Visual3D export even if files exist")
     parser.add_argument("--force-retarget", action="store_true", help="Re-run retargeting and GRF attachment")
-    parser.add_argument("--force-calibrate", action="store_true", help="Re-run per-subject shoe mount calibration")
-    parser.add_argument("--skip-calibrate", action="store_true", help="Skip per-subject shoe mount calibration")
+    parser.add_argument("--force-calibrate", action="store_true", help="Re-run motion datum alignment / shoe calibration")
+    parser.add_argument("--skip-calibrate", action="store_true", help="Skip motion datum alignment / shoe calibration")
     args = parser.parse_args()
+    use_canonical = not args.legacy_warp_mounts
+    max_fz_rmse_n = float(args.max_fz_rmse_n) if args.max_fz_rmse_n is not None else (900.0 if use_canonical else 350.0)
+    max_peak_fz_bw = float(args.max_peak_fz_bw) if args.max_peak_fz_bw is not None else (6.5 if use_canonical else 4.5)
+    canonical_manifest = json.loads(args.canonical_mounts.read_text(encoding="utf-8")) if use_canonical else None
 
     subject = args.subject.upper()
     out = args.out.resolve()
@@ -1418,10 +1687,19 @@ def main() -> None:
     print(f"[Scale] {scale_dict}", flush=True)
 
     # 4. Shod retargeting + full-contact GRF attachment (parallelized across clips)
-    shoe_artifacts = {
-        "FR3": _shoe_artifacts_from_cal(args.fr3_calibration),
-        "Dev3": _shoe_artifacts_from_cal(args.dev3_calibration),
-    }
+    if use_canonical:
+        shoe_artifacts = {
+            name: (
+                Path(_resolve_canonical_mount(canonical_manifest["shoes"][name])["right_artifact"]),
+                Path(_resolve_canonical_mount(canonical_manifest["shoes"][name])["left_artifact"]),
+            )
+            for name in ("FR3", "Dev3")
+        }
+    else:
+        shoe_artifacts = {
+            "FR3": _shoe_artifacts_from_cal(args.fr3_calibration),
+            "Dev3": _shoe_artifacts_from_cal(args.dev3_calibration),
+        }
     clip_tasks: list[dict] = []
     for tr, tdir in zip(trials, trial_dirs):
         manifest = json.loads((tdir / "visual3d_manifest.json").read_text(encoding="utf-8"))
@@ -1493,7 +1771,7 @@ def main() -> None:
         flush=True,
     )
 
-    # 5. Fast per-subject shoe-mount calibration + post-calibration prescribed-replay QC
+    # 5. Canonical zero-warp shoe attachment + 1-DOF motion root_z alignment (or legacy warped calibration) + replay QC
     shoe_cal_paths: dict[str, str] = {}
     shoe_cal_metrics: dict[str, dict] = {}
     qc_by_rel = {row["clip"]: row for row in qc_summary}
@@ -1506,35 +1784,56 @@ def main() -> None:
             if not shoe_train:
                 continue
             cal_out = cal_dir / f"{shoe_name}_summary.json"
-            if args.force_calibrate or not cal_out.is_file():
-                cal_summary = calibrate_subject_shoe_mounts(
-                    scale_dict, base_cal, shoe_name, shoe_train, cal_out
+            existing = json.loads(cal_out.read_text(encoding="utf-8")) if cal_out.is_file() else None
+            if use_canonical:
+                canon_shoe = canonical_manifest["shoes"][shoe_name]
+                needs_align = (
+                    args.force_calibrate
+                    or args.force_retarget
+                    or existing is None
+                    or existing.get("attachment_mode") != "canonical_zero_warp"
                 )
+                if needs_align:
+                    cal_summary = align_canonical_shoe_motion(
+                        scale_dict, canon_shoe, shoe_name, shoe_train, shoe_train + shoe_held, cal_out
+                    )
+                else:
+                    cal_summary = existing
             else:
-                cal_summary = json.loads(cal_out.read_text(encoding="utf-8"))
+                if args.force_calibrate or existing is None:
+                    cal_summary = calibrate_subject_shoe_mounts(
+                        scale_dict, base_cal, shoe_name, shoe_train, cal_out
+                    )
+                else:
+                    cal_summary = existing
 
             replay_qc = _prescribed_replay_clip_qc(
                 scale_dict,
                 cal_summary,
                 shoe_train + shoe_held,
-                max_fz_rmse_n=args.max_fz_rmse_n,
-                max_peak_fz_bw=args.max_peak_fz_bw,
+                max_fz_rmse_n=max_fz_rmse_n,
+                max_peak_fz_bw=max_peak_fz_bw,
             )
             bad_clips = {p for p, r in replay_qc.items() if not r["passed"]}
-            # If any calibration fit clip failed replay QC and enough clean clips remain, recalibrate without them.
+            # If any calibration fit clip failed replay QC and enough clean clips remain, re-align without them.
             fit_set = {Path(p).resolve() for p in cal_summary.get("fit_clips", [])}
             clean_train = [p for p in shoe_train if p not in bad_clips]
             if bad_clips and any(p.resolve() in fit_set for p in bad_clips) and len(clean_train) >= 2:
-                print(f"[Calibrate {shoe_name}] Recalibrating after excluding {len(bad_clips)} spike clip(s)...", flush=True)
-                cal_summary = calibrate_subject_shoe_mounts(
-                    scale_dict, base_cal, shoe_name, clean_train, cal_out
-                )
+                print(f"[Calibrate {shoe_name}] Re-aligning after excluding {len(bad_clips)} spike clip(s)...", flush=True)
+                if use_canonical:
+                    cal_summary = align_canonical_shoe_motion(
+                        scale_dict, canonical_manifest["shoes"][shoe_name], shoe_name, clean_train, shoe_train + shoe_held, cal_out
+                    )
+                else:
+                    cal_summary = calibrate_subject_shoe_mounts(
+                        scale_dict, base_cal, shoe_name, clean_train, cal_out
+                    )
                 replay_qc = _prescribed_replay_clip_qc(
                     scale_dict,
                     cal_summary,
                     shoe_train + shoe_held,
-                    max_fz_rmse_n=args.max_fz_rmse_n,
-                    max_peak_fz_bw=args.max_peak_fz_bw,
+                    max_fz_rmse_n=max_fz_rmse_n,
+                    max_peak_fz_bw=max_peak_fz_bw,
                 )
                 bad_clips = {p for p, r in replay_qc.items() if not r["passed"]}
 

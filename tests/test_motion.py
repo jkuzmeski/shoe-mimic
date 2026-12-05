@@ -19,7 +19,7 @@ from muscle_supermimic.tasks.tracking.mdp.heads import (
     muscle_effort,
 )
 from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
-from muscle_supermimic.tasks.tracking.mdp.motion import MotionLib, motion_files
+from muscle_supermimic.tasks.tracking.mdp.motion import MotionLib, _flight_mask_from_valid, _kinematic_flight_mask, motion_files
 
 SPLIT = os.path.join(os.path.dirname(__file__), "..", "data", "musclemimic")
 
@@ -166,3 +166,73 @@ def test_step_avg_wide_grf_tail_and_muscle_effort(tmp_path):
     act = torch.tensor([[0.0, 0.0], [0.5, 0.5]])
     eff = muscle_effort(heads, StepCtx((None,) * 6 + (act, None), torch.tensor([0, 1])))
     torch.testing.assert_close(eff, torch.tensor([1.0, float(np.exp(-0.5))]))
+
+
+def test_flight_mask_erosion_and_flight_zero_grf():
+    # 100 Hz (dt=0.01), two stances on right foot: [15..29] and [60..74], 40 ms (4 frames) boundary margin
+    valid = torch.zeros((100, 2), dtype=torch.bool)
+    valid[15:30, 0] = True
+    valid[60:75, 0] = True
+    flight = _flight_mask_from_valid(
+        valid, torch.tensor([0]), torch.tensor([100]), dt=0.01, boundary_margin_s=0.04
+    )
+    # Before first stance: [0..10] (eroded 11..14)
+    assert flight[:11, 0].all() and not flight[11:15, 0].any()
+    # Between stances: [34..55] (eroded 30..33 and 56..59)
+    assert not flight[30:34, 0].any() and flight[34:56, 0].all() and not flight[56:60, 0].any()
+    # After last stance: [79..99] (eroded 75..78)
+    assert not flight[75:79, 0].any() and flight[79:, 0].all()
+    # Left foot has no valid stances -> never marked confirmed flight
+    assert not flight[:, 1].any()
+
+    # Verify flight_zero penalizes mid-swing load on mimic_grf and mimic_grf_xy, and ignores eroded boundary frames
+    grf_z = torch.zeros((100, 2))
+    grf_xy = torch.zeros((100, 2, 2))
+    motion = SimpleNamespace(grf_z_n=grf_z, grf_xy_n=grf_xy, grf_z_valid=valid, grf_z_flight=flight)
+    heads = SimpleNamespace(
+        motion=motion,
+        body_weight_n=700.0,
+        grf_z=lambda ctx, step_avg=False: ctx.cache["grf_xyz"][..., 2],
+        grf_xy=lambda ctx: ctx.cache["grf_xyz"][..., :2],
+    )
+    # Frame 32 (eroded boundary) vs Frame 45 (confirmed mid-swing), right foot scuffing at (100, 50, 700) N
+    scuff = torch.tensor([[[100.0, 50.0, 700.0], [0.0, 0.0, 0.0]]] * 2, requires_grad=True)
+    ctx = StepCtx((None,) * 8, torch.tensor([32, 45]), cache={"grf_xyz": scuff})
+    rz = mimic_grf(heads, ctx, scale_bw=0.5, step_avg=True, flight_zero=True)
+    rxy = mimic_grf_xy(heads, ctx, scale_bw=0.25, flight_zero=True)
+    assert rz[0] == 1.0 and rz[1] < 0.25
+    assert rxy[0] == 1.0 and rxy[1] < 0.9
+    (rz.sum() + rxy.sum()).backward()
+    assert scuff.grad[0].abs().max() == 0.0
+    assert scuff.grad[1, 0, 2] < 0.0 and scuff.grad[1, 0, 0] < 0.0
+
+    # Verify sharp flight_scale_bw strongly penalizes even a light 50 N mid-swing brush
+    light = torch.tensor([[[15.0, 0.0, 50.0], [0.0, 0.0, 0.0]]], requires_grad=True)
+    ctx_l = StepCtx((None,) * 8, torch.tensor([45]), cache={"grf_xyz": light})
+    r_broad = mimic_grf(heads, ctx_l, scale_bw=0.3, wide_bw=1.0, step_avg=True, flight_zero=True)
+    r_sharp = mimic_grf(heads, ctx_l, scale_bw=0.3, wide_bw=1.0, step_avg=True, flight_zero=True, flight_scale_bw=0.04)
+    assert r_broad.item() > 0.95 and r_sharp.item() < 0.65
+
+
+def test_kinematic_flight_mask_rejects_toe_off_and_detects_swing():
+    # 100 frames (100 Hz): stance [0..29], toe-off heel-lift [30..39], swing [40..69], stance [70..99]
+    body_p = torch.zeros((100, 2, 3))
+    body_R = torch.eye(3).view(1, 1, 3, 3).repeat(100, 2, 1, 1)
+    # Right foot (idx 0): stance at z=0.10
+    body_p[:, 0, 2] = 0.10
+    # Toe-off [30..39]: heel rises to 0.22 m while pitched nose-down so forefoot stays at 0.10 m!
+    body_p[30:40, 0, 2] = 0.22
+    body_R[30:40, 0, 2, 0] = -0.12 / 0.18
+    # True swing [40..69]: both heel and forefoot at 0.25 m
+    body_p[40:70, 0, 2] = 0.25
+    # Left foot (idx 1): stays grounded
+    body_p[:, 1, 2] = 0.10
+
+    kf = _kinematic_flight_mask(
+        body_p, body_R, (0, 1), torch.tensor([0]), torch.tensor([100]), dt=0.01,
+        clearance_m=0.045, boundary_margin_s=0.04,
+    )
+    assert not kf[:44, 0].any()  # stance, toe-off, and 4-frame leading edge excluded
+    assert kf[44:66, 0].all()    # confirmed mid-swing detected!
+    assert not kf[66:, 0].any()  # 4-frame trailing edge and stance excluded
+    assert not kf[:, 1].any()

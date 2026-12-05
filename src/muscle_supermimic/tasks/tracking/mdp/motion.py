@@ -206,6 +206,18 @@ class MotionLib:
                 out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
                 bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
             self.body_p, self.body_R, self.body_v, self.body_w = torch.cat(bp), torch.cat(bR), torch.cat(bv), torch.cat(bw)
+        if self.grf_z_flight is not None:
+            tracked_names = [kin.body_names[i] for i in kin.tracked_idx]
+            if "calcn_r" in tracked_names and "calcn_l" in tracked_names:
+                kin_flight = _kinematic_flight_mask(
+                    self.body_p,
+                    self.body_R,
+                    (tracked_names.index("calcn_r"), tracked_names.index("calcn_l")),
+                    self.clip_start,
+                    self.clip_len,
+                    control_dt,
+                )
+                self.grf_z_flight = (self.grf_z_flight | kin_flight) & (~self.grf_z_valid)
         # 1 s bins for return-based reset sampling
         bin_clip, bin_start = [], []
         for c in range(len(lens)):
@@ -238,13 +250,19 @@ class MotionLib:
 def _flight_mask_from_valid(
     valid: torch.Tensor, clip_start: torch.Tensor, clip_len: torch.Tensor, dt: float,
     *, max_gap_s: float = 0.75, edge_swing_s: float = 0.28, boundary_clear_s: float = 0.32,
+    boundary_margin_s: float = 0.04,
 ) -> torch.Tensor:
-    """Boolean per-foot mask of confirmed swing/flight frames (``~valid``) between or flanking valid stances."""
+    """Boolean per-foot mask of confirmed swing/flight frames (``~valid``) between or flanking valid stances.
+
+    Each stance-adjacent edge is eroded by ``boundary_margin_s`` so ±10–20 ms heel-strike/toe-off timing
+    jitter is not over-penalized while mid-swing scuffs remain penalized.
+    """
     v_np = valid.detach().cpu().numpy()
     flight = np.zeros_like(v_np, dtype=bool)
     max_gap = round(max_gap_s / dt)
     edge_n = round(edge_swing_s / dt)
     clear_n = round(boundary_clear_s / dt)
+    margin = max(0, round(boundary_margin_s / dt))
     for cs, cl in zip(clip_start.tolist(), clip_len.tolist(), strict=True):
         for side in (0, 1):
             vc = v_np[cs : cs + cl, side]
@@ -254,13 +272,70 @@ def _flight_mask_from_valid(
             if not len(starts):
                 continue
             a0 = int(starts[0])
-            flight[cs + (0 if a0 < clear_n else max(0, a0 - edge_n)) : cs + a0, side] = True
+            s0 = 0 if a0 < clear_n else max(0, a0 - edge_n)
+            e0 = max(s0, a0 - margin)
+            flight[cs + s0 : cs + e0, side] = True
             for b_prev, a_next in zip(ends[:-1], starts[1:]):
                 if (a_next - b_prev - 1) <= max_gap:
-                    flight[cs + int(b_prev) + 1 : cs + int(a_next), side] = True
+                    s_mid = int(b_prev) + 1 + margin
+                    e_mid = int(a_next) - margin
+                    if s_mid < e_mid:
+                        flight[cs + s_mid : cs + e_mid, side] = True
             b_last = int(ends[-1])
-            flight[cs + b_last + 1 : cs + min(cl, b_last + 1 + edge_n), side] = True
+            s_end = b_last + 1 + margin
+            e_end = min(cl, b_last + 1 + edge_n)
+            if s_end < e_end:
+                flight[cs + s_end : cs + e_end, side] = True
     return torch.from_numpy(flight).to(valid.device)
+
+
+def _kinematic_flight_mask(
+    body_p: torch.Tensor,
+    body_R: torch.Tensor,
+    foot_indices: tuple[int, int],
+    clip_start: torch.Tensor,
+    clip_len: torch.Tensor,
+    dt: float,
+    *,
+    forefoot_x_m: float = 0.18,
+    clearance_m: float = 0.045,
+    boundary_margin_s: float = 0.04,
+) -> torch.Tensor:
+    """Confirmed swing mask from reference foot height ``min(heel_z, forefoot_z)`` above stance floor.
+
+    Covers feet that step off the instrumented treadmill force plate (so ``grf_z_valid`` is sparse/empty)
+    without false positives during heel-strike or push-off.
+    """
+    p_np = body_p.detach().cpu().numpy()
+    R_np = body_R.detach().cpu().numpy()
+    mins = []
+    for idx in foot_indices:
+        hz = p_np[:, idx, 2]
+        fz = hz + forefoot_x_m * R_np[:, idx, 2, 0]
+        mins.append(np.minimum(hz, fz))
+    mz = np.stack(mins, axis=-1)
+    flight = np.zeros(mz.shape, dtype=bool)
+    margin = max(0, round(boundary_margin_s / dt))
+    for cs, cl in zip(clip_start.tolist(), clip_len.tolist(), strict=True):
+        seg = mz[cs : cs + cl]
+        z0 = np.percentile(seg, 10, axis=0)
+        raw = (seg - z0) > clearance_m
+        for side in (0, 1):
+            m_c = raw[:, side]
+            if not m_c.any():
+                continue
+            if margin > 0:
+                e_c = m_c.copy()
+                for k in range(1, margin + 1):
+                    if k < cl:
+                        e_c[:-k] &= m_c[k:]
+                        e_c[k:] &= m_c[:-k]
+                e_c[:margin] = False
+                e_c[max(0, cl - margin) :] = False
+                flight[cs : cs + cl, side] = e_c
+            else:
+                flight[cs : cs + cl, side] = m_c
+    return torch.from_numpy(flight).to(body_p.device)
 
 
 def _gradient(x: torch.Tensor, dt: float) -> torch.Tensor:

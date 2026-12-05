@@ -151,8 +151,13 @@ def _tendon_lengths_sample(model: mujoco.MjModel, q_samples: np.ndarray) -> np.n
     return out
 
 
+# Rajagopal et al. (2016) reference adult body mass for MS-Human-700's 100 lower-limb muscle F_max values
+# (soleus = 6194.8 N, vaslat = 5148.8 N, gasmed = 3115.5 N; bilateral lower-limb muscle mass = 15.33 kg = 20.35% BW).
+RAJAGOPAL_REF_MASS_KG = 75.337
+
+
 def _apply_subject_scale(spec: mujoco.MjSpec, scale: SubjectScale) -> None:
-    """Apply anthropometric segment/mass scaling and rescale muscle ``lengthrange`` bounds."""
+    """Apply anthropometric segment/mass/strength scaling and rescale muscle ``lengthrange`` bounds."""
     orig_model = spec.compile()
     info = ModelInfo(orig_model)
     rng = np.random.default_rng(0)
@@ -243,11 +248,19 @@ def _apply_subject_scale(spec: mujoco.MjSpec, scale: SubjectScale) -> None:
     orig_std = np.maximum(ten_orig.std(axis=0), 1e-6)
     sc_mean = ten_scaled.mean(axis=0)
     sc_std = np.maximum(ten_scaled.std(axis=0), 1e-6)
+    # Scale peak isometric muscle force F_max linearly with subject body mass relative to the 75.337 kg
+    # Rajagopal (2016) reference so strength-to-weight (F_max / BW) and muscle-mass fraction (~20% BW) stay physiological.
+    f_scale = float(scale.mass_kg) / RAJAGOPAL_REF_MASS_KG if scale.mass_kg > 0 else 1.0
     for act in spec.actuators:
         t_id = orig_model.tendon(act.target.split("/")[-1]).id
         ratio = sc_std[t_id] / orig_std[t_id]
         lr = np.asarray(act.lengthrange, dtype=np.float64)
         act.lengthrange = (sc_mean[t_id] + ratio * (lr - orig_mean[t_id])).tolist()
+        if f_scale != 1.0:
+            if act.gainprm[2] > 0:
+                act.gainprm[2] *= f_scale
+            if act.biasprm[2] > 0:
+                act.biasprm[2] *= f_scale
 
 
 def get_spec(

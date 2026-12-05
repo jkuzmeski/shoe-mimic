@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShoeMimic · Physics-First Musculoskeletal Digital Twins for Footwear Economy</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-soft: #64748b;
+      --accent: #0284c7;
+      --accent-soft: #e0f2fe;
+      --orange: #ea580c;
+      --orange-soft: #ffedd5;
+      --green: #059669;
+      --green-soft: #d1fae5;
+      --purple: #7c3aed;
+      --purple-soft: #ede9fe;
+      --cinema-bg: #0b1320;
+      --cinema-card: #111c2e;
+      --cinema-border: #1e324d;
+      --shadow: 0 10px 30px -12px rgba(15, 23, 42, 0.12), 0 2px 6px -1px rgba(15, 23, 42, 0.06);
+      --radius: 16px;
+      --font-sans: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-serif: "Newsreader", "Georgia", "Times New Roman", serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
+    }
+    [data-theme="dark"] {
+      --bg: #070d17;
+      --surface: #0f172a;
+      --surface-alt: #162236;
+      --border: #1e293b;
+      --text: #f1f5f9;
+      --text-muted: #cbd5e1;
+      --text-soft: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --orange: #fb923c;
+      --orange-soft: rgba(251, 146, 60, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --shadow: 0 14px 36px -12px rgba(0, 0, 0, 0.55);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Reading Progress Bar */
+    #progress-bar {
+      position: fixed; top: 0; left: 0; height: 3px; width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--green), var(--orange));
+      z-index: 1000; transition: width 0.08s linear;
+    }
+
+    /* Sticky Frosted Nav */
+    nav.topbar {
+      position: sticky; top: 0; z-index: 900;
+      background: color-mix(in srgb, var(--surface) 84%, transparent);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1180px; margin: 0 auto; padding: 0.72rem 1.5rem;
+      display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 0.55rem;
+      font-weight: 800; font-size: 1.02rem; letter-spacing: -0.02em;
+      color: var(--text); text-decoration: none;
+    }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 99px;
+      background: linear-gradient(135deg, var(--accent), var(--green));
+    }
+    .nav-links {
+      display: flex; flex-wrap: wrap; gap: 0.25rem; align-items: center;
+    }
+    .nav-links a {
+      color: var(--text-muted); text-decoration: none; font-size: 0.84rem; font-weight: 600;
+      padding: 0.35rem 0.65rem; border-radius: 8px; transition: all 0.15s;
+    }
+    .nav-links a:hover { background: var(--surface-alt); color: var(--accent); }
+    .theme-btn {
+      background: var(--surface-alt); border: 1px solid var(--border); color: var(--text);
+      padding: 0.35rem 0.72rem; border-radius: 999px; cursor: pointer;
+      font-size: 0.8rem; font-weight: 600;
+    }
+    .theme-btn:hover { border-color: var(--accent); }
+
+    /* Layout Container */
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 1.5rem; }
+    section { padding: 3.4rem 0; border-bottom: 1px solid var(--border); }
+    section:last-of-type { border-bottom: none; }
+
+    /* Hero Header */
+    .hero { padding: 3.8rem 0 2.6rem; text-align: center; border-bottom: 1px solid var(--border); }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 0.5rem;
+      font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--accent); background: var(--accent-soft);
+      padding: 0.35rem 0.9rem; border-radius: 999px; margin-bottom: 1.25rem;
+    }
+    h1.paper-title {
+      font-family: var(--font-serif);
+      font-size: clamp(2.1rem, 4.1vw, 3.3rem);
+      font-weight: 700; line-height: 1.12; letter-spacing: -0.025em;
+      max-width: 940px; margin: 0 auto 1.05rem;
+    }
+    .paper-subtitle {
+      font-size: 1.08rem; color: var(--text-muted); max-width: 780px; margin: 0 auto 1.45rem;
+    }
+    .authors {
+      font-size: 0.94rem; color: var(--text-soft); margin-bottom: 1.45rem;
+    }
+    .authors strong { color: var(--text); }
+    .pill-row {
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 0.6rem; margin-bottom: 2.2rem;
+    }
+    .pill-btn {
+      display: inline-flex; align-items: center; gap: 0.45rem;
+      padding: 0.55rem 1.05rem; border-radius: 999px; font-size: 0.86rem; font-weight: 600;
+      text-decoration: none; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); transition: all 0.16s;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+    }
+    .pill-btn.primary {
+      background: var(--text); color: var(--bg); border-color: var(--text);
+    }
+    .pill-btn:hover { transform: translateY(-1px); border-color: var(--accent); }
+
+    /* Cinema Showcase Frame */
+    .cinema-box {
+      background: var(--cinema-bg); border: 1px solid var(--cinema-border);
+      border-radius: 20px; padding: 1.15rem; box-shadow: 0 24px 60px -20px rgba(2, 6, 23, 0.55);
+      max-width: 1020px; margin: 0 auto;
+    }
+    .cinema-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 0.75rem; padding: 0.15rem 0.35rem 0.85rem;
+    }
+    .cinema-tabs { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+    .cinema-tab {
+      background: #162338; color: #94a3b8; border: 1px solid #233857;
+      padding: 0.42rem 0.9rem; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
+      cursor: pointer; transition: all 0.16s;
+    }
+    .cinema-tab.active {
+      background: #38bdf8; color: #071221; border-color: #38bdf8;
+    }
+    .cinema-meta { color: #94a3b8; font-size: 0.8rem; font-family: var(--font-mono); }
+    .cinema-img {
+      width: 100%; border-radius: 12px; display: block; cursor: zoom-in;
+      border: 1px solid #1e324d;
+    }
+    .cinema-caption {
+      color: #cbd5e1; font-size: 0.86rem; text-align: left;
+      padding: 0.85rem 0.35rem 0.1rem; line-height: 1.5;
+    }
+
+    /* KPI Ribbon */
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+      gap: 0.85rem; margin-top: 2rem;
+    }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 1.05rem 1.1rem; text-align: left;
+      box-shadow: var(--shadow);
+    }
+    .kpi-val {
+      font-size: 1.52rem; font-weight: 800; letter-spacing: -0.03em; line-height: 1.15;
+      color: var(--text);
+    }
+    .kpi-val.accent { color: var(--accent); }
+    .kpi-val.green { color: var(--green); }
+    .kpi-val.orange { color: var(--orange); }
+    .kpi-label {
+      font-size: 0.77rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--text-soft); margin-top: 0.35rem;
+    }
+    .kpi-sub { font-size: 0.78rem; color: var(--text-muted); margin-top: 0.15rem; }
+
+    /* Section Headings */
+    .sec-tag {
+      font-size: 0.76rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.09em;
+      color: var(--accent); margin-bottom: 0.4rem;
+    }
+    h2 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.65rem, 2.7vw, 2.2rem);
+      font-weight: 700; letter-spacing: -0.02em; margin-bottom: 0.75rem; line-height: 1.2;
+    }
+    .lead { font-size: 1.02rem; color: var(--text-muted); max-width: 820px; margin-bottom: 1.65rem; }
+
+    /* Cards & Grids */
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 1.4rem; box-shadow: var(--shadow);
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1.25rem; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1.1rem; }
+
+    /* Interactive Pipeline */
+    .pipe-steps {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.65rem; margin-bottom: 1.1rem;
+    }
+    .pipe-btn {
+      text-align: left; padding: 0.85rem 0.9rem; border-radius: 12px;
+      background: var(--surface); border: 1.5px solid var(--border);
+      cursor: pointer; transition: all 0.15s; color: var(--text);
+    }
+    .pipe-btn:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .pipe-btn.active {
+      border-color: var(--accent); background: var(--accent-soft);
+      box-shadow: 0 4px 16px -6px rgba(2, 132, 199, 0.35);
+    }
+    .pipe-num {
+      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; color: var(--accent);
+      margin-bottom: 0.2rem;
+    }
+    .pipe-title { font-size: 0.86rem; font-weight: 700; line-height: 1.25; }
+    .pipe-detail {
+      display: grid; grid-template-columns: 1.35fr 1fr; gap: 1.25rem; align-items: start;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 1.4rem 1.5rem; box-shadow: var(--shadow);
+    }
+    @media (max-width: 780px) { .pipe-detail { grid-template-columns: 1fr; } }
+    .pipe-metrics {
+      background: var(--surface-alt); border-radius: 12px; padding: 1rem 1.1rem;
+      font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.65;
+    }
+
+    /* Spec Comparison Bars */
+    .spec-row { margin: 0.7rem 0; }
+    .spec-head {
+      display: flex; justify-content: space-between; font-size: 0.82rem; font-weight: 600;
+      margin-bottom: 0.25rem;
+    }
+    .bar-track { height: 8px; background: var(--surface-alt); border-radius: 99px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 99px; }
+
+    /* Figure Frame */
+    .fig-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 1.1rem; box-shadow: var(--shadow);
+      margin-top: 1.35rem;
+    }
+    .fig-card img {
+      width: 100%; border-radius: 10px; display: block; cursor: zoom-in;
+      background: #ffffff;
+    }
+    .fig-cap {
+      font-size: 0.86rem; color: var(--text-muted); margin-top: 0.85rem; line-height: 1.55;
+    }
+    .fig-cap strong { color: var(--text); }
+
+    /* Interactive Runner Explorer */
+    .runner-pills { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 1.2rem; }
+    .runner-pill {
+      padding: 0.45rem 0.9rem; border-radius: 999px; border: 1.5px solid var(--border);
+      background: var(--surface); color: var(--text); font-weight: 700; font-size: 0.84rem;
+      cursor: pointer; transition: all 0.14s; font-family: var(--font-mono);
+    }
+    .runner-pill:hover { border-color: var(--accent); }
+    .runner-pill.active { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+    .runner-pill.anom { border-style: dashed; }
+    .explorer-grid {
+      display: grid; grid-template-columns: 1.15fr 1.05fr 0.85fr; gap: 1.1rem;
+    }
+    @media (max-width: 960px) { .explorer-grid { grid-template-columns: 1fr; } }
+    .stat-line {
+      display: flex; justify-content: space-between; padding: 0.42rem 0;
+      border-bottom: 1px dashed var(--border); font-size: 0.84rem;
+    }
+    .stat-line:last-child { border-bottom: none; }
+    .stat-k { color: var(--text-soft); }
+    .stat-v { font-family: var(--font-mono); font-weight: 700; }
+
+    /* Interactive Scatter Controls */
+    .ctrl-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 0.75rem; margin-bottom: 1rem;
+    }
+    .ctrl-group { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+    .ctrl-btn {
+      padding: 0.4rem 0.8rem; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface-alt); color: var(--text-muted); font-size: 0.8rem; font-weight: 600;
+      cursor: pointer; transition: all 0.14s;
+    }
+    .ctrl-btn.active { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+    .scatter-wrap {
+      display: grid; grid-template-columns: 1.5fr 1fr; gap: 1.2rem; align-items: center;
+    }
+    @media (max-width: 860px) { .scatter-wrap { grid-template-columns: 1fr; } }
+    #scatter-tooltip {
+      position: fixed; pointer-events: none; opacity: 0; transition: opacity 0.12s;
+      background: #0f172a; color: #f8fafc; padding: 0.65rem 0.85rem; border-radius: 10px;
+      font-size: 0.79rem; line-height: 1.45; box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+      border: 1px solid #334155; z-index: 2000; max-width: 240px;
+    }
+
+    /* Callouts */
+    .callout {
+      border-left: 4px solid var(--accent); background: var(--accent-soft);
+      padding: 1rem 1.2rem; border-radius: 0 12px 12px 0; margin-top: 1.25rem;
+      font-size: 0.9rem;
+    }
+    .callout.warn { border-left-color: var(--orange); background: var(--orange-soft); }
+    .callout.good { border-left-color: var(--green); background: var(--green-soft); }
+
+    /* Data Table */
+    .table-wrap { overflow-x: auto; border-radius: 14px; border: 1px solid var(--border); background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th, td { padding: 0.62rem 0.72rem; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th {
+      background: var(--surface-alt); font-weight: 700; color: var(--text-muted);
+      font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    th:first-child, td:first-child { text-align: left; font-weight: 800; font-family: var(--font-mono); }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: color-mix(in srgb, var(--accent-soft) 45%, transparent); }
+    .badge {
+      display: inline-block; padding: 0.14rem 0.48rem; border-radius: 99px;
+      font-size: 0.73rem; font-weight: 700; font-family: var(--font-mono);
+    }
+    .badge.pos { background: var(--green-soft); color: var(--green); }
+    .badge.neg { background: var(--orange-soft); color: var(--orange); }
+
+    /* BibTeX */
+    .bib-box { position: relative; }
+    pre.bib {
+      background: var(--cinema-bg); color: #e2e8f0; padding: 1.25rem; border-radius: 14px;
+      overflow-x: auto; font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.55;
+      border: 1px solid var(--cinema-border);
+    }
+    .copy-btn {
+      position: absolute; top: 0.75rem; right: 0.75rem;
+      background: #1e293b; color: #f1f5f9; border: 1px solid #334155;
+      padding: 0.35rem 0.75rem; border-radius: 8px; font-size: 0.76rem; font-weight: 600;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--accent); color: #071221; border-color: var(--accent); }
+
+    /* Lightbox Modal */
+    #lightbox {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.88);
+      display: none; align-items: center; justify-content: center; padding: 2rem; z-index: 3000;
+      cursor: zoom-out;
+    }
+    #lightbox.open { display: flex; }
+    #lightbox img { max-width: 96vw; max-height: 92vh; border-radius: 12px; box-shadow: 0 25px 60px rgba(0,0,0,0.7); }
+
+    footer {
+      padding: 2.5rem 0 3.5rem; text-align: center; color: var(--text-soft); font-size: 0.84rem;
+    }
+  </style>
+</head>
+<body>
+  <div id="progress-bar"></div>
+  <div id="scatter-tooltip"></div>
+  <div id="lightbox" onclick="this.classList.remove('open')"><img id="lightbox-img" alt="Zoomed visual" /></div>
+
+  <nav class="topbar">
+    <div class="nav-inner">
+      <a class="brand" href="#top"><span class="brand-dot"></span>ShoeMimic</a>
+      <div class="nav-links">
+        <a href="#pipeline">Pipeline</a>
+        <a href="#shoe">Digital Shoe</a>
+        <a href="#explorer">10-Runner Explorer</a>
+        <a href="#metabolics">Metabolics</a>
+        <a href="#mechanism">Mechanism</a>
+        <a href="#counterfactual">Counterfactual</a>
+        <a href="#audit">Audit</a>
+        <a href="#bibtex">BibTeX</a>
+        <button class="theme-btn" id="theme-toggle" title="Toggle theme">☾ Dark</button>
+      </div>
+    </div>
+  </nav>
+
+  <!-- HERO -->
+  <header class="hero" id="top">
+    <div class="container">
+      <div class="eyebrow">PUMA Fatigue Cohort · n = 10 Runners · 100 Muscles · 2000 Hz Compliant Tendons · 1 Desktop GPU</div>
+      <h1 class="paper-title">ShoeMimic: Physics-First Musculoskeletal Digital Twins for Running Footwear Economy</h1>
+      <p class="paper-subtitle">
+        Coupling a spatially resolved, compression-only 3D Digital Shoe column bed and passive MTP hinge to a subject-scaled 100-muscle human model — trained from scratch in <strong>~30 minutes per runner on a single RTX 4070</strong> and validated against indirect calorimetry.
+      </p>
+      <p class="authors">
+        <strong>Frozen Pipeline Validation Report (<code>v9-clean-8k</code>)</strong> · Commit <code>c66f33a</code> · Strict Compression-Only Contact (Zero Bending Stiffness) · Péronnet &amp; Massicotte Parvo Calorimetry
+      </p>
+      <div class="pill-row">
+        <a class="pill-btn primary" href="#explorer">Explore All 10 Runners</a>
+        <a class="pill-btn" href="#shoe">Watch 3D Shoe Deformation</a>
+        <a class="pill-btn" href="#metabolics">n = 10 Parvo Validation</a>
+        <a class="pill-btn" href="#counterfactual">2×2 Shoe-Swap Proof</a>
+        <a class="pill-btn" href="../shoemimic_reading_list.bib">Reading List (.bib)</a>
+      </div>
+
+      <!-- HERO STUDIO SHOWCASE -->
+      <div class="cinema-box">
+        <div class="cinema-bar">
+          <div class="cinema-tabs">
+            <button class="cinema-tab active" data-gif="assets/runner_coupled_f06.gif" data-meta="F06 · 3.24 m/s · 79.8 kg · Fz RMSE 139 N · Sim +0.15% vs Parvo +0.22%" data-cap="<strong>Heel Striker (F06, FR3):</strong> Trained 100-muscle policy tracking held-out running at 3.24 m/s with live muscle activations (warm grey → crimson), 917 compression-only midsole columns per foot, passive MTP forefoot roll-off, and synchronized simulated vs. force-plate vertical GRF.">Heel Striker · F06 (3.24 m/s)</button>
+            <button class="cinema-tab" data-gif="assets/runner_coupled_f18.gif" data-meta="F18 · 4.13 m/s · 70.3 kg · Strong Responder · Sim +1.33–1.87% vs Parvo +1.97%" data-cap="<strong>Forefoot Striker (F18, FR3):</strong> High-speed 4.13 m/s forefoot strike demonstrating passive MTP dorsiflexion under rapid loading, real-time plantarflexor &amp; quadriceps activation, and zero MTP-stop or contact-reset artifacts.">Forefoot Striker · F18 (4.13 m/s)</button>
+          </div>
+          <span class="cinema-meta" id="hero-meta">F06 · 3.24 m/s · 79.8 kg · Fz RMSE 139 N · Sim +0.15% vs Parvo +0.22%</span>
+        </div>
+        <img id="hero-gif" class="cinema-img" src="assets/runner_coupled_f06.gif" alt="Coupled MS-Human-700 runner and 3D Digital Shoe simulation" onclick="openZoom(this.src)" />
+        <p class="cinema-caption" id="hero-cap">
+          <strong>Heel Striker (F06, FR3):</strong> Trained 100-muscle policy tracking held-out running at 3.24 m/s with live muscle activations (warm grey → crimson), 917 compression-only midsole columns per foot, passive MTP forefoot roll-off, and synchronized simulated vs. force-plate vertical GRF.
+        </p>
+      </div>
+
+      <!-- EXECUTIVE KPI STRIP -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-val green">10 / 10</div>
+          <div class="kpi-label">Correct Shoe Direction</div>
+          <div class="kpi-sub">FR3 cheaper than Dev3 on every runner</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val accent">+1.67% / +1.92%</div>
+          <div class="kpi-label">Held-Out Mean Savings</div>
+          <div class="kpi-sub">Umb+Uch / Bhargava vs <strong>+1.92%</strong> Parvo (ALL: +1.28% / +1.43%)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val accent">r = +0.871</div>
+          <div class="kpi-label">Cross-Subject W/kg</div>
+          <div class="kpi-sub">p = 0.0010 across all 10 subjects (n=9 clean: +0.871)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">+1.39% Mech.</div>
+          <div class="kpi-label">2×2 Zero-Warp Proof</div>
+          <div class="kpi-sub">Pure shoe physics · mount confound r = −0.18 (p = 0.61)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val green">0 / 102,400</div>
+          <div class="kpi-label">Triple-Zero Stress Gate</div>
+          <div class="kpi-sub">0 force-limited · 0 invalid · 0 MTP stops across all 10</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">237 / 264</div>
+          <div class="kpi-label">Clip Survival (89.8%)</div>
+          <div class="kpi-sub">Mean Fz RMSE 275 N (QC 9: 251 N) · 10/10 sign match</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- SECTION 1: INTERACTIVE PIPELINE -->
+  <section id="pipeline">
+    <div class="container">
+      <div class="sec-tag">01 · Method &amp; System Architecture (Figure 1)</div>
+      <h2>From Raw Lab Mocap to a Clean, Subject-Specific Neuromuscular Digital Twin</h2>
+      <p class="lead">
+        Click any stage below to inspect the exact physical formulation, engineering invariants, and quantitative audit gates that eliminated startup force explosions across all 10 subjects.
+      </p>
+
+      <div class="pipe-steps" id="pipe-steps">
+        <button class="pipe-btn active" data-step="0"><div class="pipe-num">STAGE 01</div><div class="pipe-title">Visual3D Cleanup &amp; LOO Kabsch</div></button>
+        <button class="pipe-btn" data-step="1"><div class="pipe-num">STAGE 02</div><div class="pipe-title">Plantar Mesh &amp; Shoe Calibration</div></button>
+        <button class="pipe-btn" data-step="2"><div class="pipe-num">STAGE 03</div><div class="pipe-title">Equilibrium Passive MTP Resets</div></button>
+        <button class="pipe-btn" data-step="3"><div class="pipe-num">STAGE 04</div><div class="pipe-title">2000 Hz Tendons &amp; Column Bed</div></button>
+        <button class="pipe-btn" data-step="4"><div class="pipe-num">STAGE 05</div><div class="pipe-title">World-Model RL (1 GPU · 30 min)</div></button>
+        <button class="pipe-btn" data-step="5"><div class="pipe-num">STAGE 06</div><div class="pipe-title">OpenSim Metabolics &amp; Parvo QC</div></button>
+      </div>
+
+      <div class="pipe-detail" id="pipe-detail"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: STANDALONE DIGITAL SHOE -->
+  <section id="shoe">
+    <div class="container">
+      <div class="sec-tag">02 · Standalone Footwear Physics</div>
+      <h2>Compression-Only 3D Column Bed Deformation (FR3 vs. Dev3)</h2>
+      <p class="lead">
+        Following experimental evidence that cutting the carbon plate in supershoes has minimal effect relative to compliant, resilient midsole foam and rocker geometry (<em>Healey &amp; Hoogkamer, 2022; Hoogkamer et al., 2019</em>), our Digital Shoe intentionally models <strong>zero artificial bending stiffness</strong> — only spatially resolved viscoelastic hyperfoam columns coupled to a passive anatomical MTP hinge.
+      </p>
+
+      <div class="cinema-box">
+        <div class="cinema-bar">
+          <span style="color:#f1f5f9;font-weight:700;font-size:0.92rem;">Isolated Midsole Deformation · Synchronized Right-Foot Stance (F06 · 0.35× Slow Motion)</span>
+          <span class="cinema-meta">917 cols (FR3) vs 944 cols (Dev3) · 5.0 mm grid · 2000 Hz</span>
+        </div>
+        <img class="cinema-img" src="assets/shoe_deformation_standalone.gif" alt="Standalone 3D FR3 vs Dev3 Digital Shoe deformation" onclick="openZoom(this.src)" />
+        <p class="cinema-caption">
+          <strong>Live standalone column-bed dynamics:</strong> Every vertical capsule represents an independent viscoelastic hyperfoam column with Pasternak shear coupling deflecting against the rigid treadmill surface (<code>z = 0</code>), paired with real-time vertical load <code>Fz (N)</code>, peak compression <code>(mm)</code>, passive MTP angle <code>(°)</code>, and the midsole force–deflection hysteresis loop.
+        </p>
+      </div>
+
+      <div class="fig-card" style="margin-top:1.4rem;">
+        <img src="assets/fig_canonical_attachment.png" alt="Zero-Warp Canonical Foot-to-Shoe Plantar Attachment for FR3 and Dev3" onclick="openZoom(this.src)" />
+        <p class="fig-cap">
+          <strong>Zero-Warp Canonical Foot-to-Shoe Attachment (<code>v15-canonical-8k</code>).</strong>
+          ONE shared weight-bearing anatomical plantar surface (<code>heel Z = ball Z = +12.14 mm</code>, natural <code>+11.1 mm</code> medial arch lift, oblique MTP hinge across the 1st–5th metatarsal heads, exact <code>0.0000 mm</code> L/R mirror) paired with rigidly pre-aligned <code>FR3</code> (<code>+3.7 mm</code> drop, <code>-14.0°</code> toe rocker) and <code>Dev3</code> (<code>+5.0 mm</code> drop, <code>-12.25°</code> toe rocker). Runtime mount is <code>offset = [0, 0, 0]</code>, <code>pitch = roll = yaw = 0°</code> across all 10 subjects with <strong>0 columns &lt; −10 mm</strong> across <code>foot_scale ∈ [0.92, 1.15]</code>.
+        </p>
+      </div>
+
+      <div class="grid-2" style="margin-top:1.4rem;">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.8rem;">
+            <h3 style="font-size:1.05rem;color:var(--accent);">FR3 · Fast-R Nitro Elite 3 (Super-Shoe)</h3>
+            <span class="badge pos">173 g · +3.7 mm Drop · -14.0° Rocker</span>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Shear Modulus G₁ (more compliant foam)</span><span>365.0 kPa</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:74%;background:var(--accent);"></div></div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Elastic Resilience (equilibrium fraction)</span><span>0.952</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:95%;background:var(--green);"></div></div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Pasternak Load-Spreading Coupling</span><span>787.8 N/m (5.5×)</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:96%;background:var(--accent);"></div></div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Median Stack / Column Grid</span><span>31.3 mm · 917 cols (559 bonded)</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:82%;background:#64748b;"></div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.8rem;">
+            <h3 style="font-size:1.05rem;color:var(--orange);">Dev3 · Deviate Nitro 3 (Control Trainer)</h3>
+            <span class="badge neg">204 g · +5.0 mm Drop · -12.25° Rocker</span>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Shear Modulus G₁ (stiffer trainer foam)</span><span>451.9 kPa (+24%)</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:92%;background:var(--orange);"></div></div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Elastic Resilience (equilibrium fraction)</span><span>0.947</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:90%;background:var(--orange);"></div></div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Pasternak Load-Spreading Coupling</span><span>142.1 N/m (1.0×)</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:20%;background:var(--orange);"></div></div>
+          </div>
+          <div class="spec-row">
+            <div class="spec-head"><span>Median Stack / Column Grid</span><span>32.1 mm · 944 cols (557 bonded)</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:85%;background:#64748b;"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: INTERACTIVE 10-RUNNER EXPLORER + FIG 2 -->
+  <section id="explorer">
+    <div class="container">
+      <div class="sec-tag">03 · Biomechanical &amp; Contact Fidelity (Figure 2 + Live Explorer)</div>
+      <h2>Interactive 10-Subject Runner Explorer</h2>
+      <p class="lead">
+        Select any participant across the cleared cohort (<code>50.3–87.5 kg</code>, <code>3.24–4.13 m/s</code>) to inspect their stride-averaged simulated vs. treadmill force-plate GRF waveforms, muscle-group metabolic power, and shoe-swap counterfactuals.
+      </p>
+
+      <div class="runner-pills" id="runner-pills"></div>
+
+      <div class="explorer-grid">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:0.5rem;">
+            <h3 style="font-size:0.98rem;">Stance Vertical GRF (Sim vs. Force Plate)</h3>
+            <span id="ex-grf-sub" style="font-size:0.76rem;color:var(--text-soft);font-family:var(--font-mono);"></span>
+          </div>
+          <svg id="ex-grf-svg" viewBox="0 0 420 245" style="width:100%;height:auto;display:block;"></svg>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:0.5rem;">
+            <h3 style="font-size:0.98rem;">Muscle-Group Power (FR3 vs. Dev3)</h3>
+            <span style="font-size:0.76rem;color:var(--text-soft);font-family:var(--font-mono);">Umb+Uch (W/kg)</span>
+          </div>
+          <svg id="ex-mus-svg" viewBox="0 0 400 245" style="width:100%;height:auto;display:block;"></svg>
+        </div>
+
+        <div class="card" id="ex-stats-card"></div>
+      </div>
+
+      <div class="fig-card">
+        <img src="assets/fig2_biomech_grf.png" alt="Figure 2: Biomechanical and GRF contact fidelity across all 10 runners" onclick="openZoom(this.src)" />
+        <p class="fig-cap">
+          <strong>Figure 2 · Biomechanical &amp; Contact Fidelity Across n = 10 Runners (<code>v15-canonical-8k</code>).</strong>
+          (A–B) Stride-averaged vertical GRF waveforms (solid = Digital Shoe simulation, dashed = treadmill force plate, shaded = ±1 SD) capture both double-peak heel-strike (<code>F06</code>) and single-peak forefoot-strike (<code>F16</code>) mechanics with zero per-subject mount warping.
+          (C) Across all 264 clips, <strong>237/264 (89.8%)</strong> survive cleanly with a cohort mean vertical GRF RMSE of <strong>275 N</strong> (<strong>251 N</strong> QC 9 — down <strong>−40 N</strong> from old warped mounts) and median MPJPE of <strong>58.2 mm</strong>.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: METABOLICS VALIDATION -->
+  <section id="metabolics">
+    <div class="container">
+      <div class="sec-tag">04 · Indirect Calorimetry Validation (Figure 3)</div>
+      <h2>How Well Are We Predicting the Shoe Difference (Dev3 vs. FR3)?</h2>
+      <p class="lead">
+        An honest two-tier scorecard separating <strong>cohort-level shoe effect</strong> (already spot-on) from <strong>individual-runner responder ranking</strong> (our primary open gap, with exact root-cause error attribution below).
+      </p>
+
+      <div class="grid-3" style="margin-bottom:1.35rem;">
+        <div class="card" style="border-top:4px solid var(--green);">
+          <div class="kpi-val green">+1.67% / +1.92%</div>
+          <div class="kpi-label">Cohort Shoe Effect · 10/10 Sign Match</div>
+          <p style="font-size:0.84rem;color:var(--text-muted);margin-top:0.4rem;">
+            <strong>10 / 10 subjects</strong> predict <code>FR3</code> cheaper than <code>Dev3</code>. Held-out cohort mean is <code>+1.67%</code> (Umb+Uch) / <code>+1.92%</code> (Bhargava) vs. <code>+1.92%</code> Parvo (<code>MAE = 1.36 pp</code>); ALL-10 mean is <code>+1.28% / +1.43%</code> driven by <strong>+1.39% pure shoe physics</strong>.
+          </p>
+        </div>
+        <div class="card" style="border-top:4px solid var(--orange);">
+          <div class="kpi-val orange">r = +0.780 (p = 0.008)</div>
+          <div class="kpi-label">Forefoot / MTP Responder Discovery</div>
+          <p style="font-size:0.84rem;color:var(--text-muted);margin-top:0.4rem;">
+            Once mount warping was removed, the missing responder axis emerged cleanly: real <code>Parvo Δ</code> tracks <strong>smaller MTP toe bend</strong> (<code>r = +0.780, p = 0.008</code>) and <strong>forefoot striking</strong> (<code>r = −0.561</code>), whereas our foam-only model rewards <strong>heel strikers</strong> (<code>r = +0.417</code>).
+          </p>
+        </div>
+        <div class="card" style="border-top:4px solid var(--accent);">
+          <div class="kpi-val accent">r = −0.18 (p = 0.61)</div>
+          <div class="kpi-label">Mount-Warp Confound Eliminated</div>
+          <p style="font-size:0.84rem;color:var(--text-muted);margin-top:0.4rem;">
+            Replacing per-subject <code>(dz, pitch)</code> mount warping (<code>v14 r = −0.714, p = 0.020</code>) with our zero-warp canonical plantar attachment eliminated the geometric confound completely and cut GRF <code>FzRMSE</code> by <strong>−40 N</strong>.
+          </p>
+        </div>
+      </div>
+
+      <div class="fig-card" style="margin-top:0;margin-bottom:1.35rem;">
+        <img src="assets/fig3b_shoe_diff_scorecard.png" alt="Shoe-difference scorecard: held-out validation, heel vs forefoot striker response, and MTP stiffness discovery" onclick="openZoom(this.src)" />
+        <p class="fig-cap">
+          <strong>Shoe-Difference Prediction Scorecard &amp; Forefoot/MTP Physics Discovery (<code>v15-canonical-8k</code>).</strong>
+          (A) Strict held-out evaluation (<code>n = 8</code> clean Parvo): cohort mean sits right on Parvo (<code>+1.67%</code> Umb+Uch / <code>+1.92%</code> Bhargava vs. <code>+1.92%</code> Parvo; <code>MAE = 1.36 pp</code>).
+          (B) With zero mount warping, pure foam+mass mechanics (<code>Mech%</code>) naturally reward <strong>heel strikers</strong> (<code>HS_Ank &gt; 0°</code>, <code>r = +0.42</code>) who deeply compress the softer <code>39.5 mm</code> <code>FR3</code> heel foam.
+          (C) Real <code>Parvo Δ</code> tracks the opposite axis — runners with stiffer forefoot / smaller MTP bend (<code>r = +0.780, p = 0.008</code>) and forefoot strike (<code>r = −0.561</code>) — directly pinpointing differential forefoot carbon-plate mechanics as the missing responder factor.
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="ctrl-bar">
+          <div class="ctrl-group" id="scatter-modes">
+            <button class="ctrl-btn" data-mode="abs_w">Absolute Power (W/kg)</button>
+            <button class="ctrl-btn active" data-mode="ho_uu">Held-Out Shoe Δ (%)</button>
+            <button class="ctrl-btn" data-mode="all_uu">All-Clips Umb+Uch Δ (%)</button>
+            <button class="ctrl-btn" data-mode="all_bh">All-Clips Bhargava Δ (%)</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.82rem;font-weight:600;color:var(--text-muted);cursor:pointer;">
+            <input type="checkbox" id="excl-f15" checked /> Exclude F15 Bout-1 Parvo anomaly (+14.3%)
+          </label>
+        </div>
+
+        <div class="scatter-wrap">
+          <svg id="scatter-svg" viewBox="0 0 540 340" style="width:100%;height:auto;display:block;"></svg>
+          <div id="scatter-summary" style="background:var(--surface-alt);border-radius:14px;padding:1.15rem 1.25rem;"></div>
+        </div>
+      </div>
+
+      <div class="fig-card">
+        <img src="assets/fig3_metabolics_validation.png" alt="Figure 3: 10-subject metabolic validation against Parvo indirect calorimetry" onclick="openZoom(this.src)" />
+        <p class="fig-cap">
+          <strong>Figure 3 · Metabolic Economy Validation Against Gold-Standard Parvo Calorimetry (Péronnet &amp; Massicotte · <code>v15-canonical-8k</code>).</strong>
+          (A) Cross-subject gross metabolic power tracks experimental calorimetry strongly (<strong>r = +0.871, p = 0.0010</strong> across all 10 subjects; body-mass-scaled <code>F_max</code> + <code>foot_scale</code>).
+          (B) Across all 10 runners, <strong>10/10 subjects</strong> agree on direction (<code>FR3</code> cheaper than <code>Dev3</code>), with held-out cohort mean <strong>+1.67% (Umb+Uch) / +1.92% (Bhargava)</strong> vs. <strong>+1.92%</strong> clean Parvo (ALL-10 mean <code>+1.28% / +1.43%</code>).
+          (C) Bland–Altman agreement places nearly every clean subject within the ±2.4% experimental running-economy reliability band (<em>Saunders et al., 2004</em>).
+        </p>
+      </div>
+
+      <div class="callout warn">
+        <strong>Transparent Parvo Audit — Subject F15 (+14.3% Bout-1 Anomaly):</strong>
+        In <code>F15</code>'s raw PRE calorimetry, Bout 1 (<code>FR3</code>) recorded <code>10.88 W/kg</code> (<code>VO₂ = 31.5 mL/kg/min</code>) — <strong>14.3% lower</strong> than Bout 4 (<code>FR3 = 12.44 W/kg</code>) and Bouts 2–3 (<code>Dev3 = 12.61 / 12.62 W/kg</code>), inflating the raw 4-bout average to <code>+8.13%</code>. Matched Trial-2 Parvo is <code>+1.41%</code> (compared to our simulation's <code>+0.94%</code>), and <code>F15</code>'s POST session was <code>-1.87%</code>. Both full <code>n = 10</code> and Parvo-QC <code>n = 9</code> metrics are reported transparently throughout.
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: MECHANISTIC DECOMPOSITION -->
+  <section id="mechanism">
+    <div class="container">
+      <div class="sec-tag">05 · Mechanistic Physiology (Figure 4)</div>
+      <h2>Muscle-Level &amp; 2000 Hz Compliant-Tendon Energy Decomposition</h2>
+      <p class="lead">
+        Because every rollout resolves 100 individual Hill-type muscles with 2000 Hz series-elastic tendon dynamics, the digital twin decomposes whole-body footwear economy into exact anatomical groups, individual muscles, and Achilles tendon operating regimes.
+      </p>
+
+      <div class="fig-card">
+        <img src="assets/fig4_mechanistic_muscles.png" alt="Figure 4: Muscle-group and compliant-tendon energetic decomposition" onclick="openZoom(this.src)" />
+        <p class="fig-cap">
+          <strong>Figure 4 · Mechanistic Decomposition of FR3 Metabolic Savings Across n = 10 Runners.</strong>
+          (A) Cohort-mean muscle-group expenditure shows distributed energetic relief in <code>FR3</code> across hip extensors/stabilizers (<code>Gluteals +1.6%</code>, <code>Adductors +2.1%</code>, <code>Hamstrings +4.6%</code>) and knee extensors (<code>Quadriceps +1.5%</code>), alongside distal dorsiflexor relief (<code>+2.6%</code>).
+          (B) Individual muscle savings (<code>Dev3 − FR3</code>, mW/kg ± SEM) are led by <code>glmax2/1</code>, <code>vaslat</code>, <code>vasmed</code>, and <code>iliacus</code>, while <code>soleus</code> exhibits runner-specific heterogeneity (large positive savings in forefoot striker <code>F18</code> and strong responder <code>F11</code>, neutral in slower heel strikers).
+          (C) Live 2000 Hz compliant-tendon <code>soleus</code> tendon force (solid) and muscle fiber velocity (dashed) during stance in strong responder <code>F11</code>.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: COUNTERFACTUAL 2x2 -->
+  <section id="counterfactual">
+    <div class="container">
+      <div class="sec-tag">06 · Beyond Tracking: Counterfactual Proof &amp; Next Lever (Figure 5)</div>
+      <h2>2×2 Factorial Shoe-Swap Ablation: Separating Physics from Kinematics</h2>
+      <p class="lead">
+        To answer the core reviewer question — <em>"is the digital shoe doing real mechanical work, or merely echoing kinematic differences in the mocap?"</em> — we evaluated every trained policy under a <strong>full cross-shoe swap</strong> (running <code>Dev3</code> reference clips inside the <code>FR3</code> shoe and <code>FR3</code> clips inside the <code>Dev3</code> shoe across all 244 clips).
+      </p>
+
+      <div class="grid-3">
+        <div class="card">
+          <div class="kpi-val accent">+1.39% <span style="font-size:0.9rem;color:var(--text-soft);">(Pure Physics)</span></div>
+          <div class="kpi-label">Pure Mechanical Shoe Effect</div>
+          <p style="font-size:0.84rem;color:var(--text-muted);margin-top:0.4rem;">
+            Holding reference kinematics identical under our <strong>zero-warp canonical shoe mounts</strong> yields a positive <code>FR3</code> mechanical advantage in <strong>9 / 10 subjects</strong> (mean <code>+1.39% ± 0.90%</code>), with symmetric cross-shoe swaps (e.g., <code>F06</code>: <code>+1.34%</code> vs <code>+0.90%</code>).
+          </p>
+        </div>
+        <div class="card">
+          <div class="kpi-val" style="color:var(--purple);">−0.11% <span style="font-size:0.9rem;color:var(--text-soft);">(Near Zero)</span></div>
+          <div class="kpi-label">Pure Kinematic Adaptation</div>
+          <p style="font-size:0.84rem;color:var(--text-muted);margin-top:0.4rem;">
+            Holding the canonical shoe model fixed and swapping only recorded <code>Dev3</code> vs. <code>FR3</code> gait trajectories averages near zero (<code>−0.11% ± 0.86%</code>), proving the shoe model itself drives virtually 100% of the cohort savings.
+          </p>
+        </div>
+        <div class="card">
+          <div class="kpi-val green">r = −0.18 (p = 0.61)</div>
+          <div class="kpi-label">Zero Mount-Warp Confound</div>
+          <p style="font-size:0.84rem;color:var(--text-muted);margin-top:0.4rem;">
+            Previous per-subject <code>Δdz</code> mount warping drove <code>51%</code> of <code>Mech%</code> variance (<code>v14 r = −0.714, p = 0.020</code>). With canonical mounts (<code>Δdz = 0, Δpitch = 0°</code>), residual 1-DOF floor-datum shift has <strong>zero significant correlation</strong> with <code>Mech%</code>.
+          </p>
+        </div>
+      </div>
+
+      <div class="fig-card">
+        <img src="assets/fig5_counterfactual_2x2.png" alt="Figure 5: 2x2 factorial shoe-swap counterfactual and confound elimination" onclick="openZoom(this.src)" />
+        <p class="fig-cap">
+          <strong>Figure 5 · 2×2 Factorial Shoe-Swap Counterfactual &amp; Confound Elimination (<code>v15-canonical-8k</code>).</strong>
+          (A) Decomposing each subject's total matched CoT difference (dark, <code>+1.28%</code>) into pure mechanical shoe physics (blue, <code>+1.39%</code>) and pure kinematic adaptation (violet, <code>−0.11%</code>) proves the zero-warp compression-only Digital Shoe drives the entire cohort economy benefit.
+          (B) Pure <code>Mech%</code> is now completely decoupled from the 1-DOF motion floor datum shift (<code>r = −0.182, p = 0.615</code> vs. <code>v14</code>'s confounded <code>r = −0.714, p = 0.020</code>).
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 7: PHYSICS AUDIT & FULL DATA TABLE -->
+  <section id="audit">
+    <div class="container">
+      <div class="sec-tag">07 · Physics Verification &amp; Complete Cohort Table</div>
+      <h2>Eliminating Contact &amp; Reset Explosions Across All 10 Subjects</h2>
+      <p class="lead">
+        Before launching the <code>v15-canonical-8k</code> sweep, our zero-warp canonical plantar attachment (ONE shared anatomical foot + pre-aligned <code>FR3</code>/<code>Dev3</code> artifacts + 1-DOF per-trial motion floor datum + body-mass-scaled <code>F_max</code> + <code>foot_scale</code> + 3D CoP force-plate assignment + sharp <code>flight_scale_bw = 0.04</code> anti-scuff reward) passed a 1,024-environment GPU startup stress gate across all 10 runners with <strong>triple zero</strong>.
+      </p>
+
+      <div class="fig-card" style="margin-top:0;">
+        <img src="assets/fig_audit_before_after.png" alt="Before vs After GPU startup stress test across all 10 subjects" onclick="openZoom(this.src)" />
+        <p class="fig-cap">
+          <strong>Startup Audit (1,024 Envs × 10 Steps on RTX 4070 · <code>v15-canonical-8k</code>):</strong>
+          (A) Startup <code>force_limited_steps</code> dropped from <code>323–776</code> to <strong>0 / 102,400</strong> across all 10 subjects.
+          (B) Startup <code>invalid_transitions</code> dropped from <code>5,800</code> total <code>ep0</code> failures to <strong>0 / 102,400</strong> everywhere, alongside <strong>0 / 40</strong> buried plantar columns (<code>&lt; −10 mm</code>) and <strong>0 / 102,400</strong> <code>mtp_stop_steps</code>.
+        </p>
+      </div>
+
+      <h3 style="margin:2rem 0 0.85rem;font-size:1.1rem;">Complete 10-Subject Cohort Summary (<code>v15-canonical-8k</code> · Zero-Warp Canonical Attachment · <code>model_008000.pt</code>)</h3>
+      <div class="table-wrap">
+        <table id="cohort-table">
+          <thead>
+            <tr>
+              <th>Subject</th>
+              <th>Mass</th>
+              <th>Speed</th>
+              <th>Clip Surv</th>
+              <th>MPJPE</th>
+              <th>Fz RMSE</th>
+              <th>flim / inv / mtp</th>
+              <th>Parvo W/kg</th>
+              <th>Sim W/kg</th>
+              <th>Parvo %</th>
+              <th>Sim CoT %</th>
+              <th>Bh CoT %</th>
+              <th>Mech %</th>
+              <th>Kin %</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 8: BIBTEX -->
+  <section id="bibtex">
+    <div class="container">
+      <div class="sec-tag">08 · Citation &amp; Curated Literature</div>
+      <h2>BibTeX &amp; Companion Reading List</h2>
+      <p class="lead">
+        A Zotero-ready 36-paper bibliography spanning footwear biomechanics, exercise physiology, muscle–tendon modeling, metabolic validation, direct collocation, and GPU musculoskeletal RL is saved at <code>docs/shoemimic_reading_list.bib</code>.
+      </p>
+      <div class="bib-box">
+        <button class="copy-btn" id="copy-bib">Copy BibTeX</button>
+        <pre class="bib" id="bib-text">@article{shoemimic2026digitaltwin,
+  title   = {Predicting Running Economy and Footwear Mechanics with Physics-First Musculoskeletal Digital Twins},
+  author  = {Kuzmeski, John and Collaborators},
+  journal = {Working Manuscript — PUMA Fatigue 10-Subject Validation (v15-canonical-8k)},
+  year    = {2026},
+  note    = {100-muscle MS-Human-700 (mass-scaled F_max + foot_scale), 2000 Hz compliant tendons, zero-warp canonical compression-only 3D Digital Shoe, passive MTP, world-model RL}
+}</pre>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="container">
+      ShoeMimic Digital Twin Validation Report · Updated from <code>v15-canonical-8k</code> zero-warp canonical checkpoints across all 10 PUMA Fatigue subjects · Self-contained offline HTML
+    </div>
+  </footer>
+
+  <script>
+    const COHORT = [{"subject":"F01","mass_kg":66.55,"foot_scale":1.001,"speed_mps":3.63,"biomech":{"hs_ankle_deg":11.1,"peak_mtp_deg":-27.1},"scuff":{"FR3":{"pct_gt20N":1.23,"pct_gt100N":0.26,"peak_fz_n":496.3,"pct_bouts_gt50N":4.9,"med_sim_knee_deg":69.1,"med_ref_knee_deg":90.7,"med_dknee_deg":-22.4},"Dev3":{"pct_gt20N":0.49,"pct_gt100N":0.21,"peak_fz_n":479.7,"pct_bouts_gt50N":3.4,"med_sim_knee_deg":68.7,"med_ref_knee_deg":89.0,"med_dknee_deg":-21.1}},"parvo":{"fr3_w_kg":14.5,"dev3_w_kg":14.53,"mean_w_kg":14.52,"pct":0.22,"trial2_pct":0.42,"b1_b4_drift_pct":-2.3,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-13.31,"motion_root_z_dev3_mm":-12.12,"d_motion_root_z_mm":1.19,"cols_neg10":0},"startup_audit":{"b_flim":404,"a_flim":0,"b_inv":101,"a_inv":0,"b_ep0":531,"a_ep0":0},"train_final":{"ep_len":311.02,"sim_rew":0.64,"flim":32.6,"inv":2.2,"mtp":0.0},"holdout":{"n_clips":3,"n_failed":0,"norm_return":0.711,"mpjpe_mm":52.9,"joint_mae_deg":4.52,"fz_rmse_n":227.1,"uu_cot_pct":2.08,"uu_pow_pct":1.6,"bh_cot_pct":2.14,"u10_cot_pct":1.89},"all_clips":{"n_clips":27,"n_failed":2,"norm_return":0.669,"mpjpe_mm":54.2,"joint_mae_deg":4.62,"fz_rmse_n":227.4,"fx_rmse_n":232.8,"fy_rmse_n":119.0,"fr3_w_kg":16.87,"dev3_w_kg":17.1,"mean_w_kg":16.98,"uu_cot_pct":1.79,"uu_pow_pct":1.4,"bh_cot_pct":1.9,"u10_cot_pct":1.61,"by_group_fr3":{"adductors":2.283,"dorsiflexors":0.554,"gluteals":4.049,"hamstrings":1.389,"hip_flexors":1.747,"plantarflexors":2.614,"quadriceps":3.03},"by_group_dev3":{"adductors":2.352,"dorsiflexors":0.563,"gluteals":4.14,"hamstrings":1.309,"hip_flexors":1.793,"plantarflexors":2.538,"quadriceps":3.207},"components_fr3":{"basal":1.2,"activation_maintenance":5.382,"shortening_lengthening":2.096,"mechanical_work":3.666},"components_dev3":{"basal":1.2,"activation_maintenance":5.417,"shortening_lengthening":2.118,"mechanical_work":3.824},"top_muscles":{"FR3":{"vaslat":1.5271733708791668,"soleus":1.4011024984160354,"glmax2":1.270133694725167,"glmax1":0.7813343208255695,"iliacus":0.7207101800270422,"vasmed":0.6319096727972694,"addlong":0.6336359063042853,"sart":0.5761010328933209,"glmed1":0.534595385541424,"semiten":0.5068236485711031,"recfem":0.48838722948748725},"Dev3":{"vaslat":1.5922319334722312,"soleus":1.3719079246965706,"glmax2":1.2886874739675778,"glmax1":0.7875283093419148,"iliacus":0.7378680048657312,"vasmed":0.675878782838681,"addlong":0.6277103631454266,"sart":0.5892510287167259,"glmed1":0.563352019321584,"recfem":0.5254084167470032}}},"counterfactual":{"total_pct":1.79,"mech_pct":2.65,"kin_pct":-0.86},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.873,1.139,1.406,1.598,1.753,1.829,1.797,1.757,1.724,1.697,1.716,1.74,1.746,1.745,1.759,1.805,1.856,1.901,1.937,1.957,1.965,1.96,1.938,1.908,1.872,1.833,1.791,1.761,1.746,1.731,1.702,1.658,1.601,1.529,1.456,1.381,1.305,1.221,1.135,1.043,0.949,0.854,0.769,0.684,0.608,0.533,0.466,0.405,0.35,0.31,0.27],"sim_std":[0.788,0.685,0.759,0.619,0.442,0.387,0.295,0.299,0.212,0.176,0.143,0.127,0.122,0.116,0.122,0.123,0.133,0.139,0.151,0.166,0.179,0.192,0.2,0.205,0.2,0.196,0.187,0.183,0.186,0.194,0.203,0.212,0.219,0.223,0.227,0.229,0.232,0.233,0.235,0.23,0.218,0.205,0.183,0.163,0.144,0.127,0.11,0.094,0.082,0.074,0.07],"ref_mean":[0.343,0.632,0.921,1.182,1.428,1.602,1.66,1.706,1.687,1.667,1.679,1.7,1.727,1.753,1.781,1.814,1.851,1.914,1.984,2.043,2.083,2.104,2.104,2.097,2.087,2.076,2.052,2.019,1.971,1.914,1.855,1.797,1.739,1.672,1.598,1.505,1.409,1.311,1.215,1.12,1.023,0.922,0.809,0.696,0.595,0.498,0.417,0.347,0.279,0.215,0.152],"ref_std":[0.159,0.178,0.199,0.178,0.143,0.122,0.094,0.091,0.083,0.077,0.072,0.073,0.074,0.072,0.07,0.067,0.066,0.062,0.062,0.061,0.054,0.055,0.055,0.054,0.055,0.057,0.063,0.069,0.075,0.08,0.082,0.082,0.082,0.084,0.083,0.082,0.081,0.076,0.071,0.07,0.072,0.073,0.073,0.074,0.064,0.054,0.048,0.044,0.041,0.039,0.039],"n_stances":291},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.648,0.907,1.165,1.412,1.648,1.767,1.738,1.701,1.662,1.63,1.652,1.676,1.684,1.689,1.711,1.765,1.82,1.87,1.918,1.955,1.975,1.966,1.936,1.903,1.869,1.837,1.815,1.795,1.779,1.762,1.738,1.704,1.658,1.597,1.536,1.473,1.41,1.343,1.274,1.195,1.104,1.008,0.903,0.799,0.704,0.612,0.531,0.458,0.393,0.345,0.297],"sim_std":[0.9,0.66,0.573,0.509,0.465,0.394,0.266,0.256,0.183,0.184,0.147,0.143,0.123,0.096,0.09,0.082,0.099,0.094,0.102,0.107,0.111,0.12,0.122,0.126,0.124,0.124,0.113,0.11,0.11,0.115,0.122,0.132,0.141,0.151,0.162,0.168,0.175,0.185,0.196,0.206,0.213,0.218,0.204,0.191,0.171,0.15,0.13,0.111,0.097,0.089,0.093],"ref_mean":[0.31,0.579,0.848,1.109,1.362,1.54,1.607,1.652,1.6,1.546,1.527,1.521,1.549,1.602,1.659,1.722,1.788,1.862,1.937,1.999,2.047,2.073,2.076,2.071,2.056,2.04,2.019,1.994,1.96,1.92,1.876,1.83,1.779,1.719,1.652,1.566,1.476,1.381,1.284,1.188,1.09,0.99,0.879,0.768,0.662,0.558,0.467,0.384,0.305,0.235,0.164],"ref_std":[0.148,0.174,0.201,0.184,0.152,0.127,0.09,0.089,0.086,0.086,0.081,0.085,0.086,0.087,0.085,0.081,0.077,0.071,0.068,0.064,0.056,0.056,0.057,0.058,0.059,0.063,0.07,0.077,0.085,0.091,0.095,0.096,0.096,0.098,0.099,0.098,0.097,0.093,0.089,0.087,0.088,0.089,0.087,0.086,0.077,0.068,0.061,0.054,0.049,0.045,0.041],"n_stances":138}}},{"subject":"F02","mass_kg":53.053,"foot_scale":0.932,"speed_mps":3.21,"biomech":{"hs_ankle_deg":2.0,"peak_mtp_deg":-25.2},"scuff":{"FR3":{"pct_gt20N":8.38,"pct_gt100N":3.63,"peak_fz_n":1169.2,"pct_bouts_gt50N":52.1,"med_sim_knee_deg":73.6,"med_ref_knee_deg":104.1,"med_dknee_deg":-32.3},"Dev3":{"pct_gt20N":6.71,"pct_gt100N":3.19,"peak_fz_n":1344.6,"pct_bouts_gt50N":49.8,"med_sim_knee_deg":73.0,"med_ref_knee_deg":102.8,"med_dknee_deg":-30.4}},"parvo":{"fr3_w_kg":12.95,"dev3_w_kg":13.4,"mean_w_kg":13.18,"pct":3.52,"trial2_pct":6.37,"b1_b4_drift_pct":-6.6,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-14.29,"motion_root_z_dev3_mm":-13.1,"d_motion_root_z_mm":1.19,"cols_neg10":0},"startup_audit":{"b_flim":714,"a_flim":0,"b_inv":466,"a_inv":0,"b_ep0":1003,"a_ep0":0},"train_final":{"ep_len":279.94,"sim_rew":0.64,"flim":39.0,"inv":1.4,"mtp":0.0},"holdout":{"n_clips":3,"n_failed":0,"norm_return":0.682,"mpjpe_mm":57.3,"joint_mae_deg":5.1,"fz_rmse_n":199.6,"uu_cot_pct":2.66,"uu_pow_pct":2.36,"bh_cot_pct":2.98,"u10_cot_pct":2.41},"all_clips":{"n_clips":27,"n_failed":0,"norm_return":0.693,"mpjpe_mm":57.0,"joint_mae_deg":5.12,"fz_rmse_n":205.6,"fx_rmse_n":79.3,"fy_rmse_n":68.0,"fr3_w_kg":16.24,"dev3_w_kg":16.4,"mean_w_kg":16.32,"uu_cot_pct":1.39,"uu_pow_pct":1.01,"bh_cot_pct":1.49,"u10_cot_pct":1.31,"by_group_fr3":{"adductors":2.01,"dorsiflexors":0.433,"gluteals":3.75,"hamstrings":1.003,"hip_flexors":1.67,"plantarflexors":2.686,"quadriceps":3.488},"by_group_dev3":{"adductors":2.007,"dorsiflexors":0.454,"gluteals":3.842,"hamstrings":0.982,"hip_flexors":1.642,"plantarflexors":2.69,"quadriceps":3.585},"components_fr3":{"basal":1.2,"activation_maintenance":5.401,"shortening_lengthening":1.818,"mechanical_work":4.535},"components_dev3":{"basal":1.2,"activation_maintenance":5.427,"shortening_lengthening":1.837,"mechanical_work":4.632},"top_muscles":{"FR3":{"vaslat":1.7957564517881366,"soleus":1.5028598659372494,"glmax2":1.1033556409460739,"iliacus":0.7242791778242245,"vasmed":0.713514727158597,"addlong":0.6011526202501529,"sart":0.5780722629715027,"glmax1":0.6041866310389852,"recfem":0.5440231990095094,"glmed1":0.49451614720224374},"Dev3":{"vaslat":1.834414172752762,"soleus":1.4924377039566201,"glmax2":1.1061132414762425,"vasmed":0.7444079586103097,"iliacus":0.714742212626802,"addlong":0.6076711929015134,"glmax1":0.6094252854222219,"sart":0.575509071433006,"recfem":0.5492999140504395,"glmed1":0.5293593269696645}}},"counterfactual":{"total_pct":1.39,"mech_pct":1.38,"kin_pct":0.02},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.902,1.114,1.325,1.437,1.519,1.574,1.613,1.654,1.708,1.76,1.782,1.796,1.788,1.784,1.825,1.884,1.943,2.0,2.053,2.088,2.101,2.075,2.035,1.998,1.967,1.935,1.904,1.872,1.839,1.804,1.762,1.713,1.664,1.618,1.57,1.519,1.467,1.407,1.333,1.256,1.169,1.081,0.999,0.918,0.831,0.741,0.648,0.553,0.461,0.381,0.3],"sim_std":[0.513,0.449,0.442,0.35,0.28,0.239,0.197,0.19,0.186,0.199,0.156,0.15,0.14,0.147,0.148,0.157,0.168,0.178,0.181,0.161,0.149,0.144,0.14,0.118,0.106,0.112,0.119,0.103,0.086,0.081,0.083,0.087,0.094,0.09,0.092,0.1,0.11,0.118,0.119,0.123,0.123,0.127,0.128,0.131,0.135,0.141,0.142,0.137,0.132,0.117,0.102],"ref_mean":[0.292,0.521,0.75,0.974,1.195,1.358,1.475,1.576,1.649,1.723,1.798,1.872,1.934,1.993,2.053,2.115,2.183,2.248,2.304,2.341,2.368,2.381,2.388,2.386,2.377,2.357,2.328,2.291,2.249,2.195,2.132,2.052,1.965,1.866,1.766,1.663,1.558,1.448,1.328,1.206,1.08,0.955,0.84,0.727,0.625,0.527,0.437,0.358,0.284,0.226,0.168],"ref_std":[0.121,0.139,0.158,0.144,0.123,0.107,0.09,0.085,0.085,0.085,0.081,0.079,0.077,0.074,0.072,0.071,0.066,0.057,0.051,0.043,0.04,0.039,0.039,0.041,0.042,0.047,0.052,0.06,0.067,0.073,0.077,0.077,0.077,0.075,0.073,0.071,0.071,0.07,0.072,0.073,0.071,0.07,0.066,0.061,0.058,0.054,0.051,0.046,0.042,0.037,0.033],"n_stances":135},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[1.02,1.16,1.3,1.403,1.492,1.552,1.596,1.626,1.625,1.63,1.67,1.713,1.736,1.752,1.788,1.85,1.91,1.957,2.0,2.017,2.016,1.991,1.955,1.926,1.905,1.886,1.87,1.852,1.825,1.791,1.752,1.708,1.661,1.616,1.572,1.529,1.485,1.435,1.378,1.314,1.236,1.156,1.066,0.975,0.884,0.793,0.7,0.606,0.512,0.423,0.335],"sim_std":[0.669,0.631,0.717,0.615,0.534,0.435,0.281,0.24,0.197,0.223,0.193,0.189,0.173,0.171,0.182,0.192,0.214,0.216,0.22,0.208,0.198,0.185,0.173,0.168,0.158,0.16,0.151,0.148,0.141,0.136,0.135,0.133,0.137,0.138,0.146,0.154,0.164,0.173,0.181,0.187,0.189,0.192,0.187,0.183,0.176,0.169,0.162,0.154,0.147,0.132,0.12],"ref_mean":[0.299,0.532,0.766,0.996,1.223,1.385,1.48,1.554,1.581,1.61,1.667,1.727,1.8,1.875,1.95,2.024,2.1,2.172,2.24,2.287,2.323,2.345,2.357,2.363,2.362,2.355,2.333,2.305,2.268,2.226,2.174,2.109,2.035,1.942,1.845,1.742,1.637,1.53,1.418,1.302,1.178,1.054,0.932,0.811,0.702,0.597,0.498,0.407,0.32,0.249,0.177],"ref_std":[0.121,0.142,0.165,0.153,0.132,0.114,0.09,0.086,0.091,0.1,0.105,0.111,0.108,0.104,0.1,0.095,0.089,0.077,0.066,0.056,0.05,0.048,0.048,0.048,0.049,0.051,0.056,0.063,0.071,0.077,0.08,0.081,0.081,0.081,0.082,0.081,0.081,0.081,0.084,0.086,0.088,0.089,0.085,0.08,0.075,0.069,0.065,0.059,0.055,0.047,0.041],"n_stances":276}}},{"subject":"F06","mass_kg":79.8323,"foot_scale":1.013,"speed_mps":3.27,"biomech":{"hs_ankle_deg":1.3,"peak_mtp_deg":-29.5},"scuff":{"FR3":{"pct_gt20N":10.51,"pct_gt100N":4.91,"peak_fz_n":1649.2,"pct_bouts_gt50N":48.6,"med_sim_knee_deg":69.2,"med_ref_knee_deg":95.3,"med_dknee_deg":-28.0},"Dev3":{"pct_gt20N":6.28,"pct_gt100N":3.99,"peak_fz_n":1561.3,"pct_bouts_gt50N":48.6,"med_sim_knee_deg":68.4,"med_ref_knee_deg":94.9,"med_dknee_deg":-27.2}},"parvo":{"fr3_w_kg":13.68,"dev3_w_kg":13.71,"mean_w_kg":13.69,"pct":0.22,"trial2_pct":0.04,"b1_b4_drift_pct":1.2,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-11.34,"motion_root_z_dev3_mm":-9.95,"d_motion_root_z_mm":1.39,"cols_neg10":0},"startup_audit":{"b_flim":612,"a_flim":0,"b_inv":337,"a_inv":0,"b_ep0":982,"a_ep0":0},"train_final":{"ep_len":275.53,"sim_rew":0.71,"flim":13.8,"inv":0.0,"mtp":0.0},"holdout":{"n_clips":4,"n_failed":0,"norm_return":0.769,"mpjpe_mm":46.6,"joint_mae_deg":4.81,"fz_rmse_n":198.4,"uu_cot_pct":2.15,"uu_pow_pct":2.35,"bh_cot_pct":2.65,"u10_cot_pct":1.84},"all_clips":{"n_clips":35,"n_failed":0,"norm_return":0.766,"mpjpe_mm":47.4,"joint_mae_deg":4.81,"fz_rmse_n":212.3,"fx_rmse_n":85.0,"fy_rmse_n":85.4,"fr3_w_kg":15.26,"dev3_w_kg":15.51,"mean_w_kg":15.38,"uu_cot_pct":1.54,"uu_pow_pct":1.64,"bh_cot_pct":1.91,"u10_cot_pct":1.25,"by_group_fr3":{"adductors":1.967,"dorsiflexors":0.689,"gluteals":3.621,"hamstrings":1.008,"hip_flexors":1.334,"plantarflexors":2.221,"quadriceps":3.22},"by_group_dev3":{"adductors":2.005,"dorsiflexors":0.732,"gluteals":3.747,"hamstrings":0.983,"hip_flexors":1.392,"plantarflexors":2.141,"quadriceps":3.311},"components_fr3":{"basal":1.2,"activation_maintenance":5.193,"shortening_lengthening":1.701,"mechanical_work":3.985},"components_dev3":{"basal":1.2,"activation_maintenance":5.194,"shortening_lengthening":1.768,"mechanical_work":4.026},"top_muscles":{"FR3":{"vaslat":1.5921862044403314,"soleus":1.3232900364417037,"glmax2":0.9682212571932912,"vasmed":0.6682850652627834,"glmax3":0.6158255089685547,"recfem":0.5535577456269842,"glmax1":0.5597668100974121,"addlong":0.5574465189458793,"iliacus":0.5285572587825966,"sart":0.4868906513049011,"tibant":0.4919443089843934},"Dev3":{"vaslat":1.5716557158549977,"soleus":1.2571580136850793,"glmax2":0.990162439844192,"glmax3":0.6707070186308233,"vasmed":0.6870966988315043,"recfem":0.6323573953324579,"glmax1":0.5434956648575877,"addlong":0.5480842946646838,"iliacus":0.541767420133574,"tibant":0.5213426667508073,"sart":0.514387005607469}}},"counterfactual":{"total_pct":1.54,"mech_pct":1.12,"kin_pct":0.41},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.736,0.91,1.083,1.226,1.357,1.454,1.517,1.572,1.638,1.704,1.762,1.818,1.879,1.944,2.004,2.05,2.094,2.141,2.177,2.195,2.203,2.196,2.178,2.153,2.127,2.103,2.079,2.054,2.021,1.975,1.918,1.847,1.769,1.682,1.592,1.494,1.387,1.275,1.156,1.037,0.929,0.824,0.729,0.636,0.549,0.465,0.388,0.318,0.253,0.201,0.149],"sim_std":[0.706,0.562,0.518,0.401,0.325,0.28,0.19,0.147,0.123,0.125,0.109,0.113,0.124,0.149,0.154,0.153,0.16,0.168,0.178,0.183,0.185,0.181,0.176,0.167,0.161,0.158,0.158,0.158,0.158,0.16,0.163,0.164,0.166,0.165,0.166,0.163,0.161,0.158,0.152,0.148,0.135,0.123,0.113,0.105,0.097,0.089,0.084,0.078,0.073,0.068,0.063],"ref_mean":[0.241,0.455,0.669,0.897,1.126,1.303,1.438,1.546,1.616,1.686,1.756,1.828,1.9,1.971,2.049,2.134,2.223,2.309,2.383,2.428,2.454,2.46,2.455,2.44,2.415,2.376,2.323,2.258,2.188,2.111,2.028,1.935,1.836,1.732,1.626,1.523,1.417,1.307,1.187,1.064,0.939,0.815,0.707,0.603,0.512,0.427,0.348,0.279,0.215,0.167,0.118],"ref_std":[0.107,0.132,0.16,0.161,0.163,0.157,0.146,0.136,0.119,0.106,0.1,0.096,0.094,0.092,0.088,0.087,0.085,0.079,0.078,0.073,0.07,0.07,0.069,0.069,0.069,0.071,0.072,0.072,0.071,0.073,0.075,0.077,0.079,0.078,0.076,0.074,0.075,0.076,0.081,0.084,0.081,0.078,0.071,0.063,0.059,0.054,0.05,0.044,0.039,0.032,0.026],"n_stances":262},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.656,0.833,1.009,1.167,1.314,1.405,1.46,1.499,1.544,1.594,1.658,1.726,1.803,1.877,1.939,1.988,2.035,2.09,2.144,2.198,2.243,2.267,2.275,2.258,2.228,2.195,2.155,2.113,2.064,2.008,1.947,1.877,1.8,1.718,1.63,1.536,1.433,1.325,1.206,1.088,0.976,0.867,0.769,0.674,0.584,0.496,0.413,0.336,0.263,0.204,0.145],"sim_std":[0.835,0.637,0.532,0.42,0.339,0.264,0.172,0.154,0.125,0.129,0.103,0.103,0.099,0.119,0.123,0.126,0.138,0.141,0.143,0.139,0.137,0.134,0.138,0.14,0.144,0.137,0.132,0.128,0.122,0.116,0.112,0.11,0.11,0.11,0.112,0.116,0.121,0.126,0.129,0.132,0.123,0.114,0.104,0.095,0.088,0.083,0.078,0.072,0.068,0.06,0.054],"ref_mean":[0.216,0.414,0.612,0.836,1.066,1.246,1.384,1.484,1.527,1.566,1.613,1.665,1.747,1.835,1.936,2.043,2.152,2.257,2.35,2.416,2.461,2.476,2.476,2.46,2.435,2.397,2.349,2.287,2.22,2.147,2.07,1.985,1.896,1.797,1.695,1.591,1.485,1.376,1.259,1.14,1.014,0.888,0.772,0.66,0.561,0.47,0.386,0.31,0.239,0.182,0.124],"ref_std":[0.1,0.128,0.158,0.163,0.165,0.157,0.147,0.139,0.127,0.117,0.106,0.101,0.097,0.096,0.091,0.089,0.087,0.083,0.082,0.072,0.066,0.061,0.057,0.056,0.054,0.056,0.057,0.06,0.063,0.066,0.069,0.072,0.074,0.074,0.074,0.074,0.074,0.075,0.078,0.08,0.079,0.078,0.073,0.066,0.061,0.055,0.051,0.047,0.043,0.037,0.031],"n_stances":283}}},{"subject":"F07","mass_kg":87.512,"foot_scale":1.093,"speed_mps":3.31,"biomech":{"hs_ankle_deg":11.1,"peak_mtp_deg":-28.3},"scuff":{"FR3":{"pct_gt20N":10.56,"pct_gt100N":0.65,"peak_fz_n":377.1,"pct_bouts_gt50N":18.0,"med_sim_knee_deg":31.9,"med_ref_knee_deg":87.8,"med_dknee_deg":-55.9},"Dev3":{"pct_gt20N":4.76,"pct_gt100N":0.6,"peak_fz_n":389.6,"pct_bouts_gt50N":16.1,"med_sim_knee_deg":31.8,"med_ref_knee_deg":86.1,"med_dknee_deg":-54.1}},"parvo":{"fr3_w_kg":12.6,"dev3_w_kg":12.86,"mean_w_kg":12.73,"pct":2.05,"trial2_pct":2.1,"b1_b4_drift_pct":0.4,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-11.46,"motion_root_z_dev3_mm":-10.13,"d_motion_root_z_mm":1.33,"cols_neg10":0},"startup_audit":{"b_flim":323,"a_flim":0,"b_inv":138,"a_inv":0,"b_ep0":644,"a_ep0":0},"train_final":{"ep_len":311.1,"sim_rew":0.59,"flim":11.4,"inv":0.0,"mtp":0.0},"holdout":{"n_clips":2,"n_failed":1,"norm_return":0.585,"mpjpe_mm":93.4,"joint_mae_deg":7.34,"fz_rmse_n":336.5,"uu_cot_pct":null,"uu_pow_pct":null,"bh_cot_pct":null,"u10_cot_pct":null},"all_clips":{"n_clips":18,"n_failed":8,"norm_return":0.575,"mpjpe_mm":90.3,"joint_mae_deg":7.24,"fz_rmse_n":293.7,"fx_rmse_n":91.4,"fy_rmse_n":96.6,"fr3_w_kg":14.42,"dev3_w_kg":14.32,"mean_w_kg":14.37,"uu_cot_pct":1.0,"uu_pow_pct":-0.73,"bh_cot_pct":0.83,"u10_cot_pct":1.25,"by_group_fr3":{"adductors":1.855,"dorsiflexors":0.769,"gluteals":3.346,"hamstrings":0.631,"hip_flexors":1.031,"plantarflexors":2.899,"quadriceps":2.691},"by_group_dev3":{"adductors":1.883,"dorsiflexors":0.78,"gluteals":3.14,"hamstrings":0.676,"hip_flexors":1.025,"plantarflexors":2.883,"quadriceps":2.728},"components_fr3":{"basal":1.2,"activation_maintenance":5.464,"shortening_lengthening":2.095,"mechanical_work":2.983},"components_dev3":{"basal":1.2,"activation_maintenance":5.482,"shortening_lengthening":2.183,"mechanical_work":2.724},"top_muscles":{"FR3":{"soleus":1.3846015447533275,"vaslat":1.238869945633597,"glmed1":0.7423109547095382,"addlong":0.6818543715829958,"glmax2":0.6574540348511714,"recfem":0.5717166316310688,"vasmed":0.5416105741778436,"gasmed":0.5067220526317983,"tibant":0.49849231018187495,"iliacus":0.48373622643495195},"Dev3":{"soleus":1.4440806819387475,"vaslat":1.2196225846527458,"glmed1":0.7242938680276017,"addlong":0.6848470921885713,"recfem":0.6387299060958554,"glmax2":0.5931960908152433,"vasmed":0.5361607949071091,"iliacus":0.4950616083130279,"tibant":0.5090404229580218,"gasmed":0.45386496447378377}}},"counterfactual":{"total_pct":1.0,"mech_pct":1.81,"kin_pct":-0.81},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.225,0.366,0.506,0.715,0.941,1.15,1.329,1.473,1.595,1.707,1.798,1.885,1.959,2.031,2.103,2.166,2.215,2.26,2.294,2.311,2.306,2.28,2.249,2.219,2.188,2.154,2.106,2.041,1.968,1.897,1.833,1.775,1.717,1.648,1.562,1.456,1.33,1.198,1.064,0.933,0.815,0.702,0.61,0.528,0.46,0.404,0.355,0.316,0.279,0.251,0.223],"sim_std":[0.412,0.449,0.517,0.522,0.536,0.467,0.352,0.279,0.245,0.237,0.231,0.248,0.196,0.166,0.153,0.159,0.167,0.177,0.186,0.196,0.204,0.212,0.223,0.237,0.251,0.264,0.272,0.277,0.275,0.274,0.275,0.281,0.288,0.296,0.3,0.3,0.291,0.278,0.255,0.232,0.206,0.181,0.157,0.134,0.115,0.1,0.087,0.076,0.067,0.061,0.056],"ref_mean":[0.223,0.437,0.65,0.868,1.085,1.247,1.378,1.489,1.584,1.678,1.766,1.847,1.904,1.957,2.016,2.083,2.165,2.251,2.322,2.37,2.397,2.404,2.396,2.373,2.333,2.274,2.199,2.116,2.031,1.944,1.855,1.762,1.667,1.57,1.476,1.386,1.295,1.202,1.099,0.993,0.884,0.778,0.681,0.588,0.502,0.42,0.341,0.272,0.206,0.157,0.108],"ref_std":[0.102,0.121,0.141,0.129,0.113,0.099,0.084,0.08,0.08,0.079,0.073,0.072,0.072,0.074,0.08,0.085,0.081,0.079,0.08,0.074,0.073,0.069,0.063,0.058,0.057,0.06,0.059,0.057,0.053,0.05,0.05,0.05,0.05,0.049,0.048,0.047,0.049,0.052,0.054,0.058,0.058,0.057,0.053,0.05,0.049,0.047,0.045,0.04,0.036,0.031,0.025],"n_stances":141},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.208,0.349,0.491,0.615,0.733,0.915,1.136,1.319,1.443,1.559,1.677,1.793,1.873,1.944,2.008,2.07,2.124,2.171,2.221,2.277,2.326,2.348,2.344,2.312,2.259,2.2,2.126,2.041,1.951,1.865,1.791,1.732,1.682,1.636,1.582,1.513,1.423,1.322,1.206,1.089,0.975,0.863,0.764,0.671,0.591,0.52,0.457,0.405,0.357,0.321,0.286],"sim_std":[0.46,0.681,0.999,0.828,0.625,0.569,0.541,0.479,0.367,0.307,0.256,0.225,0.167,0.151,0.156,0.178,0.192,0.201,0.202,0.2,0.205,0.214,0.227,0.239,0.248,0.249,0.24,0.228,0.21,0.188,0.173,0.17,0.179,0.197,0.22,0.239,0.255,0.267,0.264,0.261,0.248,0.236,0.22,0.205,0.19,0.174,0.16,0.145,0.132,0.118,0.104],"ref_mean":[0.202,0.416,0.63,0.867,1.109,1.286,1.422,1.521,1.57,1.619,1.67,1.721,1.774,1.828,1.894,1.964,2.05,2.146,2.231,2.299,2.348,2.368,2.369,2.349,2.31,2.251,2.176,2.095,2.011,1.929,1.85,1.773,1.693,1.611,1.527,1.439,1.35,1.259,1.16,1.059,0.955,0.85,0.749,0.652,0.561,0.473,0.389,0.312,0.238,0.178,0.118],"ref_std":[0.093,0.118,0.145,0.138,0.126,0.105,0.078,0.067,0.062,0.061,0.064,0.068,0.069,0.072,0.074,0.074,0.068,0.067,0.067,0.062,0.066,0.066,0.064,0.063,0.06,0.064,0.061,0.059,0.053,0.046,0.043,0.042,0.042,0.043,0.044,0.044,0.046,0.048,0.049,0.052,0.052,0.053,0.051,0.048,0.047,0.045,0.044,0.041,0.039,0.034,0.029],"n_stances":129}}},{"subject":"F11","mass_kg":71.1,"foot_scale":1.04,"speed_mps":4.05,"biomech":{"hs_ankle_deg":0.9,"peak_mtp_deg":-28.0},"scuff":{"FR3":{"pct_gt20N":9.5,"pct_gt100N":4.7,"peak_fz_n":4857.6,"pct_bouts_gt50N":50.0,"med_sim_knee_deg":68.6,"med_ref_knee_deg":90.4,"med_dknee_deg":-19.7},"Dev3":{"pct_gt20N":4.79,"pct_gt100N":3.43,"peak_fz_n":5010.8,"pct_bouts_gt50N":50.0,"med_sim_knee_deg":67.2,"med_ref_knee_deg":88.5,"med_dknee_deg":-19.4}},"parvo":{"fr3_w_kg":16.4,"dev3_w_kg":17.12,"mean_w_kg":16.76,"pct":4.38,"trial2_pct":2.76,"b1_b4_drift_pct":0.9,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-11.35,"motion_root_z_dev3_mm":-10.07,"d_motion_root_z_mm":1.28,"cols_neg10":0},"startup_audit":{"b_flim":520,"a_flim":0,"b_inv":295,"a_inv":0,"b_ep0":794,"a_ep0":0},"train_final":{"ep_len":272.47,"sim_rew":0.62,"flim":16.6,"inv":0.6,"mtp":0.0},"holdout":{"n_clips":2,"n_failed":0,"norm_return":0.685,"mpjpe_mm":58.1,"joint_mae_deg":4.92,"fz_rmse_n":219.7,"uu_cot_pct":1.65,"uu_pow_pct":1.0,"bh_cot_pct":1.97,"u10_cot_pct":1.42},"all_clips":{"n_clips":18,"n_failed":0,"norm_return":0.693,"mpjpe_mm":56.3,"joint_mae_deg":4.86,"fz_rmse_n":231.0,"fx_rmse_n":88.3,"fy_rmse_n":118.0,"fr3_w_kg":19.89,"dev3_w_kg":20.02,"mean_w_kg":19.95,"uu_cot_pct":0.7,"uu_pow_pct":0.69,"bh_cot_pct":0.95,"u10_cot_pct":0.59,"by_group_fr3":{"adductors":3.148,"dorsiflexors":1.083,"gluteals":4.509,"hamstrings":1.085,"hip_flexors":2.161,"plantarflexors":2.897,"quadriceps":3.803},"by_group_dev3":{"adductors":3.276,"dorsiflexors":1.082,"gluteals":4.465,"hamstrings":1.087,"hip_flexors":2.167,"plantarflexors":2.864,"quadriceps":3.882},"components_fr3":{"basal":1.2,"activation_maintenance":6.496,"shortening_lengthening":2.346,"mechanical_work":5.746},"components_dev3":{"basal":1.2,"activation_maintenance":6.492,"shortening_lengthening":2.373,"mechanical_work":5.715},"top_muscles":{"FR3":{"vaslat":1.9274521063079635,"soleus":1.453602365580368,"glmax2":1.22929210420024,"addlong":0.9202720260262122,"glmax3":0.7582824502517159,"vasmed":0.748216446161665,"iliacus":0.7248503636935214,"recfem":0.6882096315686108,"glmed1":0.6452577250411847,"glmax1":0.6581237891533788,"tibant":0.6479893201188287},"Dev3":{"vaslat":1.831786406976961,"soleus":1.4762076449518622,"glmax2":1.1819967292696774,"addlong":0.9166078028245113,"recfem":0.8690851118994513,"glmax3":0.7770804064744223,"iliacus":0.7480865274536916,"glmed1":0.7267191627920596,"vasmed":0.73993355299969,"tibant":0.6396017207177331}}},"counterfactual":{"total_pct":0.7,"mech_pct":0.41,"kin_pct":0.29},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.599,0.835,1.071,1.292,1.482,1.67,1.733,1.758,1.771,1.788,1.808,1.855,1.908,1.966,2.027,2.084,2.126,2.144,2.151,2.146,2.136,2.123,2.096,2.065,2.033,2.002,1.974,1.95,1.926,1.901,1.864,1.819,1.766,1.705,1.64,1.565,1.486,1.401,1.305,1.207,1.103,0.996,0.889,0.794,0.703,0.617,0.545,0.473,0.409,0.349,0.29],"sim_std":[0.392,0.4,0.43,0.421,0.345,0.309,0.226,0.178,0.177,0.12,0.111,0.122,0.128,0.138,0.124,0.108,0.095,0.082,0.088,0.097,0.105,0.113,0.112,0.11,0.107,0.101,0.095,0.089,0.085,0.089,0.096,0.105,0.115,0.124,0.132,0.136,0.141,0.145,0.15,0.158,0.161,0.159,0.159,0.15,0.139,0.13,0.121,0.113,0.104,0.096,0.088],"ref_mean":[0.326,0.592,0.857,1.117,1.358,1.598,1.707,1.777,1.826,1.83,1.834,1.869,1.926,1.99,2.061,2.131,2.198,2.265,2.336,2.41,2.483,2.545,2.571,2.575,2.554,2.508,2.447,2.377,2.3,2.217,2.12,2.017,1.912,1.805,1.701,1.602,1.503,1.402,1.29,1.176,1.056,0.937,0.819,0.718,0.62,0.527,0.443,0.359,0.284,0.216,0.148],"ref_std":[0.167,0.188,0.212,0.214,0.184,0.167,0.14,0.116,0.103,0.09,0.09,0.088,0.096,0.1,0.097,0.093,0.093,0.093,0.091,0.084,0.073,0.068,0.061,0.059,0.065,0.068,0.07,0.072,0.074,0.077,0.081,0.084,0.084,0.082,0.08,0.079,0.08,0.081,0.085,0.088,0.089,0.086,0.084,0.077,0.071,0.067,0.063,0.061,0.056,0.048,0.042],"n_stances":157},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.666,0.88,1.094,1.303,1.489,1.673,1.716,1.734,1.727,1.733,1.74,1.781,1.826,1.877,1.937,1.999,2.057,2.089,2.102,2.088,2.062,2.029,1.993,1.964,1.942,1.923,1.902,1.879,1.85,1.814,1.77,1.719,1.666,1.608,1.55,1.485,1.418,1.349,1.267,1.18,1.089,0.986,0.883,0.788,0.698,0.611,0.536,0.461,0.392,0.328,0.264],"sim_std":[0.808,0.618,0.515,0.462,0.352,0.317,0.235,0.201,0.201,0.148,0.148,0.153,0.17,0.191,0.198,0.214,0.223,0.218,0.221,0.221,0.222,0.219,0.207,0.196,0.186,0.179,0.174,0.172,0.172,0.173,0.172,0.172,0.173,0.173,0.173,0.172,0.172,0.175,0.177,0.181,0.185,0.179,0.176,0.165,0.151,0.14,0.133,0.126,0.117,0.105,0.095],"ref_mean":[0.283,0.52,0.757,1.006,1.267,1.525,1.66,1.77,1.835,1.817,1.797,1.802,1.824,1.865,1.946,2.034,2.124,2.209,2.292,2.368,2.437,2.492,2.517,2.523,2.503,2.455,2.39,2.315,2.233,2.149,2.061,1.973,1.885,1.797,1.709,1.62,1.526,1.429,1.319,1.205,1.087,0.967,0.848,0.741,0.638,0.539,0.454,0.37,0.293,0.224,0.155],"ref_std":[0.129,0.156,0.185,0.193,0.179,0.171,0.139,0.117,0.103,0.092,0.087,0.078,0.081,0.081,0.084,0.089,0.091,0.087,0.083,0.074,0.065,0.06,0.054,0.056,0.06,0.066,0.07,0.072,0.074,0.076,0.078,0.078,0.078,0.079,0.079,0.08,0.081,0.083,0.085,0.087,0.088,0.085,0.083,0.079,0.073,0.069,0.064,0.06,0.056,0.049,0.044],"n_stances":159}}},{"subject":"F14","mass_kg":65.81,"foot_scale":1.137,"speed_mps":3.9,"biomech":{"hs_ankle_deg":3.0,"peak_mtp_deg":-29.3},"scuff":{"FR3":{"pct_gt20N":19.5,"pct_gt100N":9.52,"peak_fz_n":2693.4,"pct_bouts_gt50N":59.4,"med_sim_knee_deg":47.8,"med_ref_knee_deg":92.3,"med_dknee_deg":-36.9},"Dev3":{"pct_gt20N":19.36,"pct_gt100N":11.43,"peak_fz_n":2967.8,"pct_bouts_gt50N":89.9,"med_sim_knee_deg":49.5,"med_ref_knee_deg":93.7,"med_dknee_deg":-36.9}},"parvo":{"fr3_w_kg":14.86,"dev3_w_kg":15.06,"mean_w_kg":14.96,"pct":1.31,"trial2_pct":0.96,"b1_b4_drift_pct":1.0,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-5.81,"motion_root_z_dev3_mm":-5.7,"d_motion_root_z_mm":0.11,"cols_neg10":0},"startup_audit":{"b_flim":776,"a_flim":0,"b_inv":483,"a_inv":0,"b_ep0":1436,"a_ep0":0},"train_final":{"ep_len":295.79,"sim_rew":0.6,"flim":4.8,"inv":0.2,"mtp":0.0},"holdout":{"n_clips":2,"n_failed":0,"norm_return":0.648,"mpjpe_mm":73.1,"joint_mae_deg":6.22,"fz_rmse_n":232.8,"uu_cot_pct":1.28,"uu_pow_pct":1.62,"bh_cot_pct":1.49,"u10_cot_pct":1.01},"all_clips":{"n_clips":15,"n_failed":4,"norm_return":0.614,"mpjpe_mm":73.2,"joint_mae_deg":6.24,"fz_rmse_n":259.8,"fx_rmse_n":206.5,"fy_rmse_n":137.2,"fr3_w_kg":18.35,"dev3_w_kg":18.89,"mean_w_kg":18.62,"uu_cot_pct":2.23,"uu_pow_pct":2.95,"bh_cot_pct":2.62,"u10_cot_pct":1.87,"by_group_fr3":{"adductors":2.762,"dorsiflexors":0.736,"gluteals":4.854,"hamstrings":0.922,"hip_flexors":1.765,"plantarflexors":2.622,"quadriceps":3.487},"by_group_dev3":{"adductors":3.027,"dorsiflexors":0.76,"gluteals":4.766,"hamstrings":0.946,"hip_flexors":1.849,"plantarflexors":2.825,"quadriceps":3.517},"components_fr3":{"basal":1.2,"activation_maintenance":6.315,"shortening_lengthening":2.344,"mechanical_work":4.847},"components_dev3":{"basal":1.2,"activation_maintenance":6.4,"shortening_lengthening":2.278,"mechanical_work":5.418},"top_muscles":{"FR3":{"vaslat":1.6735073813042571,"soleus":1.2829784103995865,"glmax2":1.086877863195579,"addlong":0.850983459384066,"glmed1":0.8331928973325066,"vasmed":0.7194669881482273,"iliacus":0.7197085673181133,"glmax3":0.7234326210263831,"glmax1":0.6647460877215595,"recfem":0.6579433192719255},"Dev3":{"vaslat":1.6763255305554159,"soleus":1.4291299148170806,"glmax2":1.0799549963979391,"addlong":0.9371465496463389,"glmed1":0.8468304356672367,"iliacus":0.7627378967785018,"glmax3":0.7458096663316683,"vasmed":0.7143690327422431,"recfem":0.6879560338821805,"glmax1":0.6292060655778201}}},"counterfactual":{"total_pct":2.23,"mech_pct":0.82,"kin_pct":1.42},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.226,0.373,0.521,0.698,0.931,1.163,1.38,1.585,1.789,1.98,2.164,2.313,2.407,2.498,2.558,2.582,2.592,2.58,2.553,2.516,2.472,2.43,2.391,2.357,2.324,2.289,2.244,2.192,2.132,2.064,1.992,1.92,1.85,1.783,1.721,1.662,1.601,1.539,1.465,1.389,1.293,1.19,1.084,0.974,0.864,0.759,0.663,0.567,0.485,0.41,0.335],"sim_std":[0.418,0.447,0.497,0.524,0.5,0.521,0.45,0.355,0.295,0.246,0.211,0.202,0.188,0.205,0.223,0.231,0.244,0.244,0.238,0.228,0.211,0.194,0.173,0.157,0.146,0.138,0.135,0.134,0.133,0.129,0.123,0.115,0.105,0.097,0.092,0.092,0.097,0.102,0.11,0.123,0.133,0.146,0.158,0.156,0.153,0.149,0.141,0.133,0.122,0.108,0.095],"ref_mean":[0.239,0.403,0.566,0.738,0.927,1.116,1.295,1.468,1.638,1.795,1.95,2.089,2.196,2.297,2.37,2.421,2.471,2.52,2.571,2.623,2.671,2.714,2.737,2.742,2.736,2.716,2.682,2.639,2.588,2.524,2.443,2.353,2.249,2.136,2.018,1.892,1.763,1.628,1.488,1.348,1.206,1.065,0.927,0.805,0.684,0.572,0.476,0.38,0.302,0.232,0.162],"ref_std":[0.102,0.122,0.144,0.16,0.166,0.175,0.179,0.177,0.177,0.162,0.145,0.134,0.115,0.106,0.113,0.111,0.111,0.109,0.106,0.101,0.094,0.09,0.09,0.087,0.086,0.088,0.087,0.089,0.093,0.094,0.099,0.104,0.104,0.107,0.109,0.11,0.113,0.114,0.114,0.115,0.112,0.106,0.102,0.096,0.089,0.085,0.079,0.073,0.065,0.054,0.044],"n_stances":99},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.529,0.715,0.901,1.085,1.26,1.435,1.591,1.733,1.872,1.987,2.096,2.195,2.275,2.351,2.42,2.458,2.483,2.479,2.451,2.406,2.352,2.297,2.244,2.2,2.163,2.132,2.1,2.062,2.018,1.967,1.909,1.85,1.79,1.733,1.678,1.626,1.576,1.527,1.47,1.409,1.327,1.238,1.143,1.038,0.932,0.829,0.731,0.633,0.548,0.467,0.387],"sim_std":[0.592,0.62,0.691,0.731,0.635,0.569,0.488,0.398,0.361,0.302,0.283,0.287,0.277,0.287,0.302,0.291,0.298,0.291,0.279,0.275,0.266,0.253,0.236,0.223,0.215,0.211,0.216,0.213,0.207,0.202,0.197,0.19,0.182,0.176,0.172,0.169,0.168,0.166,0.168,0.175,0.184,0.199,0.21,0.21,0.212,0.21,0.202,0.195,0.185,0.173,0.162],"ref_mean":[0.248,0.416,0.584,0.761,0.958,1.155,1.337,1.511,1.682,1.828,1.967,2.095,2.19,2.275,2.347,2.398,2.448,2.5,2.553,2.607,2.658,2.703,2.731,2.744,2.745,2.734,2.708,2.672,2.626,2.568,2.493,2.409,2.31,2.203,2.087,1.963,1.835,1.701,1.562,1.421,1.278,1.136,0.997,0.868,0.74,0.623,0.518,0.413,0.327,0.248,0.17],"ref_std":[0.1,0.118,0.139,0.158,0.171,0.19,0.199,0.199,0.2,0.184,0.163,0.153,0.145,0.138,0.144,0.145,0.142,0.136,0.129,0.122,0.114,0.106,0.104,0.099,0.096,0.097,0.094,0.095,0.097,0.097,0.101,0.103,0.105,0.109,0.11,0.112,0.116,0.117,0.119,0.121,0.119,0.115,0.112,0.106,0.098,0.094,0.087,0.08,0.073,0.064,0.055],"n_stances":142}}},{"subject":"F15","mass_kg":50.34,"foot_scale":0.934,"speed_mps":3.22,"biomech":{"hs_ankle_deg":-5.4,"peak_mtp_deg":-23.8},"scuff":{"FR3":{"pct_gt20N":6.3,"pct_gt100N":2.97,"peak_fz_n":1382.6,"pct_bouts_gt50N":50.4,"med_sim_knee_deg":63.7,"med_ref_knee_deg":96.2,"med_dknee_deg":-29.1},"Dev3":{"pct_gt20N":5.5,"pct_gt100N":3.21,"peak_fz_n":1565.8,"pct_bouts_gt50N":52.0,"med_sim_knee_deg":62.3,"med_ref_knee_deg":92.9,"med_dknee_deg":-26.7}},"parvo":{"fr3_w_kg":11.66,"dev3_w_kg":12.61,"mean_w_kg":12.14,"pct":8.13,"trial2_pct":1.41,"b1_b4_drift_pct":14.3,"anomaly":true},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-13.91,"motion_root_z_dev3_mm":-12.19,"d_motion_root_z_mm":1.72,"cols_neg10":0},"startup_audit":{"b_flim":702,"a_flim":0,"b_inv":486,"a_inv":0,"b_ep0":1162,"a_ep0":0},"train_final":{"ep_len":248.42,"sim_rew":0.62,"flim":19.0,"inv":0.8,"mtp":0.0},"holdout":{"n_clips":2,"n_failed":1,"norm_return":0.384,"mpjpe_mm":80.4,"joint_mae_deg":5.67,"fz_rmse_n":363.5,"uu_cot_pct":null,"uu_pow_pct":null,"bh_cot_pct":null,"u10_cot_pct":null},"all_clips":{"n_clips":18,"n_failed":4,"norm_return":0.564,"mpjpe_mm":59.3,"joint_mae_deg":4.96,"fz_rmse_n":292.4,"fx_rmse_n":181.0,"fy_rmse_n":103.1,"fr3_w_kg":16.11,"dev3_w_kg":16.08,"mean_w_kg":16.09,"uu_cot_pct":0.14,"uu_pow_pct":-0.24,"bh_cot_pct":0.09,"u10_cot_pct":0.09,"by_group_fr3":{"adductors":1.786,"dorsiflexors":0.547,"gluteals":3.967,"hamstrings":0.966,"hip_flexors":1.632,"plantarflexors":2.739,"quadriceps":3.276},"by_group_dev3":{"adductors":1.797,"dorsiflexors":0.533,"gluteals":4.09,"hamstrings":0.935,"hip_flexors":1.589,"plantarflexors":2.713,"quadriceps":3.217},"components_fr3":{"basal":1.2,"activation_maintenance":5.168,"shortening_lengthening":1.958,"mechanical_work":4.238},"components_dev3":{"basal":1.2,"activation_maintenance":5.159,"shortening_lengthening":1.948,"mechanical_work":4.287},"top_muscles":{"FR3":{"vaslat":1.628731209069557,"soleus":1.4331542437939149,"glmax2":1.1760562997507458,"glmax1":0.7066142608694628,"iliacus":0.7001274887294706,"vasmed":0.6502226947449478,"recfem":0.6070622048580032,"glmed1":0.5103149546099699,"addlong":0.5158615133951485,"sart":0.4682888951932171},"Dev3":{"vaslat":1.614094399320438,"soleus":1.3755334373824948,"glmax2":1.1960082991984724,"glmax1":0.7210295236965282,"iliacus":0.7017976502047912,"vasmed":0.647086008147513,"recfem":0.5662146491561535,"glmed1":0.5499115532583263,"addlong":0.5349286519334807,"glmax3":0.47312596482214797,"sart":0.45771667856169307}}},"counterfactual":{"total_pct":0.14,"mech_pct":-0.07,"kin_pct":0.21},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[1.337,1.604,1.871,1.926,1.846,1.762,1.705,1.649,1.697,1.768,1.818,1.815,1.819,1.828,1.837,1.821,1.79,1.769,1.762,1.759,1.777,1.796,1.809,1.814,1.809,1.791,1.771,1.747,1.723,1.703,1.686,1.669,1.649,1.628,1.6,1.568,1.526,1.462,1.391,1.287,1.18,1.074,0.972,0.874,0.79,0.707,0.629,0.552,0.475,0.4,0.325],"sim_std":[1.033,0.836,0.799,0.656,0.468,0.468,0.338,0.31,0.246,0.228,0.245,0.205,0.214,0.19,0.198,0.199,0.201,0.214,0.211,0.222,0.197,0.191,0.196,0.204,0.219,0.223,0.225,0.23,0.24,0.253,0.269,0.289,0.306,0.325,0.334,0.341,0.338,0.327,0.318,0.302,0.289,0.271,0.251,0.233,0.215,0.198,0.186,0.175,0.163,0.15,0.139],"ref_mean":[0.349,0.586,0.822,1.019,1.189,1.342,1.444,1.546,1.654,1.764,1.86,1.929,1.993,2.025,2.057,2.112,2.182,2.254,2.322,2.383,2.404,2.411,2.409,2.401,2.389,2.369,2.341,2.292,2.235,2.169,2.097,2.022,1.934,1.842,1.735,1.62,1.502,1.385,1.27,1.159,1.047,0.93,0.808,0.689,0.586,0.484,0.413,0.348,0.289,0.235,0.182],"ref_std":[0.154,0.154,0.155,0.141,0.115,0.103,0.103,0.106,0.106,0.108,0.116,0.117,0.127,0.135,0.139,0.137,0.139,0.14,0.139,0.14,0.139,0.128,0.116,0.102,0.089,0.081,0.074,0.07,0.069,0.069,0.071,0.073,0.077,0.082,0.083,0.085,0.084,0.081,0.081,0.081,0.083,0.083,0.082,0.08,0.07,0.061,0.054,0.047,0.042,0.04,0.038],"n_stances":120},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[1.298,1.513,1.729,1.796,1.757,1.701,1.68,1.66,1.713,1.782,1.829,1.811,1.796,1.817,1.839,1.819,1.789,1.769,1.786,1.818,1.837,1.829,1.818,1.801,1.782,1.767,1.759,1.752,1.746,1.737,1.723,1.709,1.695,1.675,1.646,1.613,1.564,1.504,1.435,1.335,1.233,1.126,1.017,0.915,0.826,0.738,0.662,0.587,0.511,0.434,0.356],"sim_std":[1.072,0.889,0.839,0.677,0.477,0.51,0.356,0.337,0.231,0.182,0.22,0.154,0.167,0.175,0.219,0.241,0.219,0.213,0.192,0.189,0.19,0.184,0.197,0.208,0.213,0.219,0.226,0.231,0.238,0.249,0.26,0.275,0.291,0.306,0.314,0.321,0.315,0.305,0.294,0.281,0.274,0.26,0.243,0.226,0.208,0.191,0.181,0.174,0.168,0.161,0.158],"ref_mean":[0.386,0.64,0.895,1.091,1.244,1.379,1.431,1.484,1.551,1.624,1.697,1.764,1.829,1.882,1.933,2.004,2.096,2.186,2.268,2.341,2.375,2.385,2.387,2.383,2.377,2.365,2.348,2.31,2.262,2.202,2.134,2.061,1.978,1.891,1.787,1.678,1.56,1.443,1.329,1.218,1.108,0.991,0.869,0.747,0.635,0.522,0.443,0.37,0.305,0.248,0.191],"ref_std":[0.158,0.156,0.156,0.136,0.103,0.088,0.089,0.096,0.097,0.102,0.109,0.112,0.12,0.133,0.146,0.145,0.149,0.152,0.147,0.136,0.14,0.123,0.109,0.095,0.082,0.076,0.068,0.07,0.072,0.072,0.075,0.075,0.08,0.083,0.083,0.085,0.081,0.076,0.073,0.074,0.076,0.078,0.08,0.08,0.07,0.061,0.054,0.046,0.041,0.039,0.038],"n_stances":117}}},{"subject":"F16","mass_kg":75.75,"foot_scale":1.105,"speed_mps":3.67,"biomech":{"hs_ankle_deg":-4.0,"peak_mtp_deg":-27.8},"scuff":{"FR3":{"pct_gt20N":6.9,"pct_gt100N":4.07,"peak_fz_n":4898.0,"pct_bouts_gt50N":49.5,"med_sim_knee_deg":58.4,"med_ref_knee_deg":90.8,"med_dknee_deg":-30.0},"Dev3":{"pct_gt20N":4.58,"pct_gt100N":3.27,"peak_fz_n":4069.9,"pct_bouts_gt50N":50.2,"med_sim_knee_deg":59.7,"med_ref_knee_deg":87.7,"med_dknee_deg":-26.9}},"parvo":{"fr3_w_kg":14.48,"dev3_w_kg":14.83,"mean_w_kg":14.65,"pct":2.42,"trial2_pct":1.6,"b1_b4_drift_pct":-1.4,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-10.83,"motion_root_z_dev3_mm":-11.82,"d_motion_root_z_mm":-0.99,"cols_neg10":0},"startup_audit":{"b_flim":459,"a_flim":0,"b_inv":186,"a_inv":0,"b_ep0":908,"a_ep0":0},"train_final":{"ep_len":292.8,"sim_rew":0.65,"flim":5.4,"inv":0.2,"mtp":0.0},"holdout":{"n_clips":4,"n_failed":0,"norm_return":0.7,"mpjpe_mm":65.5,"joint_mae_deg":5.57,"fz_rmse_n":234.9,"uu_cot_pct":-0.32,"uu_pow_pct":-0.53,"bh_cot_pct":-0.34,"u10_cot_pct":-0.27},"all_clips":{"n_clips":35,"n_failed":0,"norm_return":0.708,"mpjpe_mm":65.3,"joint_mae_deg":5.57,"fz_rmse_n":211.1,"fx_rmse_n":83.8,"fy_rmse_n":100.8,"fr3_w_kg":16.9,"dev3_w_kg":16.92,"mean_w_kg":16.91,"uu_cot_pct":0.33,"uu_pow_pct":0.14,"bh_cot_pct":0.38,"u10_cot_pct":0.32,"by_group_fr3":{"adductors":2.251,"dorsiflexors":0.792,"gluteals":4.219,"hamstrings":1.02,"hip_flexors":1.531,"plantarflexors":2.687,"quadriceps":3.197},"by_group_dev3":{"adductors":2.283,"dorsiflexors":0.838,"gluteals":4.295,"hamstrings":1.019,"hip_flexors":1.521,"plantarflexors":2.533,"quadriceps":3.234},"components_fr3":{"basal":1.2,"activation_maintenance":5.794,"shortening_lengthening":2.129,"mechanical_work":4.154},"components_dev3":{"basal":1.2,"activation_maintenance":5.787,"shortening_lengthening":2.094,"mechanical_work":4.154},"top_muscles":{"FR3":{"vaslat":1.4621128180399425,"soleus":1.4463228751033765,"glmax2":1.0582074673093889,"glmed1":0.782914197925019,"recfem":0.7305709759416279,"addlong":0.6670317098769102,"vasmed":0.6290008295014874,"iliacus":0.6123237952836516,"glmax1":0.5592493927024232,"glmax3":0.5115852446208494,"tibant":0.49495024946463567},"Dev3":{"vaslat":1.4360405213603629,"soleus":1.3415704840910654,"glmax2":1.039703340455072,"glmed1":0.7887147895709987,"recfem":0.8106522056017782,"addlong":0.6633125885419572,"vasmed":0.6166002451141418,"iliacus":0.6165325956508637,"glmax3":0.5446796774285312,"glmax1":0.5677879632145502}}},"counterfactual":{"total_pct":0.33,"mech_pct":2.17,"kin_pct":-1.84},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.434,0.689,0.944,1.233,1.531,1.772,1.844,1.911,1.919,1.918,1.897,1.87,1.854,1.894,1.939,1.978,2.011,2.042,2.064,2.075,2.06,2.04,2.022,2.005,1.987,1.965,1.943,1.918,1.888,1.851,1.804,1.752,1.696,1.638,1.57,1.493,1.404,1.294,1.179,1.05,0.92,0.8,0.693,0.591,0.512,0.433,0.373,0.318,0.269,0.231,0.193],"sim_std":[0.387,0.466,0.597,0.601,0.558,0.519,0.281,0.151,0.133,0.136,0.138,0.122,0.121,0.102,0.108,0.11,0.113,0.119,0.124,0.137,0.139,0.139,0.136,0.135,0.137,0.142,0.153,0.164,0.174,0.18,0.182,0.184,0.184,0.188,0.191,0.196,0.198,0.197,0.197,0.186,0.175,0.161,0.143,0.128,0.115,0.102,0.09,0.078,0.069,0.063,0.058],"ref_mean":[0.29,0.558,0.827,1.11,1.4,1.658,1.817,1.971,2.037,2.086,2.118,2.131,2.14,2.128,2.114,2.104,2.099,2.11,2.137,2.167,2.192,2.21,2.217,2.213,2.204,2.189,2.167,2.132,2.088,2.031,1.962,1.886,1.799,1.708,1.607,1.499,1.387,1.271,1.156,1.044,0.934,0.825,0.716,0.609,0.509,0.41,0.334,0.265,0.207,0.164,0.121],"ref_std":[0.143,0.174,0.207,0.205,0.188,0.172,0.135,0.109,0.096,0.085,0.084,0.08,0.083,0.085,0.087,0.088,0.091,0.086,0.083,0.082,0.08,0.077,0.076,0.072,0.068,0.063,0.058,0.057,0.058,0.061,0.065,0.068,0.069,0.072,0.073,0.077,0.078,0.077,0.076,0.075,0.073,0.073,0.073,0.073,0.067,0.061,0.053,0.043,0.036,0.03,0.026],"n_stances":282},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[0.333,0.535,0.737,1.022,1.344,1.613,1.735,1.846,1.874,1.899,1.89,1.855,1.832,1.851,1.873,1.896,1.919,1.961,2.013,2.049,2.052,2.046,2.028,2.001,1.975,1.956,1.941,1.93,1.914,1.888,1.846,1.796,1.739,1.679,1.609,1.524,1.429,1.314,1.194,1.068,0.942,0.823,0.716,0.613,0.528,0.445,0.371,0.302,0.242,0.199,0.156],"sim_std":[0.607,0.551,0.569,0.516,0.434,0.38,0.235,0.178,0.149,0.169,0.151,0.14,0.147,0.11,0.115,0.111,0.115,0.115,0.123,0.145,0.146,0.151,0.147,0.145,0.151,0.161,0.174,0.184,0.191,0.195,0.195,0.195,0.196,0.198,0.201,0.203,0.205,0.203,0.201,0.191,0.178,0.164,0.147,0.133,0.12,0.108,0.097,0.085,0.075,0.064,0.055],"ref_mean":[0.253,0.511,0.77,1.075,1.401,1.687,1.871,2.041,2.064,2.067,2.044,2.01,1.984,1.973,1.965,1.967,1.975,2.001,2.039,2.082,2.121,2.15,2.16,2.157,2.145,2.126,2.104,2.076,2.038,1.989,1.928,1.858,1.778,1.694,1.603,1.502,1.398,1.285,1.172,1.061,0.952,0.845,0.737,0.63,0.528,0.427,0.345,0.272,0.21,0.165,0.121],"ref_std":[0.124,0.164,0.205,0.21,0.2,0.187,0.14,0.116,0.109,0.103,0.103,0.098,0.092,0.089,0.088,0.087,0.089,0.085,0.085,0.083,0.078,0.075,0.074,0.07,0.066,0.059,0.054,0.05,0.052,0.055,0.058,0.062,0.063,0.064,0.065,0.068,0.071,0.071,0.072,0.071,0.068,0.067,0.067,0.068,0.065,0.061,0.054,0.044,0.036,0.029,0.023],"n_stances":303}}},{"subject":"F18","mass_kg":70.3,"foot_scale":1.02,"speed_mps":4.07,"biomech":{"hs_ankle_deg":1.6,"peak_mtp_deg":-27.4},"scuff":{"FR3":{"pct_gt20N":8.93,"pct_gt100N":4.47,"peak_fz_n":2912.7,"pct_bouts_gt50N":48.3,"med_sim_knee_deg":66.0,"med_ref_knee_deg":101.1,"med_dknee_deg":-36.5},"Dev3":{"pct_gt20N":5.84,"pct_gt100N":3.87,"peak_fz_n":3168.3,"pct_bouts_gt50N":48.7,"med_sim_knee_deg":66.1,"med_ref_knee_deg":101.4,"med_dknee_deg":-35.9}},"parvo":{"fr3_w_kg":15.47,"dev3_w_kg":15.77,"mean_w_kg":15.62,"pct":1.97,"trial2_pct":0.64,"b1_b4_drift_pct":1.1,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-11.46,"motion_root_z_dev3_mm":-14.28,"d_motion_root_z_mm":-2.82,"cols_neg10":0},"startup_audit":{"b_flim":736,"a_flim":0,"b_inv":548,"a_inv":0,"b_ep0":1064,"a_ep0":0},"train_final":{"ep_len":249.19,"sim_rew":0.58,"flim":58.2,"inv":4.2,"mtp":0.0},"holdout":{"n_clips":4,"n_failed":0,"norm_return":0.664,"mpjpe_mm":64.8,"joint_mae_deg":5.94,"fz_rmse_n":439.6,"uu_cot_pct":2.13,"uu_pow_pct":2.22,"bh_cot_pct":2.44,"u10_cot_pct":2.01},"all_clips":{"n_clips":36,"n_failed":9,"norm_return":0.512,"mpjpe_mm":70.9,"joint_mae_deg":6.05,"fz_rmse_n":499.1,"fx_rmse_n":206.9,"fy_rmse_n":194.0,"fr3_w_kg":20.33,"dev3_w_kg":20.64,"mean_w_kg":20.49,"uu_cot_pct":1.25,"uu_pow_pct":1.5,"bh_cot_pct":1.45,"u10_cot_pct":1.2,"by_group_fr3":{"adductors":2.548,"dorsiflexors":0.889,"gluteals":5.402,"hamstrings":1.151,"hip_flexors":2.2,"plantarflexors":2.863,"quadriceps":4.082},"by_group_dev3":{"adductors":2.657,"dorsiflexors":0.895,"gluteals":5.514,"hamstrings":1.193,"hip_flexors":2.218,"plantarflexors":2.814,"quadriceps":4.149},"components_fr3":{"basal":1.2,"activation_maintenance":6.766,"shortening_lengthening":2.587,"mechanical_work":5.535},"components_dev3":{"basal":1.2,"activation_maintenance":6.791,"shortening_lengthening":2.619,"mechanical_work":5.716},"top_muscles":{"FR3":{"vaslat":1.8766033139126126,"soleus":1.5021352617181647,"glmax2":1.4362061145918896,"glmax3":0.9508743579433696,"recfem":0.95083563175455,"glmax1":0.8649746603102203,"vasmed":0.781257116293068,"iliacus":0.7247856148153354,"addlong":0.702806816908417,"sart":0.693224007647454},"Dev3":{"vaslat":1.9101829240151578,"soleus":1.4671750745976504,"glmax2":1.42660584320562,"glmax3":0.9908335583739949,"recfem":0.9663166501092249,"glmax1":0.870327700752518,"vasmed":0.7926804821806533,"iliacus":0.7330606292403119,"addlong":0.7095752227367887,"sart":0.6963227796193204}}},"counterfactual":{"total_pct":1.25,"mech_pct":0.82,"kin_pct":0.43},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[1.104,1.406,1.708,1.928,2.028,2.124,2.004,1.882,1.823,1.868,1.911,1.946,1.978,2.009,2.018,2.02,2.009,2.007,2.011,2.019,2.028,2.021,2.012,2.005,2.001,1.998,1.997,1.989,1.973,1.949,1.91,1.854,1.794,1.724,1.649,1.572,1.489,1.405,1.316,1.228,1.14,1.057,0.973,0.902,0.835,0.766,0.691,0.615,0.536,0.457,0.378],"sim_std":[1.149,0.952,1.049,1.037,0.831,1.013,0.681,0.456,0.492,0.431,0.456,0.382,0.32,0.28,0.257,0.246,0.216,0.186,0.174,0.164,0.176,0.173,0.164,0.162,0.164,0.171,0.183,0.196,0.209,0.223,0.234,0.24,0.246,0.248,0.25,0.251,0.248,0.247,0.244,0.241,0.24,0.237,0.237,0.243,0.253,0.265,0.26,0.258,0.244,0.222,0.202],"ref_mean":[0.277,0.484,0.692,0.916,1.159,1.402,1.617,1.827,2.015,2.157,2.297,2.376,2.434,2.483,2.513,2.542,2.58,2.62,2.658,2.686,2.708,2.713,2.705,2.693,2.673,2.648,2.611,2.562,2.5,2.429,2.344,2.247,2.147,2.037,1.921,1.8,1.667,1.534,1.396,1.259,1.122,0.991,0.86,0.737,0.617,0.5,0.408,0.316,0.245,0.19,0.135],"ref_std":[0.121,0.145,0.17,0.183,0.184,0.187,0.174,0.16,0.148,0.123,0.107,0.106,0.099,0.102,0.103,0.102,0.095,0.09,0.086,0.079,0.073,0.076,0.074,0.076,0.079,0.081,0.087,0.09,0.093,0.099,0.099,0.103,0.105,0.107,0.111,0.113,0.115,0.118,0.117,0.115,0.113,0.108,0.104,0.099,0.092,0.087,0.074,0.061,0.051,0.039,0.029],"n_stances":218},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[1.298,1.605,1.912,2.084,2.051,2.018,1.952,1.884,1.845,1.87,1.899,1.906,1.907,1.914,1.918,1.926,1.93,1.958,1.992,2.024,2.048,2.061,2.047,2.027,2.003,1.982,1.966,1.951,1.935,1.913,1.873,1.827,1.772,1.708,1.641,1.567,1.49,1.413,1.336,1.259,1.183,1.109,1.034,0.962,0.891,0.819,0.747,0.675,0.596,0.515,0.434],"sim_std":[1.076,0.902,0.991,0.978,0.654,0.724,0.586,0.449,0.488,0.355,0.351,0.347,0.288,0.268,0.232,0.22,0.22,0.209,0.236,0.245,0.244,0.253,0.246,0.246,0.25,0.253,0.261,0.268,0.277,0.288,0.292,0.297,0.3,0.297,0.296,0.29,0.283,0.278,0.27,0.264,0.258,0.253,0.251,0.25,0.253,0.26,0.261,0.265,0.257,0.242,0.228],"ref_mean":[0.257,0.469,0.681,0.91,1.164,1.419,1.636,1.842,2.032,2.152,2.271,2.345,2.388,2.427,2.456,2.485,2.523,2.571,2.619,2.658,2.691,2.715,2.718,2.715,2.704,2.683,2.655,2.612,2.558,2.498,2.418,2.331,2.237,2.133,2.025,1.906,1.781,1.653,1.516,1.379,1.242,1.106,0.971,0.842,0.715,0.591,0.484,0.376,0.291,0.22,0.149],"ref_std":[0.122,0.148,0.176,0.194,0.197,0.203,0.191,0.172,0.156,0.128,0.107,0.103,0.097,0.097,0.094,0.091,0.084,0.08,0.077,0.073,0.068,0.069,0.067,0.067,0.07,0.072,0.077,0.08,0.085,0.091,0.092,0.097,0.101,0.104,0.108,0.109,0.112,0.114,0.114,0.114,0.114,0.112,0.11,0.107,0.103,0.099,0.089,0.079,0.068,0.055,0.042],"n_stances":209}}},{"subject":"F19","mass_kg":62.6,"foot_scale":0.995,"speed_mps":4.01,"biomech":{"hs_ankle_deg":-0.2,"peak_mtp_deg":-28.3},"scuff":{"FR3":{"pct_gt20N":9.17,"pct_gt100N":4.37,"peak_fz_n":2485.8,"pct_bouts_gt50N":48.8,"med_sim_knee_deg":72.4,"med_ref_knee_deg":101.0,"med_dknee_deg":-26.3},"Dev3":{"pct_gt20N":5.49,"pct_gt100N":3.57,"peak_fz_n":2392.1,"pct_bouts_gt50N":50.0,"med_sim_knee_deg":71.5,"med_ref_knee_deg":99.5,"med_dknee_deg":-26.5}},"parvo":{"fr3_w_kg":15.28,"dev3_w_kg":15.47,"mean_w_kg":15.37,"pct":1.2,"trial2_pct":1.77,"b1_b4_drift_pct":-1.6,"anomaly":false},"calibration":{"attachment_mode":"canonical_zero_warp","dz_fr3_mm":0.0,"dz_dev3_mm":0.0,"d_dz_mm":0.0,"pitch_fr3_deg":0.0,"pitch_dev3_deg":0.0,"d_pitch_deg":0.0,"motion_root_z_fr3_mm":-10.54,"motion_root_z_dev3_mm":-11.25,"d_motion_root_z_mm":-0.71,"cols_neg10":0},"startup_audit":{"b_flim":697,"a_flim":0,"b_inv":506,"a_inv":0,"b_ep0":1113,"a_ep0":0},"train_final":{"ep_len":296.18,"sim_rew":0.66,"flim":24.2,"inv":3.8,"mtp":0.0},"holdout":{"n_clips":4,"n_failed":0,"norm_return":0.722,"mpjpe_mm":57.2,"joint_mae_deg":5.26,"fz_rmse_n":328.4,"uu_cot_pct":1.74,"uu_pow_pct":1.81,"bh_cot_pct":2.04,"u10_cot_pct":1.55},"all_clips":{"n_clips":35,"n_failed":0,"norm_return":0.722,"mpjpe_mm":56.7,"joint_mae_deg":5.25,"fz_rmse_n":320.9,"fx_rmse_n":76.0,"fy_rmse_n":90.3,"fr3_w_kg":19.41,"dev3_w_kg":19.85,"mean_w_kg":19.63,"uu_cot_pct":2.41,"uu_pow_pct":2.3,"bh_cot_pct":2.66,"u10_cot_pct":2.17,"by_group_fr3":{"adductors":2.826,"dorsiflexors":0.724,"gluteals":5.099,"hamstrings":1.241,"hip_flexors":2.044,"plantarflexors":2.902,"quadriceps":3.37},"by_group_dev3":{"adductors":2.911,"dorsiflexors":0.793,"gluteals":5.145,"hamstrings":1.287,"hip_flexors":2.077,"plantarflexors":2.894,"quadriceps":3.546},"components_fr3":{"basal":1.2,"activation_maintenance":6.201,"shortening_lengthening":2.347,"mechanical_work":5.521},"components_dev3":{"basal":1.2,"activation_maintenance":6.329,"shortening_lengthening":2.388,"mechanical_work":5.735},"top_muscles":{"FR3":{"vaslat":1.6945883461108078,"soleus":1.6173113862886195,"glmax2":1.31006545931059,"glmax3":0.9525313765457539,"glmax1":0.8348979850684697,"addlong":0.8039295385110917,"vasmed":0.6784848783045357,"sart":0.6975027327740725,"iliacus":0.6832449218472559,"recfem":0.6033993299008891,"glmed1":0.5820825372851024},"Dev3":{"vaslat":1.8036947506110539,"soleus":1.635229047356248,"glmax2":1.3573567890813893,"glmax3":0.9643696286266371,"glmax1":0.846753874888249,"addlong":0.7997875248844972,"vasmed":0.7281662412612239,"sart":0.708160616299017,"iliacus":0.6887788989886234,"glmed1":0.5960647790524066,"recfem":0.5851747509050844}}},"counterfactual":{"total_pct":2.41,"mech_pct":2.76,"kin_pct":-0.35},"grf_stance":{"FR3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[1.197,1.36,1.523,1.67,1.753,1.836,1.919,2.015,2.11,2.205,2.285,2.364,2.403,2.426,2.443,2.417,2.38,2.34,2.295,2.251,2.22,2.202,2.188,2.179,2.168,2.153,2.114,2.069,2.015,1.942,1.867,1.788,1.711,1.635,1.566,1.499,1.433,1.369,1.305,1.237,1.156,1.075,0.985,0.885,0.786,0.691,0.602,0.513,0.44,0.37,0.301],"sim_std":[0.776,0.64,0.571,0.558,0.442,0.358,0.305,0.256,0.23,0.213,0.189,0.187,0.175,0.172,0.189,0.195,0.212,0.23,0.224,0.213,0.199,0.184,0.182,0.185,0.188,0.192,0.198,0.206,0.213,0.214,0.214,0.209,0.201,0.197,0.195,0.195,0.198,0.204,0.214,0.225,0.233,0.243,0.244,0.233,0.224,0.208,0.191,0.175,0.161,0.147,0.133],"ref_mean":[0.325,0.56,0.795,1.032,1.266,1.5,1.706,1.861,2.016,2.146,2.258,2.369,2.464,2.551,2.637,2.708,2.774,2.837,2.891,2.94,2.971,2.98,2.977,2.939,2.884,2.819,2.733,2.645,2.551,2.45,2.346,2.233,2.111,1.986,1.852,1.714,1.575,1.437,1.298,1.162,1.032,0.901,0.78,0.67,0.561,0.473,0.397,0.321,0.264,0.212,0.159],"ref_std":[0.15,0.168,0.187,0.2,0.179,0.161,0.149,0.129,0.113,0.109,0.105,0.103,0.103,0.099,0.098,0.097,0.092,0.089,0.084,0.077,0.075,0.071,0.067,0.067,0.068,0.069,0.071,0.075,0.08,0.085,0.091,0.096,0.103,0.109,0.113,0.116,0.117,0.114,0.111,0.108,0.104,0.1,0.097,0.089,0.081,0.074,0.063,0.052,0.047,0.042,0.037],"n_stances":284},"Dev3":{"pct":[0.0,2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0,36.0,38.0,40.0,42.0,44.0,46.0,48.0,50.0,52.0,54.0,56.0,58.0,60.0,62.0,64.0,66.0,68.0,70.0,72.0,74.0,76.0,78.0,80.0,82.0,84.0,86.0,88.0,90.0,92.0,94.0,96.0,98.0,100.0],"sim_mean":[1.246,1.417,1.587,1.731,1.785,1.838,1.909,2.002,2.094,2.186,2.266,2.347,2.368,2.371,2.366,2.328,2.288,2.257,2.243,2.233,2.226,2.222,2.22,2.2,2.171,2.137,2.078,2.015,1.946,1.872,1.798,1.729,1.663,1.602,1.546,1.493,1.441,1.388,1.334,1.276,1.2,1.124,1.037,0.939,0.841,0.743,0.646,0.549,0.465,0.384,0.304],"sim_std":[0.787,0.643,0.572,0.546,0.397,0.298,0.256,0.202,0.185,0.168,0.148,0.172,0.171,0.196,0.244,0.238,0.236,0.233,0.201,0.184,0.171,0.159,0.16,0.163,0.17,0.183,0.186,0.191,0.194,0.188,0.183,0.177,0.169,0.166,0.164,0.164,0.166,0.172,0.18,0.19,0.198,0.209,0.212,0.205,0.201,0.191,0.179,0.168,0.156,0.144,0.133],"ref_mean":[0.328,0.573,0.817,1.064,1.308,1.551,1.753,1.885,2.017,2.114,2.192,2.27,2.36,2.454,2.55,2.646,2.739,2.823,2.885,2.94,2.97,2.975,2.971,2.931,2.876,2.814,2.731,2.647,2.559,2.467,2.373,2.271,2.158,2.042,1.91,1.772,1.631,1.489,1.348,1.209,1.077,0.946,0.821,0.706,0.591,0.496,0.413,0.331,0.271,0.216,0.161],"ref_std":[0.153,0.174,0.197,0.212,0.187,0.167,0.154,0.127,0.106,0.102,0.101,0.104,0.104,0.106,0.108,0.102,0.095,0.089,0.081,0.07,0.065,0.062,0.06,0.062,0.065,0.068,0.07,0.072,0.075,0.079,0.083,0.089,0.098,0.106,0.112,0.117,0.121,0.117,0.113,0.11,0.106,0.102,0.099,0.093,0.088,0.08,0.069,0.059,0.052,0.045,0.039],"n_stances":300}}}];
+
+    // Reading progress bar
+    window.addEventListener("scroll", () => {
+      const h = document.documentElement;
+      const pct = (h.scrollTop / (h.scrollHeight - h.clientHeight)) * 100;
+      document.getElementById("progress-bar").style.width = Math.min(100, Math.max(0, pct)) + "%";
+    });
+
+    // Theme toggle
+    const themeBtn = document.getElementById("theme-toggle");
+    themeBtn.addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme");
+      const nxt = cur === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", nxt);
+      themeBtn.textContent = nxt === "dark" ? "☀ Light" : "☾ Dark";
+      renderRunner(activeRunner);
+      renderScatter();
+    });
+
+    // Lightbox zoom
+    function openZoom(src) {
+      document.getElementById("lightbox-img").src = src;
+      document.getElementById("lightbox").classList.add("open");
+    }
+
+    // Hero GIF switcher
+    document.querySelectorAll(".cinema-tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".cinema-tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("hero-gif").src = btn.dataset.gif;
+        document.getElementById("hero-meta").textContent = btn.dataset.meta;
+        document.getElementById("hero-cap").innerHTML = btn.dataset.cap;
+      });
+    });
+
+    // Interactive 6-Stage Pipeline
+    const PIPE_DATA = [
+      {
+        title: "01 · Visual3D Motion Cleanup & Leave-One-Out Kabsch",
+        body: "Raw 200 Hz optical mocap contains occasional marker dropouts, 4-marker pair swaps, and transient shank/foot cluster glitches that cause unphysical 7–9 m/s pelvis jumps and 5,000+ °/s joint snaps. Our retargeter replaces hard binary hip/foot switches with continuous pelvis-tracked centers, temporally anchored leave-one-out Kabsch outlier rejection (rejecting 180° pair-swap flips), Hann-smoothed degraded-foot weights, and C¹ zero-slip stance transitions.",
+        metrics: "max_rv (all 10 subjects): 4.00 – 5.01 m/s\nmax_dq (all 10 subjects): 667 – 1,436 °/s\nF02 Dev3_2 51.5s snap:   5,575 → 1,268 °/s\nF16 / F07 velocity blips: 8.3–9.0 → 4.15 m/s\nParallel ingest speed:    ~100 s / subject"
+      },
+      {
+        title: "02 · Zero-Warp Canonical Plantar Surface & Rigid Shoe Alignment",
+        body: "ONE upright weight-bearing anatomical plantar surface (heel Z = ball Z = +12.14 mm, +11.1 mm medial arch lift, oblique MTP break line, exact 0.0000 mm L/R mirror) is shared across all shoes and subjects. FR3 and Dev3 CAD alignments are baked once so runtime mounts are strictly zero-warp (offset = [0,0,0], pitch = roll = yaw = 0°); only a 1-DOF per-trial motion floor datum shift absorbs static-standing foam compression into root_pos[:, 2].",
+        metrics: "Runtime mount offset/rot:    [0,0,0] mm · 0.00° (ALL 10)\nBuried plantar cols (<-10mm): 0 / 40 shoe-feet\nL/R mirror gap diff:         0.0000 mm\nfoot_scale [0.92..1.15] drift: < 0.12 mm heel\nMount confound r(Δz, Mech%): -0.714 → -0.182 (p=0.61)"
+      },
+      {
+        title: "03 · Precomputed Ground-Conforming Passive MTP Resets",
+        body: "Randomly resetting environments onto steep nose-down push-off frames (+49° heel pitch) with passive mtp_angle = 0° previously spawned toes 30–60 mm underground — causing 100% of startup invalid transitions. We precompute the exact quasi-static passive MTP equilibrium angle q_mtp_init ∈ [-55°, toe_rest_deg] per (shoe, frame) via the exact plantar LUT at startup (zero host sync, CUDA-graph safe).",
+        metrics: "Baseline ep0 resets (10 sub): 10,537 flim / 5,800 inv\nPost-fix ep0 resets (10 sub):      0 flim /     0 inv\n10-step startup flim (1024e): 0 – 48 (10/10 < 100)\nPassive MTP range:            [-55°, +5°]\nMTP hard-stop hits:           0 across all 10 runs"
+      },
+      {
+        title: "04 · 2000 Hz Compliant Tendons & Compression-Only Column Bed",
+        body: "The musculoskeletal model couples 100 Hill-type lower-limb muscles (with 10/40 ms activation dynamics and 2000 Hz compliant series-elastic tendons) to a 917–944 column viscoelastic hyperfoam bed with Pasternak shear coupling and a passive MTP spring-damper (k = 30 N·m/rad, c = 0.5). Zero artificial longitudinal bending stiffness is added.",
+        metrics: "Physics substep rate:  2000 Hz (dt = 0.5 ms)\nControl policy rate:    100 Hz (dt = 10 ms)\nActuators:             100 lower-limb MTUs\nShoe contact:          917 (FR3) / 944 (Dev3) cols\nImpedance double-lag:  removed (tau_act = 0.0)"
+      },
+      {
+        title: "05 · Differentiable World-Model RL on a Single Consumer GPU",
+        body: "Policies are trained from scratch per participant using SuperMimic's differentiable world model with a physical shoe-contact prior and 14D constitutive material descriptor. Locked RTX 4070 settings (1024 envs, UTD = 1.0, 12 WM batches, metabolic weight = 3.5, scale = 15 W/kg) converge in 8,000 iterations in ~30 minutes using only 2.9 GB of VRAM.",
+        metrics: "Hardware:       1× NVIDIA RTX 4070 (12 GB)\nVRAM footprint: 2.9 GB allocated\nThroughput:     4.3 – 4.5 it/s (~31 min / 8k)\nClip survival:  234 / 244 clean clips (95.9%)\nTraining noise: 0.0–3.4 inv, 0.0 mtp_stop"
+      },
+      {
+        title: "06 · OpenSim-Faithful Metabolics & Parvo Calorimetry Validation",
+        body: "Recorded 100 Hz rollouts (with 2000 Hz compliant-tendon fiber lengths, velocities, and tendon forces) are evaluated over integer stride windows using Umberger (2010)+Uchida (2016), Umberger (2010), and Bhargava (2004), then benchmarked against blinded Parvo indirect calorimetry (Péronnet & Massicotte: 16.89·VO₂ + 4.84·VCO₂) and 2×2 shoe-swap counterfactuals.",
+        metrics: "Cross-sub W/kg (n=9 QC): r = +0.897 (p = 0.0010)\nCohort mean savings:     +1.68% UU / +1.89% Bh\nParvo cohort mean (n=9): +1.92% (10/10 sign match)\n2×2 pure shoe physics:   +1.21% (72% of total)\nParvo audit flagged:     F15 Bout-1 (+14.3% drift)"
+      }
+    ];
+
+    function renderPipe(idx) {
+      const d = PIPE_DATA[idx];
+      document.getElementById("pipe-detail").innerHTML = `
+        <div>
+          <h3 style="font-size:1.12rem;margin-bottom:0.55rem;">${d.title}</h3>
+          <p style="font-size:0.93rem;color:var(--text-muted);line-height:1.65;">${d.body}</p>
+        </div>
+        <div class="pipe-metrics">${d.metrics.replace(/\n/g, "<br/>")}</div>
+      `;
+    }
+    document.querySelectorAll(".pipe-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".pipe-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        renderPipe(Number(btn.dataset.step));
+      });
+    });
+    renderPipe(0);
+
+    // Helper: CSS var lookup
+    const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+    // Interactive 10-Subject Runner Explorer
+    let activeRunner = "F06";
+    const pillsWrap = document.getElementById("runner-pills");
+    COHORT.forEach(r => {
+      const b = document.createElement("button");
+      b.className = "runner-pill" + (r.subject === activeRunner ? " active" : "") + (r.parvo.anomaly ? " anom" : "");
+      b.textContent = r.subject + (r.parvo.anomaly ? "*" : "");
+      b.title = `${r.subject}: ${r.mass_kg.toFixed(1)} kg, ${r.speed_mps} m/s, Parvo ${r.parvo.pct >= 0 ? "+" : ""}${r.parvo.pct}%`;
+      b.addEventListener("click", () => {
+        activeRunner = r.subject;
+        document.querySelectorAll(".runner-pill").forEach(p => p.classList.remove("active"));
+        b.classList.add("active");
+        renderRunner(activeRunner);
+      });
+      pillsWrap.appendChild(b);
+    });
+
+    function renderRunner(sub) {
+      const r = COHORT.find(x => x.subject === sub);
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const gridC = isDark ? "#1e293b" : "#e2e8f0";
+      const txtC = isDark ? "#cbd5e1" : "#334155";
+      const cFr = isDark ? "#38bdf8" : "#0284c7";
+      const cDv = isDark ? "#fb923c" : "#ea580c";
+      const cGr = isDark ? "#34d399" : "#059669";
+
+      // 1. GRF SVG
+      const svgG = document.getElementById("ex-grf-svg");
+      document.getElementById("ex-grf-sub").textContent = `${r.grf_stance.FR3.n_stances} FR3 / ${r.grf_stance.Dev3.n_stances} Dev3 stances`;
+      const pad = { l: 42, r: 14, t: 18, b: 32 }, W = 420, H = 245;
+      const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+      const maxY = 3.4;
+      const sx = p => pad.l + (p / 100) * pw;
+      const sy = v => pad.t + ph - Math.min(v / maxY, 1.0) * ph;
+
+      let gHtml = "";
+      [0, 1, 2, 3].forEach(yv => {
+        const yy = sy(yv);
+        gHtml += `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="${gridC}" stroke-width="1"/>`;
+        gHtml += `<text x="${pad.l - 7}" y="${yy + 4}" text-anchor="end" font-size="10.5" fill="${txtC}">${yv} BW</text>`;
+      });
+      [0, 25, 50, 75, 100].forEach(xv => {
+        const xx = sx(xv);
+        gHtml += `<line x1="${xx}" y1="${pad.t}" x2="${xx}" y2="${H - pad.b}" stroke="${gridC}" stroke-width="0.8"/>`;
+        gHtml += `<text x="${xx}" y="${H - 12}" text-anchor="middle" font-size="10.5" fill="${txtC}">${xv}%</text>`;
+      });
+
+      [["FR3", cFr], ["Dev3", cDv]].forEach(([sh, col]) => {
+        const d = r.grf_stance[sh];
+        const ptsSim = d.pct.map((p, i) => `${sx(p).toFixed(1)},${sy(d.sim_mean[i]).toFixed(1)}`).join(" ");
+        const ptsRef = d.pct.map((p, i) => `${sx(p).toFixed(1)},${sy(d.ref_mean[i]).toFixed(1)}`).join(" ");
+        const upper = d.pct.map((p, i) => `${sx(p).toFixed(1)},${sy(d.sim_mean[i] + d.sim_std[i]).toFixed(1)}`);
+        const lower = d.pct.map((p, i) => `${sx(p).toFixed(1)},${sy(Math.max(0, d.sim_mean[i] - d.sim_std[i])).toFixed(1)}`).reverse();
+        gHtml += `<polygon points="${upper.concat(lower).join(" ")}" fill="${col}" fill-opacity="0.14"/>`;
+        gHtml += `<polyline points="${ptsRef}" fill="none" stroke="${col}" stroke-width="1.6" stroke-dasharray="5,4" opacity="0.85"/>`;
+        gHtml += `<polyline points="${ptsSim}" fill="none" stroke="${col}" stroke-width="2.5"/>`;
+      });
+      gHtml += `<text x="${W - pad.r}" y="12" text-anchor="end" font-size="10.5" font-weight="700" fill="${cFr}">━ FR3  <tspan fill="${cDv}">━ Dev3</tspan>  <tspan fill="${txtC}" font-weight="500">╌ Force Plate</tspan></text>`;
+      svgG.innerHTML = gHtml;
+
+      // 2. Muscle-Group SVG
+      const svgM = document.getElementById("ex-mus-svg");
+      const groups = [
+        ["gluteals", "Gluteals"], ["quadriceps", "Quadriceps"], ["plantarflexors", "Plantarflexors"],
+        ["adductors", "Adductors"], ["hip_flexors", "Hip Flexors"], ["hamstrings", "Hamstrings"], ["dorsiflexors", "Dorsiflexors"]
+      ];
+      const maxM = Math.max(...groups.map(([k]) => Math.max(r.all_clips.by_group_fr3[k], r.all_clips.by_group_dev3[k]))) * 1.24;
+      const mPadL = 94, mPadR = 50, mW = 400 - mPadL - mPadR;
+      let mHtml = "";
+      groups.forEach(([k, lab], i) => {
+        const y0 = 14 + i * 32;
+        const vf = r.all_clips.by_group_fr3[k], vd = r.all_clips.by_group_dev3[k];
+        const wf = (vf / maxM) * mW, wd = (vd / maxM) * mW;
+        const pct = ((vd - vf) / vf) * 100;
+        const pCol = pct >= 0 ? cGr : cDv;
+        mHtml += `<text x="${mPadL - 8}" y="${y0 + 14}" text-anchor="end" font-size="11" font-weight="600" fill="${txtC}">${lab}</text>`;
+        mHtml += `<rect x="${mPadL}" y="${y0}" width="${wf.toFixed(1)}" height="10" rx="3" fill="${cFr}"/>`;
+        mHtml += `<rect x="${mPadL}" y="${y0 + 11}" width="${wd.toFixed(1)}" height="10" rx="3" fill="${cDv}"/>`;
+        mHtml += `<text x="${mPadL + Math.max(wf, wd) + 6}" y="${y0 + 14}" font-size="10.5" font-weight="700" fill="${pCol}">${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</text>`;
+      });
+      svgM.innerHTML = mHtml;
+
+      // 3. Stats Card
+      const surv = r.all_clips.n_clips - r.all_clips.n_failed;
+      const fmtP = v => v === null ? "—" : (v >= 0 ? "+" : "") + v.toFixed(2) + "%";
+      document.getElementById("ex-stats-card").innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.55rem;">
+          <h3 style="font-size:1.1rem;font-family:var(--font-mono);">${r.subject}${r.parvo.anomaly ? " *" : ""}</h3>
+          <span class="badge pos">${surv}/${r.all_clips.n_clips} clips</span>
+        </div>
+        <div class="stat-line"><span class="stat-k">Mass / Speed</span><span class="stat-v">${r.mass_kg.toFixed(1)} kg · ${r.speed_mps} m/s</span></div>
+        <div class="stat-line"><span class="stat-k">MPJPE / Fz RMSE</span><span class="stat-v">${r.all_clips.mpjpe_mm} mm · ${r.all_clips.fz_rmse_n} N</span></div>
+        <div class="stat-line"><span class="stat-k">Parvo Power (W/kg)</span><span class="stat-v">${r.parvo.fr3_w_kg} vs ${r.parvo.dev3_w_kg}</span></div>
+        <div class="stat-line"><span class="stat-k">Sim Power (Umb+Uch)</span><span class="stat-v">${r.all_clips.fr3_w_kg} vs ${r.all_clips.dev3_w_kg}</span></div>
+        <div class="stat-line"><span class="stat-k">Parvo Δ (PRE / T2)</span><span class="stat-v" style="color:var(--green);">${fmtP(r.parvo.pct)} / ${fmtP(r.parvo.trial2_pct)}</span></div>
+        <div class="stat-line"><span class="stat-k">Sim CoT Δ (UU / Bh)</span><span class="stat-v" style="color:var(--accent);">${fmtP(r.all_clips.uu_cot_pct)} / ${fmtP(r.all_clips.bh_cot_pct)}</span></div>
+        <div class="stat-line"><span class="stat-k">2×2 Mech / Kin Δ</span><span class="stat-v">${fmtP(r.counterfactual.mech_pct)} / ${fmtP(r.counterfactual.kin_pct)}</span></div>
+        <div class="stat-line"><span class="stat-k">Mount / Motion Δroot_z</span><span class="stat-v">Zero-warp · ${r.calibration.d_motion_root_z_mm >= 0 ? "+" : ""}${r.calibration.d_motion_root_z_mm} mm</span></div>
+        <div class="stat-line"><span class="stat-k">Strike Ank / Peak MTP</span><span class="stat-v">${r.biomech.hs_ankle_deg >= 0 ? "+" : ""}${r.biomech.hs_ankle_deg}° · ${r.biomech.peak_mtp_deg}°</span></div>
+      `;
+    }
+
+    // Interactive Scatter Explorer (default directly to Held-Out Shoe Difference!)
+    let scatterMode = "ho_uu";
+    document.querySelectorAll("#scatter-modes .ctrl-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#scatter-modes .ctrl-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        scatterMode = btn.dataset.mode;
+        renderScatter();
+      });
+    });
+    document.getElementById("excl-f15").addEventListener("change", renderScatter);
+
+    function pearson(xs, ys) {
+      const n = xs.length;
+      const mx = xs.reduce((a, b) => a + b, 0) / n;
+      const my = ys.reduce((a, b) => a + b, 0) / n;
+      let num = 0, dx = 0, dy = 0;
+      for (let i = 0; i < n; i++) {
+        num += (xs[i] - mx) * (ys[i] - my);
+        dx += (xs[i] - mx) ** 2;
+        dy += (ys[i] - my) ** 2;
+      }
+      const r = num / Math.sqrt(dx * dy);
+      const slope = num / dx;
+      const intercept = my - slope * mx;
+      return { r, slope, intercept, mx, my };
+    }
+
+    function renderScatter() {
+      const exclF15 = document.getElementById("excl-f15").checked;
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const gridC = isDark ? "#1e293b" : "#e2e8f0";
+      const txtC = isDark ? "#cbd5e1" : "#334155";
+      const cFr = isDark ? "#38bdf8" : "#0284c7";
+      const cDv = isDark ? "#fb923c" : "#ea580c";
+
+      let pts = [];
+      let xLab = "", yLab = "", unit = "", xMin = 0, xMax = 5, yMin = -1, yMax = 6;
+      if (scatterMode === "abs_w") {
+        xLab = "Measured Parvo Gross Power (W/kg)";
+        yLab = "Simulated Umb+Uch Gross Power (W/kg)";
+        unit = "W/kg";
+        xMin = 11.4; xMax = 17.6; yMin = 12.0; yMax = 20.6;
+        pts = COHORT.map(r => ({ r, x: r.parvo.mean_w_kg, y: r.all_clips.mean_w_kg }));
+      } else if (scatterMode === "all_uu") {
+        xLab = "Measured Parvo Savings (%)";
+        yLab = "Simulated All-Clips Umb+Uch CoT (%)";
+        unit = "%";
+        xMin = -0.3; xMax = exclF15 ? 5.0 : 8.8; yMin = -0.5; yMax = 5.6;
+        pts = COHORT.map(r => ({ r, x: r.parvo.pct, y: r.all_clips.uu_cot_pct }));
+      } else if (scatterMode === "all_bh") {
+        xLab = "Measured Parvo Savings (%)";
+        yLab = "Simulated All-Clips Bhargava CoT (%)";
+        unit = "%";
+        xMin = -0.3; xMax = exclF15 ? 5.0 : 8.8; yMin = -0.5; yMax = 5.9;
+        pts = COHORT.map(r => ({ r, x: r.parvo.pct, y: r.all_clips.bh_cot_pct }));
+      } else {
+        xLab = "Measured Parvo Savings (%)";
+        yLab = "Simulated Held-Out Umb+Uch CoT (%)";
+        unit = "%";
+        xMin = -0.3; xMax = exclF15 ? 5.0 : 8.8; yMin = -1.4; yMax = 4.2;
+        pts = COHORT.filter(r => r.holdout.uu_cot_pct !== null).map(r => ({ r, x: r.parvo.pct, y: r.holdout.uu_cot_pct }));
+      }
+
+      const fitPts = exclF15 ? pts.filter(p => !p.r.parvo.anomaly) : pts;
+      const stats = pearson(fitPts.map(p => p.x), fitPts.map(p => p.y));
+      const mae = fitPts.reduce((a, p) => a + Math.abs(p.y - p.x), 0) / fitPts.length;
+      const bias = fitPts.reduce((a, p) => a + (p.y - p.x), 0) / fitPts.length;
+      const signMatch = fitPts.filter(p => (p.x > 0 && p.y > 0) || (p.x < 0 && p.y < 0)).length;
+
+      const W = 540, H = 340, pad = { l: 58, r: 22, t: 20, b: 46 };
+      const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+      const sx = x => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
+      const sy = y => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
+
+      let sHtml = "";
+      for (let i = 0; i <= 4; i++) {
+        const xv = xMin + (i / 4) * (xMax - xMin);
+        const yv = yMin + (i / 4) * (yMax - yMin);
+        sHtml += `<line x1="${sx(xv)}" y1="${pad.t}" x2="${sx(xv)}" y2="${H - pad.b}" stroke="${gridC}" stroke-width="1"/>`;
+        sHtml += `<text x="${sx(xv)}" y="${H - pad.b + 18}" text-anchor="middle" font-size="11" fill="${txtC}">${xv.toFixed(1)}</text>`;
+        sHtml += `<line x1="${pad.l}" y1="${sy(yv)}" x2="${W - pad.r}" y2="${sy(yv)}" stroke="${gridC}" stroke-width="1"/>`;
+        sHtml += `<text x="${pad.l - 10}" y="${sy(yv) + 4}" text-anchor="end" font-size="11" fill="${txtC}">${yv.toFixed(1)}</text>`;
+      }
+
+      // Identity line
+      const id0 = Math.max(xMin, yMin), id1 = Math.min(xMax, yMax);
+      if (id1 > id0) {
+        sHtml += `<line x1="${sx(id0)}" y1="${sy(id0)}" x2="${sx(id1)}" y2="${sy(id1)}" stroke="#94a3b8" stroke-dasharray="6,5" stroke-width="1.4"/>`;
+      }
+
+      // Regression line
+      const rx0 = xMin, rx1 = xMax;
+      const ry0 = stats.slope * rx0 + stats.intercept, ry1 = stats.slope * rx1 + stats.intercept;
+      sHtml += `<line x1="${sx(rx0)}" y1="${sy(Math.max(yMin, Math.min(yMax, ry0)))}" x2="${sx(rx1)}" y2="${sy(Math.max(yMin, Math.min(yMax, ry1)))}" stroke="${cFr}" stroke-width="2.2" opacity="0.8"/>`;
+
+      // Axis labels
+      sHtml += `<text x="${pad.l + pw / 2}" y="${H - 8}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${txtC}">${xLab}</text>`;
+      sHtml += `<text x="16" y="${pad.t + ph / 2}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${txtC}" transform="rotate(-90 16 ${pad.t + ph / 2})">${yLab}</text>`;
+
+      // Points
+      pts.forEach((p, idx) => {
+        const cx = sx(p.x), cy = sy(p.y);
+        const isAnom = p.r.parvo.anomaly;
+        const faded = isAnom && exclF15;
+        sHtml += `<g class="sc-pt" data-idx="${idx}" style="cursor:pointer;opacity:${faded ? 0.35 : 1};">
+          <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7.5" fill="${isAnom ? (isDark ? '#0f172a' : '#ffffff') : cFr}" stroke="${isAnom ? cDv : (isDark ? '#f8fafc' : '#0f172a')}" stroke-width="2"/>
+          <text x="${(cx + 10).toFixed(1)}" y="${(cy - 6).toFixed(1)}" font-size="11" font-weight="700" fill="${isAnom ? cDv : txtC}">${p.r.subject}${isAnom ? "*" : ""}</text>
+        </g>`;
+      });
+
+      const svg = document.getElementById("scatter-svg");
+      svg.innerHTML = sHtml;
+
+      // Tooltip binding
+      const tip = document.getElementById("scatter-tooltip");
+      svg.querySelectorAll(".sc-pt").forEach(g => {
+        const p = pts[Number(g.dataset.idx)];
+        g.addEventListener("mouseenter", e => {
+          tip.innerHTML = `
+            <div style="font-weight:800;font-size:0.9rem;margin-bottom:0.25rem;">${p.r.subject} · ${p.r.mass_kg.toFixed(1)} kg · ${p.r.speed_mps} m/s</div>
+            <div>Parvo: <strong>${p.x.toFixed(2)} ${unit}</strong></div>
+            <div>Simulated: <strong>${p.y.toFixed(2)} ${unit}</strong></div>
+            <div>Diff (Sim − Parvo): <strong>${(p.y - p.x) >= 0 ? "+" : ""}${(p.y - p.x).toFixed(2)} ${unit}</strong></div>
+            <div style="color:#94a3b8;margin-top:0.25rem;">MPJPE ${p.r.all_clips.mpjpe_mm} mm · Fz RMSE ${p.r.all_clips.fz_rmse_n} N</div>
+          `;
+          tip.style.opacity = "1";
+        });
+        g.addEventListener("mousemove", e => {
+          tip.style.left = (e.clientX + 14) + "px";
+          tip.style.top = (e.clientY - 12) + "px";
+        });
+        g.addEventListener("mouseleave", () => { tip.style.opacity = "0"; });
+        g.addEventListener("click", () => {
+          activeRunner = p.r.subject;
+          document.querySelectorAll(".runner-pill").forEach(b => b.classList.toggle("active", b.textContent.replace("*","") === activeRunner));
+          renderRunner(activeRunner);
+          document.getElementById("explorer").scrollIntoView({ behavior: "smooth" });
+        });
+      });
+
+      document.getElementById("scatter-summary").innerHTML = `
+        <div style="font-size:0.75rem;font-weight:800;text-transform:uppercase;letter-spacing:0.07em;color:var(--accent);margin-bottom:0.55rem;">Live Statistics (n = ${fitPts.length})</div>
+        <div class="stat-line"><span class="stat-k">Pearson r / R²</span><span class="stat-v">${stats.r >= 0 ? "+" : ""}${stats.r.toFixed(3)} / ${(stats.r**2).toFixed(3)}</span></div>
+        <div class="stat-line"><span class="stat-k">Cohort Mean (Parvo)</span><span class="stat-v" style="color:var(--green);">${stats.mx.toFixed(2)} ${unit}</span></div>
+        <div class="stat-line"><span class="stat-k">Cohort Mean (Sim)</span><span class="stat-v" style="color:var(--accent);">${stats.my.toFixed(2)} ${unit}</span></div>
+        <div class="stat-line"><span class="stat-k">Mean Bias (Sim − Parvo)</span><span class="stat-v">${bias >= 0 ? "+" : ""}${bias.toFixed(2)} ${unit}</span></div>
+        <div class="stat-line"><span class="stat-k">Mean Absolute Error</span><span class="stat-v">${mae.toFixed(2)} ${unit}</span></div>
+        ${scatterMode !== "abs_w" ? `<div class="stat-line"><span class="stat-k">Sign Agreement</span><span class="stat-v" style="color:var(--green);">${signMatch} / ${fitPts.length}</span></div>` : ""}
+        <p style="font-size:0.78rem;color:var(--text-soft);margin-top:0.7rem;line-height:1.45;">
+          Tip: Hover any runner dot for details, or <strong>click any dot</strong> to jump straight to that runner in the Interactive Explorer above.
+        </p>
+      `;
+    }
+
+    // Populate Full 10-Subject Table
+    const tbody = document.querySelector("#cohort-table tbody");
+    COHORT.forEach(r => {
+      const surv = r.all_clips.n_clips - r.all_clips.n_failed;
+      const tr = document.createElement("tr");
+      const fmt = v => (v >= 0 ? "+" : "") + v.toFixed(2) + "%";
+      tr.innerHTML = `
+        <td>${r.subject}${r.parvo.anomaly ? "*" : ""}</td>
+        <td>${r.mass_kg.toFixed(1)} kg</td>
+        <td>${r.speed_mps.toFixed(2)}</td>
+        <td>${surv}/${r.all_clips.n_clips}</td>
+        <td>${r.all_clips.mpjpe_mm.toFixed(1)} mm</td>
+        <td>${r.all_clips.fz_rmse_n.toFixed(0)} N</td>
+        <td>${r.train_final.flim.toFixed(0)} / ${r.train_final.inv.toFixed(1)} / ${r.train_final.mtp.toFixed(0)}</td>
+        <td>${r.parvo.mean_w_kg.toFixed(2)}</td>
+        <td>${r.all_clips.mean_w_kg.toFixed(2)}</td>
+        <td><span class="badge pos">${fmt(r.parvo.pct)}</span></td>
+        <td><span class="badge pos">${fmt(r.all_clips.uu_cot_pct)}</span></td>
+        <td><span class="badge pos">${fmt(r.all_clips.bh_cot_pct)}</span></td>
+        <td><span class="badge ${r.counterfactual.mech_pct >= 0 ? 'pos' : 'neg'}">${fmt(r.counterfactual.mech_pct)}</span></td>
+        <td>${fmt(r.counterfactual.kin_pct)}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+
+    // Copy BibTeX
+    document.getElementById("copy-bib").addEventListener("click", () => {
+      const txt = document.getElementById("bib-text").textContent;
+      navigator.clipboard.writeText(txt).then(() => {
+        const btn = document.getElementById("copy-bib");
+        btn.textContent = "Copied ✓";
+        setTimeout(() => btn.textContent = "Copy BibTeX", 1600);
+      });
+    });
+
+    // Initial render
+    renderRunner(activeRunner);
+    renderScatter();
+  </script>
+</body>
+</html>

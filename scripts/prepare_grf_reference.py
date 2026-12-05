@@ -72,7 +72,7 @@ def prepare(
         cop.append(values[:, 0, 0])
     cop = np.column_stack(cop)
     feet = tuple(side + marker for side in "RL" for marker in (*FOOT, "TOE"))
-    feet_name, markers = read("motion_processed_targets.txt", feet, ("X", "Y"), "TARGET", "PROCESSED")
+    feet_name, markers = read("motion_processed_targets.txt", feet, ("X", "Y", "Z"), "TARGET", "PROCESSED")
     if not name == analog_name == force_name == feet_name or len(analog) != len(force) or len(point) != len(markers):
         raise ValueError(f"{trial}: force and motion exports do not share the same recording and clocks")
     point, analog, force = point[:, 0, 0], analog[:, 0, 0], force[:, 0, 0]
@@ -81,7 +81,9 @@ def prepare(
     for clock in (point, analog):
         if not np.isfinite(clock).all() or not (np.diff(clock) > 0).all():
             raise ValueError(f"{trial}: expected increasing finite timestamps")
-    centroids = markers.reshape(len(point), 2, len(FOOT) + 1, 2).mean(axis=2)
+    centroids = markers.reshape(len(point), 2, len(FOOT) + 1, 3).mean(axis=2)
+    z_floor = float(np.nanpercentile(centroids[..., 2], 5))
+    cop_3d = np.column_stack((cop, np.full(len(cop), z_floor, dtype=cop.dtype)))
     with np.load(clip, allow_pickle=False) as data:
         motion = dict(data)
     frames = len(motion["root_pos"])
@@ -158,17 +160,21 @@ def prepare(
         start, stop = analog[group[[0, -1]]]
         if start < time[0] or stop > time[-1] or not 0.100 <= stop - start <= 0.330:
             continue
-        # Apply the same plate-side checks as the prescribed-pose force fit.
+        # Apply 3D foot-to-CoP distance (using floor Z) so a fast overhead swing foot never steals mid-stance frames.
         peak = group[force[group] > 0.5 * np.max(force[group])]
-        centers = np.stack([np.interp(analog[peak], point, c) for c in centroids.reshape(len(point), 4).T], axis=-1)
-        distances = np.linalg.norm(centers.reshape(-1, 2, 2) - cop[peak, None], axis=-1)
-        distances = distances[np.isfinite(distances).all(axis=1)]
-        if len(distances) < 20:
+        centers = np.stack([np.interp(analog[peak], point, c) for c in centroids.reshape(len(point), 6).T], axis=-1)
+        centers = centers.reshape(-1, 2, 3)
+        distances_3d = np.linalg.norm(centers - cop_3d[peak, None], axis=-1)
+        distances_xy = np.linalg.norm(centers[..., :2] - cop[peak, None], axis=-1)
+        fin = np.isfinite(distances_3d).all(axis=1)
+        distances_3d, distances_xy = distances_3d[fin], distances_xy[fin]
+        if len(distances_3d) < 20:
             continue
-        median = np.median(distances, axis=0)
-        side = int(np.argmin(median))
-        agreement = float((np.argmin(distances, axis=1) == side).mean())
-        if median[side] > 0.145 or median[1 - side] - median[side] < 0.035 or agreement < 0.95:
+        median_3d = np.median(distances_3d, axis=0)
+        median_xy = np.median(distances_xy, axis=0)
+        side = int(np.argmin(median_3d))
+        agreement = float((np.argmin(distances_3d, axis=1) == side).mean())
+        if median_xy[side] > 0.145 or median_3d[1 - side] - median_3d[side] < 0.035 or agreement < 0.95:
             continue
         measured = (time >= start - 0.001) & (time <= stop + 0.001)
         values = np.interp(time[measured], analog, force)

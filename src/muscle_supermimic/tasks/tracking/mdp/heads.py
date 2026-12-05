@@ -306,7 +306,7 @@ def _grf_reward(error: torch.Tensor, bw: float, scale_bw: float, wide_bw: float)
 
 def mimic_grf(
     h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False,
-    flight_zero: bool = False,
+    flight_zero: bool = False, flight_scale_bw: float = 0.0,
 ) -> torch.Tensor:
     """Track per-foot vertical load. With ``flight_zero``, also penalize loads during confirmed flight against 0."""
     target, valid = h.motion.grf_z_n, h.motion.grf_z_valid
@@ -317,12 +317,18 @@ def mimic_grf(
     mean_sq = diff.square().sum(-1) / measured.sum(-1).clamp(min=1)
     if flight_zero and h.motion.grf_z_flight is not None:
         flight = h.motion.grf_z_flight[ctx.f]
-        mean_sq = mean_sq + torch.where(flight, load, 0.0).square().sum(-1) / flight.sum(-1).clamp(min=1)
+        flight_sq = torch.where(flight, load, 0.0).square().sum(-1) / flight.sum(-1).clamp(min=1)
+        if flight_scale_bw > 0:
+            r_stance = _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
+            r_flight = _grf_reward(flight_sq, h.body_weight_n, flight_scale_bw, scale_bw)
+            return r_stance * r_flight
+        mean_sq = mean_sq + flight_sq
     return _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
 
 
 def mimic_grf_xy(
     h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.25, wide_bw: float = 0.0, flight_zero: bool = False,
+    flight_scale_bw: float = 0.0,
 ) -> torch.Tensor:
     """Track per-foot horizontal shear forces (Fx, Fy). With ``flight_zero``, also penalize flight shear against 0."""
     target, valid = h.motion.grf_xy_n, h.motion.grf_z_valid
@@ -333,9 +339,14 @@ def mimic_grf_xy(
     mean_sq = diff.square().sum((-1, -2)) / (2 * measured.sum(-1).clamp(min=1))
     if flight_zero and h.motion.grf_z_flight is not None:
         flight = h.motion.grf_z_flight[ctx.f]
-        mean_sq = mean_sq + (
+        flight_sq = (
             torch.where(flight.unsqueeze(-1), grf_xy, 0.0).square().sum((-1, -2)) / (2 * flight.sum(-1).clamp(min=1))
         )
+        if flight_scale_bw > 0:
+            r_stance = _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
+            r_flight = _grf_reward(flight_sq, h.body_weight_n, flight_scale_bw, scale_bw)
+            return r_stance * r_flight
+        mean_sq = mean_sq + flight_sq
     return _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
 
 

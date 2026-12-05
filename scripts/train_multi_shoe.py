@@ -56,6 +56,54 @@ def write_motion_lists(out: Path) -> tuple[Path, Path]:
     return train_list, held_list
 
 
+def balance_shoe_clips(train_list: Path, out: Path) -> Path:
+    """Select a 1:1 shoe-balanced, trial- and time-window-matched clip list into ``out/multi-train-balanced.txt``."""
+    clips = [Path(p) for p in motion_files(str(train_list))]
+    by_shoe_trial: dict[tuple[str, str], list[Path]] = {}
+    for p in clips:
+        norm = str(p).replace("\\", "/").lower()
+        shoe = "dev3" if "/dev3/" in norm else "fr3"
+        m = re.search(r"_(\d+)$", p.stem)
+        trial = m.group(1) if m else "0"
+        by_shoe_trial.setdefault((shoe, trial), []).append(p)
+
+    fr3_trials = {t for s, t in by_shoe_trial if s == "fr3"}
+    dev3_trials = {t for s, t in by_shoe_trial if s == "dev3"}
+    shared_trials = sorted(fr3_trials & dev3_trials)
+
+    def _pick_matched(fr_list: list[Path], dv_list: list[Path]) -> tuple[list[Path], list[Path]]:
+        k = min(len(fr_list), len(dv_list))
+        fr_by_tag = {p.parent.name: p for p in fr_list}
+        dv_by_tag = {p.parent.name: p for p in dv_list}
+        common_tags = sorted(set(fr_by_tag) & set(dv_by_tag))
+        if len(common_tags) >= k:
+            chosen = common_tags[:k]
+            return [fr_by_tag[t] for t in chosen], [dv_by_tag[t] for t in chosen]
+        idx_f = np.linspace(0, len(fr_list) - 1, k, dtype=int)
+        idx_d = np.linspace(0, len(dv_list) - 1, k, dtype=int)
+        return [fr_list[i] for i in idx_f], [dv_list[i] for i in idx_d]
+
+    selected: list[Path] = []
+    if shared_trials:
+        for t in shared_trials:
+            fs, ds = _pick_matched(sorted(by_shoe_trial[("fr3", t)]), sorted(by_shoe_trial[("dev3", t)]))
+            selected.extend(fs)
+            selected.extend(ds)
+    else:
+        fr_all = sorted(p for (s, _), ps in by_shoe_trial.items() if s == "fr3" for p in ps)
+        dv_all = sorted(p for (s, _), ps in by_shoe_trial.items() if s == "dev3" for p in ps)
+        fs, ds = _pick_matched(fr_all, dv_all)
+        selected.extend(fs)
+        selected.extend(ds)
+
+    bal_list = out / "multi-train-balanced.txt"
+    bal_list.write_text("\n".join(str(p.resolve()) for p in selected) + "\n", encoding="utf-8")
+    n_fr = sum(1 for p in selected if "/fr3/" in str(p).replace("\\", "/").lower())
+    n_dv = len(selected) - n_fr
+    print(f"[Balance] {len(clips)} -> {len(selected)} clips (FR3={n_fr}, Dev3={n_dv}, shared_trials={shared_trials})", flush=True)
+    return bal_list
+
+
 def evaluate_checkpoint(out: Path, checkpoint: Path, mount: dict, subject_scale: dict, held_list: Path):
     out.mkdir(parents=True, exist_ok=True)
     env_yaml = checkpoint.resolve().parent / "params" / "env.yaml"
@@ -135,6 +183,29 @@ def main():
     parser.add_argument("--no-material", action="store_true", help="Disable per-shoe 14D material descriptor ablation")
     parser.add_argument("--metabolic-weight", type=float, default=3.5, help="Metabolic cost reward weight (0 disables)")
     parser.add_argument("--metabolic-scale", type=float, default=15.0, help="Metabolic reward exponential scale (W/kg)")
+    parser.add_argument("--muscle-effort-weight", type=float, default=None, help="Override muscle_effort reward weight")
+    parser.add_argument("--qpos-weight", type=float, default=None, help="Override mimic_qpos reward weight")
+    parser.add_argument("--qpos-wexp", type=float, default=None, help="Override mimic_qpos exponential scale w_exp")
+    parser.add_argument("--grf-weight", type=float, default=None, help="Override mimic_grf reward weight")
+    parser.add_argument("--grf-xy-weight", type=float, default=None, help="Override mimic_grf_xy reward weight")
+    parser.add_argument("--speed-weight", type=float, default=None, help="Override mimic_forward_speed reward weight")
+    parser.add_argument(
+        "--flight-zero",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Penalize mid-swing ground contact against 0 on mimic_grf and mimic_grf_xy (default: enabled)",
+    )
+    parser.add_argument(
+        "--flight-scale-bw",
+        type=float,
+        default=0.04,
+        help="Sharp BW scale for mid-swing flight_zero penalty on mimic_grf (0 uses stance scale_bw; default: 0.04)",
+    )
+    parser.add_argument(
+        "--balance-shoes",
+        action="store_true",
+        help="Train on a 1:1 shoe-balanced, trial-matched subset of clips (written to <out>/multi-train-balanced.txt)",
+    )
     parser.add_argument("--rigid-tendons", action="store_true", help="Disable compliant series-elastic tendon physics")
     parser.add_argument("--no-anti-cocontract", action="store_true", help="Disable activation-smoothing / effort preset")
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
@@ -204,7 +275,24 @@ def main():
     if args.metabolic_weight > 0:
         cfg.env.rewards["metabolic_cost"].weight = float(args.metabolic_weight)
         cfg.env.rewards["metabolic_cost"].params["scale_w_kg"] = float(args.metabolic_scale)
+    for grf_term, xy_scale in (("mimic_grf", 1.0), ("mimic_grf_xy", 0.75)):
+        if grf_term in cfg.env.rewards:
+            cfg.env.rewards[grf_term].params["flight_zero"] = bool(args.flight_zero)
+            if args.flight_zero and args.flight_scale_bw > 0:
+                cfg.env.rewards[grf_term].params["flight_scale_bw"] = float(args.flight_scale_bw * xy_scale)
+    if args.qpos_weight is not None:
+        cfg.env.rewards["mimic_qpos"].weight = float(args.qpos_weight)
+    if args.qpos_wexp is not None:
+        cfg.env.rewards["mimic_qpos"].params["w_exp"] = float(args.qpos_wexp)
+    if args.grf_weight is not None and "mimic_grf" in cfg.env.rewards:
+        cfg.env.rewards["mimic_grf"].weight = float(args.grf_weight)
+    if args.grf_xy_weight is not None and "mimic_grf_xy" in cfg.env.rewards:
+        cfg.env.rewards["mimic_grf_xy"].weight = float(args.grf_xy_weight)
+    if args.speed_weight is not None and "mimic_forward_speed" in cfg.env.rewards:
+        cfg.env.rewards["mimic_forward_speed"].weight = float(args.speed_weight)
     motion = cfg.env.commands["motion"]
+    if args.balance_shoes:
+        train_list = balance_shoe_clips(train_list, args.out)
     motion.motion_file = str(train_list)
     motion.compliant_tendons = not args.rigid_tendons
     if not args.no_anti_cocontract:
@@ -212,7 +300,11 @@ def main():
         # physiological lag; keep activation-aware allocation without double-filtering impedance commands.
         cfg.agent.impedance_tau_act = 0.0
         cfg.agent.impedance_act_aware = True
-        cfg.env.rewards["muscle_effort"].weight = 2.0
+        cfg.env.rewards["muscle_effort"].weight = (
+            float(args.muscle_effort_weight) if args.muscle_effort_weight is not None else 2.0
+        )
+    elif args.muscle_effort_weight is not None:
+        cfg.env.rewards["muscle_effort"].weight = float(args.muscle_effort_weight)
     prior_motion = prior_env["commands"]["motion"]
     for key in ("sampling_mode", "lookahead", "stride", "gamma", "bin_seconds", "init_activation", "bin_fix", "fail_reset"):
         setattr(motion, key, yaml.safe_load(prior_motion[key]))

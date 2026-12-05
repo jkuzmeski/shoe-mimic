@@ -266,6 +266,8 @@ def test_subject_scale_matches_mass_geometry_and_muscle_geometry():
     orig = compiled_model(locomotion=True, digital_shoes=True)
     assert not np.allclose(m.actuator_lengthrange, orig.actuator_lengthrange)
     assert np.all(m.actuator_lengthrange[:, 0] < m.actuator_lengthrange[:, 1])
+    np.testing.assert_allclose(m.actuator_gainprm[:, 2] / orig.actuator_gainprm[:, 2], 66.5 / 75.337, rtol=1e-5)
+    np.testing.assert_allclose(m.actuator_biasprm[:, 2] / orig.actuator_biasprm[:, 2], 66.5 / 75.337, rtol=1e-5)
     d_orig = mujoco.MjData(orig)
     mujoco.mj_kinematics(orig, d_orig)
     w_orig = np.linalg.norm(d_orig.xpos[orig.body("femur_l").id] - d_orig.xpos[orig.body("femur_r").id])
