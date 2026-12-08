@@ -104,8 +104,10 @@ class TrackingHeads:
         m = motion
         self.ref_q, self.ref_qd = kin.full_joint_state(m.q, m.qd)
         tracked_joints = [i for i, name in enumerate(kin.info.joint_names) if name not in passive_joints]
+        passive_joint_idx = [i for i, name in enumerate(kin.info.joint_names) if name in passive_joints]
         self.n_tracked_joints = len(tracked_joints)
         self.tracked_joints = torch.as_tensor(tracked_joints, device=self.ref_q.device) if passive_joints else slice(None)
+        self.passive_joint_idx = torch.as_tensor(passive_joint_idx, device=self.ref_q.device, dtype=torch.long)
         Rp = m.root_R @ kin.R_off.T
         w_body = _mv(Rp.transpose(-1, -2), m.root_w)
         self.ref_root_qvel = torch.cat((m.root_v, w_body), -1)
@@ -252,6 +254,14 @@ def mimic_qpos(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     return torch.exp(-w_exp * (e + rot_angle(h.motion.root_R[f], ctx.S[1])))
 
 
+def mimic_passive_mtp(h: TrackingHeads, ctx: StepCtx, w_exp: float = 10.0) -> torch.Tensor:
+    """Softly track measured RTOE/LTOE passive MTP angles via proximal ankle/knee/hip coordination."""
+    if h.passive_joint_idx.numel() == 0:
+        return torch.ones(ctx.f.shape, device=ctx.f.device, dtype=h.ref_q.dtype)
+    error = (h.ref_q[ctx.f] - h.joints(ctx)[0])[..., h.passive_joint_idx]
+    return torch.exp(-w_exp * (error ** 2).mean(-1))
+
+
 def mimic_qvel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     f = ctx.f
     error = (h.ref_qd[f] - h.joints(ctx)[1])[..., h.tracked_joints]
@@ -270,14 +280,20 @@ def mimic_root_vel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor
     return torch.exp(-w_exp * ((h.ref_root_vel[ctx.f] - vel) ** 2).mean(-1))
 
 
-def mimic_forward_speed(h: TrackingHeads, ctx: StepCtx) -> torch.Tensor:
-    """Track mean clip speed along its direction of travel, with a 1 m/s reward width."""
+def _forward_speed(h: TrackingHeads, ctx: StepCtx) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (actual_forward_speed, target_clip_speed) projected onto the clip travel direction."""
     target = h.motion.clip_velocity_xy[h.motion.clip_id[ctx.f]]
     speed = torch.linalg.vector_norm(target, dim=-1)
     vel = ctx.S[2][..., :2]
     projected = (vel * target).sum(-1) / speed.clamp_min(1e-6)
     forward = torch.where(speed > 1e-6, projected, torch.linalg.vector_norm(vel, dim=-1))
-    return (1 + (forward - speed).square()).reciprocal()
+    return forward, speed
+
+
+def mimic_forward_speed(h: TrackingHeads, ctx: StepCtx, scale_mps: float = 1.0) -> torch.Tensor:
+    """Track mean clip speed along its direction of travel, with configurable Cauchy width (m/s)."""
+    forward, speed = _forward_speed(h, ctx)
+    return (1.0 + ((forward - speed) / max(scale_mps, 1e-6)).square()).reciprocal()
 
 
 def mimic_rpos(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
@@ -363,8 +379,10 @@ def metabolic_cost(
     scale_w_kg: float = 20.0,
     compliant_tendons: bool = True,
     use_uchida_recruitment: bool = True,
+    use_cot: bool = False,
+    basal_w_kg: float = 1.2,
 ) -> torch.Tensor:
-    """Reward low OpenSim Umberger (2010) + Uchida (2016) net metabolic power in (0, 1]."""
+    """Reward low Umberger (2010) + Uchida (2016) metabolic power (W/kg) or gross CoT (J/kg/m)."""
     L, Ld, _ = h.muscles(ctx)
     f_act_cap = ctx.cache["f_act_cap"]
     power_w_kg = h.metabolics.net_power_w_kg(
@@ -376,7 +394,12 @@ def metabolic_cost(
         compliant_tendons=compliant_tendons,
         use_uchida_recruitment=use_uchida_recruitment,
     )
-    return torch.exp(-w_exp * power_w_kg / max(scale_w_kg, 1e-6))
+    if use_cot:
+        forward, _ = _forward_speed(h, ctx)
+        metric = (power_w_kg + basal_w_kg) / forward.clamp_min(1.0)
+    else:
+        metric = power_w_kg
+    return torch.exp(-w_exp * metric / max(scale_w_kg, 1e-6))
 
 
 # MuscleMimic's MeanRelativeSiteDeviationWithRootTerminalStateHandler, sigmoid-softened in imagination

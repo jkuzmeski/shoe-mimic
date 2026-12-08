@@ -10,6 +10,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 from scipy.optimize import least_squares
+from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 
 from muscle_supermimic.assets.robots import mshuman700
@@ -496,11 +497,107 @@ def project_shod(
     return positions, joints, info.indep_names, quality
 
 
+def _extract_mtp_angles_from_toe_markers(
+    trial: Path,
+    window: slice,
+    to_world: np.ndarray,
+    static_feet: list[np.ndarray],
+    dynamic_feet: list[np.ndarray],
+    foot_weights: list[np.ndarray],
+    foot_rotations: list[np.ndarray],
+    toe_rest_deg: tuple[float, float],
+) -> np.ndarray | None:
+    """Estimate bilateral signed MTP dorsiflexion angles (rad) from RTOE/LTOE markers relative to static standing."""
+    toe_labels = ("RTOE", "LTOE")
+    try:
+        _, s_toe = read_table(trial / "static_all_targets.txt", toe_labels, ("X", "Y", "Z"), "TARGET", "ORIGINAL")
+        _, d_toe = read_table(trial / "motion_processed_targets.txt", toe_labels, ("X", "Y", "Z"), "TARGET", "PROCESSED")
+    except ValueError:
+        return None
+    s_toe = np.nanmedian(s_toe @ to_world.T, axis=0)  # (2, 3)
+    d_toe = d_toe[window] @ to_world.T  # (T, 2, 3)
+    if not np.isfinite(s_toe).all():
+        return None
+
+    n_frames = len(d_toe)
+    lo_rad, hi_rad = float(np.deg2rad(-55.0)), float(np.deg2rad(5.0))
+    out = np.empty((n_frames, 2), dtype=np.float64)
+    for side_i in range(2):
+        # FOOT order: (CAL1, CAL2, CAL3, MT1H, MT5H) -> heel_mid = mean(CAL2, CAL3), ball = mean(MT1H, MT5H).
+        sf = static_feet[side_i]
+        heel_s = 0.5 * (sf[1] + sf[2])
+        ball_s = 0.5 * (sf[3] + sf[4])
+        # Lateral->medial axis on right foot (+Y left); medial->lateral on left foot (+Y left) so
+        # cross(vr, vt) . ax < 0 matches toe-up dorsiflexion (negative mtp_angle in MS-Human-700).
+        ax_s = (sf[3] - sf[4]) if side_i == 0 else (sf[4] - sf[3])
+        ax_norm = float(np.linalg.norm(ax_s))
+        if ax_norm < 1e-6:
+            return None
+        ax_s = ax_s / ax_norm
+
+        def _signed_angle(vr: np.ndarray, vt: np.ndarray, ax: np.ndarray) -> np.ndarray:
+            vr_p = vr - np.sum(vr * ax, axis=-1, keepdims=True) * ax
+            vt_p = vt - np.sum(vt * ax, axis=-1, keepdims=True) * ax
+            vr_n = np.linalg.norm(vr_p, axis=-1, keepdims=True)
+            vt_n = np.linalg.norm(vt_p, axis=-1, keepdims=True)
+            vr_u = vr_p / np.maximum(vr_n, 1e-8)
+            vt_u = vt_p / np.maximum(vt_n, 1e-8)
+            return np.arctan2(np.sum(np.cross(vr_u, vt_u) * ax, axis=-1), np.sum(vr_u * vt_u, axis=-1))
+
+        ang_static = float(_signed_angle(ball_s - heel_s, s_toe[side_i] - ball_s, ax_s))
+        rot = foot_rotations[side_i]
+        heel_d = _predict_rigid_point(sf, dynamic_feet[side_i], foot_weights[side_i], rot, heel_s)
+        ball_d = _predict_rigid_point(sf, dynamic_feet[side_i], foot_weights[side_i], rot, ball_s)
+        ax_d = np.einsum("tij,j->ti", rot, ax_s)
+        ang_dyn = _signed_angle(ball_d - heel_d, d_toe[:, side_i] - ball_d, ax_d)
+        rel = ang_dyn - ang_static
+        valid = np.isfinite(rel)
+        if not np.any(valid):
+            return None
+        if not np.all(valid):
+            idx = np.arange(n_frames)
+            rel = np.interp(idx, idx[valid], rel[valid])
+        rel = _smooth_temporal(rel, radius=2)
+        out[:, side_i] = np.clip(np.deg2rad(float(toe_rest_deg[side_i])) + rel, lo_rad, hi_rad)
+    return out
+
+
+def _shoe_static_level_pitch_rad(
+    anchors: np.ndarray, top_bonded: np.ndarray, rest_rot: np.ndarray
+) -> float:
+    """Sagittal pitch (rad, + = toes-down around +Y left) resting the shoe outsole flat on z = 0."""
+    pts = anchors[top_bonded] @ rest_rot.T if np.any(top_bonded) else anchors @ rest_rot.T
+    if len(pts) < 4:
+        return 0.0
+    x, z = pts[:, 0], pts[:, 2]
+    xmin, xmax = float(x.min()), float(x.max())
+    length = xmax - xmin
+    if length < 1e-4:
+        return 0.0
+    hull = ConvexHull(np.column_stack((x, z)))
+    verts = hull.vertices
+    for k in range(len(verts)):
+        p0, p1 = pts[verts[k]], pts[verts[(k + 1) % len(verts)]]
+        if p0[0] > p1[0]:
+            p0, p1 = p1, p0
+        dx = float(p1[0] - p0[0])
+        if dx < 0.15 * length:
+            continue
+        slope = float(p1[2] - p0[2]) / dx
+        if float(np.min(z - (p0[2] + slope * (x - p0[0])))) >= -1e-4:
+            s0 = (float(p0[0]) - xmin) / length
+            s1 = (float(p1[0]) - xmin) / length
+            if s0 <= 0.45 and s1 >= 0.50:
+                return float(np.arctan(slope))
+    return 0.0
+
+
 def import_clip(
     trial: Path, output: Path, start: int, frames: int | None, speed: float | None,
     shoe_artifacts: tuple[Path, Path] | None = None, shoe_height_offset: float = 0.0,
     zero_slip: bool = False, subject_scale: SubjectScale | str | Path | None = None,
     *, shoe_mounts: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+    shoe_toe_rest_deg: tuple[float, float] | None = None,
 ) -> dict:
     if not np.isfinite(shoe_height_offset) or (shoe_artifacts is None and shoe_height_offset != 0.0):
         raise ValueError("A finite shoe height offset requires both shoe artifacts")
@@ -663,6 +760,7 @@ def import_clip(
     static_targets = np.empty_like(rest_rot)
     targets = np.empty((len(clock), *rest_rot.shape))
     shoe_targets = []
+    shoe_level_pitches_deg = [0.0, 0.0]
     leg_markers = static[column:].reshape(2, 4, 3)
     for i in range(2):
         hip, knee, ankle = static_centers[i]
@@ -676,6 +774,18 @@ def import_clip(
         heel = foot[heel_markers].mean(axis=0)
         foot_forward = foot[3:].mean(axis=0) - heel
         foot_frame = segment_frame(np.cross(up, foot_forward), up)
+        anchors = None
+        if shoe_artifacts is not None:
+            side = SIDES[i].lower()
+            shoe = scale_shoe_footprint(load_foot_shoe(shoe_artifacts[i], side), foot_scale_from_model(model, side))
+            mount = (0.,) * 6 if shoe_mounts is None else shoe_mounts[i]
+            anchors = mounted_anchors(shoe, side, mount[:3], *mount[3:], model=model)
+            # In static standing on a flat floor, the shoe outsole (not calcn) sits horizontal:
+            # pitch calcn toes-down by the shoe's lower-hull heel-to-ball drop angle.
+            level_pitch = _shoe_static_level_pitch_rad(anchors, shoe.column_bed.top_bonded, rest_rot[i, 2])
+            shoe_level_pitches_deg[i] = float(np.rad2deg(level_pitch))
+            c, s = float(np.cos(level_pitch)), float(np.sin(level_pitch))
+            foot_frame = foot_frame @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
         rest_hip, rest_knee, rest_ankle = rest_centers[i]
         frames_at_rest = np.stack((
             segment_frame(np.array([0.0, 1.0, 0.0]), rest_hip - rest_knee),
@@ -684,11 +794,7 @@ def import_clip(
         ))
         static_targets[i] = np.stack((femur, shank, foot_frame)) @ frames_at_rest.swapaxes(-1, -2) @ rest_rot[i]
         targets[:, i] = np.stack(rotations[1 + 3 * i:4 + 3 * i], axis=1) @ static_targets[i]
-        if shoe_artifacts is not None:
-            side = SIDES[i].lower()
-            shoe = scale_shoe_footprint(load_foot_shoe(shoe_artifacts[i], side), foot_scale_from_model(model, side))
-            mount = (0.,) * 6 if shoe_mounts is None else shoe_mounts[i]
-            anchors = mounted_anchors(shoe, side, mount[:3], *mount[3:], model=model)
+        if anchors is not None:
             static_rotation = static_targets[i, 2]
             static_calcn = ankle + foot_frame @ (data.xpos[segment_ids[i, 2]] - rest_ankle)
             sole_z = float((anchors @ static_rotation.T)[:, 2].min() + static_calcn[2])
@@ -799,6 +905,7 @@ def import_clip(
         "belt_speed_m_s": belt_speed,
         "belt_speed_source": "manifest" if speed is None else "command-line override",
         "static_ground_offset_m": float(ground_offset),
+        "shoe_static_level_pitch_deg_r_l": [round(p, 3) for p in shoe_level_pitches_deg],
         "cluster_median_rms_mm_pelvis_r_thigh_shank_foot_l_thigh_shank_foot": (1000 * np.median(rms, axis=1)).tolist(),
         "leg_segment_order": ["right thigh/shank/foot", "left thigh/shank/foot"],
         "segment_median_error_deg": np.median(segment_error, axis=0).tolist(),
@@ -868,6 +975,24 @@ def import_clip(
         }
         if shoe_mounts is not None:
             report["shod_projection"]["fixed_mounts_xyz_pitch_roll_yaw_right_then_left"] = shoe_mounts
+        if shoe_toe_rest_deg is not None:
+            mtp_angles = _extract_mtp_angles_from_toe_markers(
+                trial,
+                window,
+                to_world,
+                [static[cluster_slices[3 + 3 * i]] for i in range(2)],
+                [dynamic[:, cluster_slices[3 + 3 * i]] for i in range(2)],
+                [inliers[3 + 3 * i] for i in range(2)],
+                [rotations[3 + 3 * i] for i in range(2)],
+                shoe_toe_rest_deg,
+            )
+            if mtp_angles is not None and "mtp_angle_r" not in joint_names:
+                joint_pos = np.concatenate((joint_pos, mtp_angles), axis=1)
+                joint_names = list(joint_names) + ["mtp_angle_r", "mtp_angle_l"]
+                report["shod_projection"]["mtp_from_toe_markers_deg_p05_p50_p95"] = {
+                    "right": np.round(np.rad2deg(np.percentile(mtp_angles[:, 0], [5, 50, 95])), 2).tolist(),
+                    "left": np.round(np.rad2deg(np.percentile(mtp_angles[:, 1], [5, 50, 95])), 2).tolist(),
+                }
     report_path = output.with_suffix(".qc.json")
     report_json = json.dumps(report, indent=2, allow_nan=False) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -195,3 +195,29 @@ def test_torch_metabolic_cost_differentiable_and_matches_numpy():
     }
     np_net_w_kg = umberger2010_uchida2016(states, params, use_uchida_recruitment=True)["net_w"] / params.body_mass_kg
     assert np.allclose(p_rigid_mid.numpy(), np_net_w_kg, rtol=1e-3, atol=1e-3)
+
+
+def test_auto_length_scale_pennation_and_volume_pcsa_scaling():
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.tasks.tracking.mdp.metabolics import RAJAGOPAL_PENNATION_ANGLE_RAD, pennation_cos
+
+    scale = SubjectScale(mass_kg=58.0, pelvis_width_scale=1.10, femur_scale=(1.08, 1.08), tibia_scale=(1.06, 1.06))
+    m0 = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=SubjectScale()).spec_fn().compile()
+    ms = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=scale).spec_fn().compile()
+
+    span0 = np.maximum(m0.actuator_lengthrange[:, 1] - m0.actuator_lengthrange[:, 0], 1e-4)
+    spans = np.maximum(ms.actuator_lengthrange[:, 1] - ms.actuator_lengthrange[:, 0], 1e-4)
+    p_auto = extract_muscle_params(ms, body_mass_kg=58.0)
+    p_expl = extract_muscle_params(ms, body_mass_kg=58.0, length_scale=spans / span0)
+    np.testing.assert_allclose(p_auto.l_opt, p_expl.l_opt, rtol=1e-6)
+    np.testing.assert_allclose(p_auto.mass, p_expl.mass, rtol=1e-6)
+
+    # Handsfield/Rajagopal volume PCSA scaling keeps bilateral lower-limb muscle mass fraction invariant (~20.35% BW).
+    p0 = extract_muscle_params(m0, body_mass_kg=75.337)
+    assert p_auto.mass.sum() / 58.0 == pytest.approx(p0.mass.sum() / 75.337, rel=1e-3)
+
+    # Rajagopal (2016) pennation angles are populated and constant-volume cos(alpha) decreases as fiber shortens.
+    sol_i = list(p_auto.names).index("soleus_r")
+    assert p_auto.pennation_angle_rad is not None
+    assert p_auto.pennation_angle_rad[sol_i] == pytest.approx(RAJAGOPAL_PENNATION_ANGLE_RAD["soleus"])
+    assert pennation_cos(np.array([0.8]), np.array([p_auto.pennation_angle_rad[sol_i]]))[0] < np.cos(p_auto.pennation_angle_rad[sol_i])

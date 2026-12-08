@@ -66,6 +66,13 @@ def _fv_curve(vn: float) -> float:
     return 1.4
 
 
+@wp.func
+def _pennation_cos(lm: float, sin_a0: float) -> float:
+    """Constant-volume pennation cosine cos(alpha(lm)) for h = l_opt * sin(alpha_0) = const."""
+    sin_a = wp.min(sin_a0 / wp.max(lm, 0.4), 0.90)
+    return wp.sqrt(wp.max(1.0 - sin_a * sin_a, 0.01))
+
+
 @wp.kernel
 def _reset_fiber_length_ids(
     env_ids: wp.array[int],
@@ -73,12 +80,15 @@ def _reset_fiber_length_ids(
     trn_id: wp.array[int],
     l_opt: wp.array[float],
     l_t_slack: wp.array[float],
+    sin_alpha0: wp.array[float],
     l_m_norm: wp.array2d[float],
 ):
     idx, m = wp.tid()
     w = env_ids[idx]
     t = trn_id[m]
-    lm = (ten_length[w, t] - l_t_slack[m]) / wp.max(l_opt[m], 1.0e-4)
+    dx = wp.max(ten_length[w, t] - l_t_slack[m], 0.0) / wp.max(l_opt[m], 1.0e-4)
+    sa0 = sin_alpha0[m]
+    lm = wp.sqrt(dx * dx + sa0 * sa0)
     l_m_norm[w, m] = wp.clamp(lm, 0.5, 1.3)
 
 
@@ -89,12 +99,15 @@ def _reset_fiber_length_masked(
     trn_id: wp.array[int],
     l_opt: wp.array[float],
     l_t_slack: wp.array[float],
+    sin_alpha0: wp.array[float],
     l_m_norm: wp.array2d[float],
 ):
     w, m = wp.tid()
     if mask[w]:
         t = trn_id[m]
-        lm = (ten_length[w, t] - l_t_slack[m]) / wp.max(l_opt[m], 1.0e-4)
+        dx = wp.max(ten_length[w, t] - l_t_slack[m], 0.0) / wp.max(l_opt[m], 1.0e-4)
+        sa0 = sin_alpha0[m]
+        lm = wp.sqrt(dx * dx + sa0 * sa0)
         l_m_norm[w, m] = wp.clamp(lm, 0.5, 1.3)
 
 
@@ -110,6 +123,7 @@ def _step_compliant_tendons(
     f_max: wp.array[float],
     l_opt: wp.array[float],
     l_t_slack: wp.array[float],
+    sin_alpha0: wp.array[float],
     dt: float,
     vmax: float,
     eps0: float,
@@ -130,9 +144,10 @@ def _step_compliant_tendons(
     lm = l_m_norm[w, m]
     lo = l_opt[m]
     lts = l_t_slack[m]
+    cos_a = _pennation_cos(lm, sin_alpha0[m])
 
-    # 1. Series-elastic tendon strain and force (zero when slack).
-    l_t = L_mtu - lm * lo
+    # 1. Series-elastic tendon strain and force (zero when slack), with constant-volume pennation.
+    l_t = L_mtu - lm * lo * cos_a
     eps = (l_t - lts) / wp.max(lts, 1.0e-4)
     f_t_norm = float(0.0)
     if eps > 0.0:
@@ -140,9 +155,9 @@ def _step_compliant_tendons(
         f_t_norm = wp.min(beta * (wp.exp(arg) - 1.0), 2.5)
     f_t = f_max[m] * f_t_norm
 
-    # 2. Hill force-velocity equilibrium: a * fl(lm) * fv(v) + b * v = f_t_norm - fp(lm).
+    # 2. Hill force-velocity equilibrium along fiber axis: (a * fl * fv + fp + b * v) * cos(alpha) = f_t_norm.
     afl = a * _fl_curve(lm)
-    rhs = f_t_norm - _fp_curve(lm)
+    rhs = (f_t_norm / cos_a) - _fp_curve(lm)
     v_lo = float(-1.0)
     v_hi = float(1.0)
     # 7 bisection steps on [-1, 1] -> < 0.008 resolution, strictly monotonic & branch-safe.
@@ -209,15 +224,19 @@ class CompliantTendonPhysics:
         torch_dev = str(sim.device)
 
         params = extract_muscle_params(model)
+        pen = params.pennation_angle_rad if params.pennation_angle_rad is not None else np.zeros(self.nm)
+        sin_a0 = np.sin(pen)
+        cos_a0 = np.cos(pen)
         # Calibrate tendon slack length to MS-Human-700's lengthrange so every muscle operates
-        # near optimal fiber length l_m ~ 0.95 at mid-range while preserving anatomical l_opt.
+        # near optimal fiber length l_m ~ 0.95 at mid-range while preserving subject-scaled l_opt and pennation.
         lr_mid = 0.5 * (params.lr0 + params.lr1)
-        l_t_slack = np.maximum(lr_mid - 0.95 * params.l_opt, 0.02)
+        l_t_slack = np.maximum(lr_mid - 0.95 * params.l_opt * cos_a0, 0.02)
 
         self.trn_id_wp = wp.array(model.actuator_trnid[:, 0].astype(np.int32), dtype=wp.int32, device=self.device)
         self.f_max_wp = wp.array(params.f_max.astype(np.float32), dtype=float, device=self.device)
         self.l_opt_wp = wp.array(params.l_opt.astype(np.float32), dtype=float, device=self.device)
         self.l_t_slack_wp = wp.array(l_t_slack.astype(np.float32), dtype=float, device=self.device)
+        self.sin_alpha0_wp = wp.array(sin_a0.astype(np.float32), dtype=float, device=self.device)
         self.l_m_norm_wp = wp.ones((self.nworld, self.nm), dtype=float, device=self.device)
         self.step_v_fiber_wp = wp.zeros((self.nworld, self.nm), dtype=float, device=self.device)
         self.step_f_tendon_wp = wp.zeros((self.nworld, self.nm), dtype=float, device=self.device)
@@ -262,7 +281,10 @@ class CompliantTendonPhysics:
                 wp.launch(
                     _reset_fiber_length_masked,
                     (self.nworld, self.nm),
-                    inputs=[self._reset_mask_wp, d.ten_length, self.trn_id_wp, self.l_opt_wp, self.l_t_slack_wp],
+                    inputs=[
+                        self._reset_mask_wp, d.ten_length, self.trn_id_wp, self.l_opt_wp, self.l_t_slack_wp,
+                        self.sin_alpha0_wp,
+                    ],
                     outputs=[self.l_m_norm_wp],
                     device=self.device,
                 )
@@ -273,7 +295,10 @@ class CompliantTendonPhysics:
                 wp.launch(
                     _reset_fiber_length_ids,
                     (int(ids_i32.numel()), self.nm),
-                    inputs=[wp.from_torch(ids_i32, dtype=wp.int32), d.ten_length, self.trn_id_wp, self.l_opt_wp, self.l_t_slack_wp],
+                    inputs=[
+                        wp.from_torch(ids_i32, dtype=wp.int32), d.ten_length, self.trn_id_wp, self.l_opt_wp,
+                        self.l_t_slack_wp, self.sin_alpha0_wp,
+                    ],
                     outputs=[self.l_m_norm_wp],
                     device=self.device,
                 )
@@ -306,6 +331,7 @@ class CompliantTendonPhysics:
                     self.f_max_wp,
                     self.l_opt_wp,
                     self.l_t_slack_wp,
+                    self.sin_alpha0_wp,
                     self.dt,
                     self.vmax,
                     self.eps0,

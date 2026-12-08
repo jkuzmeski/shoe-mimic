@@ -1,9 +1,10 @@
 """Build ONE canonical anatomical plantar surface + zero-warp canonical shoe artifacts (FR3 & Dev3).
 
 First-principles foot-to-shoe attachment:
-1. ONE canonical anatomical foot (from upright 3D foot scan 0002-B.obj, pressed 4 mm onto a flat
-   weight-bearing glass floor with 0.8 mm smooth softplus rounding) registered to MS-Human-700's
-   neutral right foot skeleton, plus an EXACT Y-mirror left foot. Identical across ALL shoes and subjects.
+1. ONE canonical lasted plantar surface (from the US9 Instron shoe last STL, attachment post cut off,
+   plantar tripod leveled to Z=0, baked-in toe rocker neutralized ahead of the 12° MTP hinge so q_mtp=0
+   is flat standing neutral) registered to MS-Human-700's neutral right foot skeleton, plus an EXACT
+   Y-mirror left foot. Identical across ALL shoes and subjects.
 2. ONE canonical rigid alignment per shoe model (FR3, Dev3) fitted purely geometrically to that ONE
    canonical plantar surface using the exact Warp raycast & MTP kinematics used by ShoeContact.
 3. The rigid CAD-frame rotation is baked cleanly into data/canonical_shoes/{FR3,Dev3}_{right,left}.json
@@ -13,6 +14,7 @@ First-principles foot-to-shoe attachment:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -21,14 +23,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mujoco
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize_scalar
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 import trimesh
 import warp as wp
 
 from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M, TOP_FREE, TOP_PRESSED, _raycast_plantar
 from muscle_supermimic.assets.robots import mshuman700
-from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import SubjectScale
+from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import MTP_AXIS_OBLIQUITY_DEG, SubjectScale
 from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
     _moving_plantar_rays,
     _ToeSurface,
@@ -39,7 +42,9 @@ from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_FOOT_SCAN = Path(r"D:\Biomotions\newton\FeetFinder\0002-B.obj")
+DEFAULT_FOOT_SCAN = Path(r"D:\Biomotions\newton\DigitalInstron\Instron Shoe Last Size 9 6drop merged attachment 1.STL")
+DEFAULT_REAL_FOOT_SCAN = Path(r"D:\Biomotions\newton\FeetFinder\0002-B.obj")
+DEFAULT_HEEL_ARCH_BLEND = 0.30
 DEFAULT_OUT_DIR = ROOT / "data" / "canonical_shoes"
 
 SHOE_SPECS = {
@@ -47,11 +52,15 @@ SHOE_SPECS = {
         "right_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/FR3/shoe/digital_shoe_right.json",
         "left_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/FR3/shoe/digital_shoe.json",
         "mass_kg": 0.173,
+        "mtp_stiffness_nm_rad": 81.7,
+        "measured_bending_stiffness_nm_rad": 6.7,
     },
     "Dev3": {
         "right_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/Dev3/shoe/digital_shoe_right.json",
         "left_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/Dev3/shoe/digital_shoe.json",
         "mass_kg": 0.204,
+        "mtp_stiffness_nm_rad": 85.3,
+        "measured_bending_stiffness_nm_rad": 10.3,
     },
 }
 
@@ -63,37 +72,223 @@ CONTACT_DEFAULTS = {
 }
 
 
+@wp.kernel
+def _sample_plantar_z(
+    mesh: wp.uint64,
+    pts: wp.array[wp.vec3],
+    z_start: float,
+    max_t: float,
+    out_z: wp.array[float],
+    out_hit: wp.array[int],
+):
+    i = wp.tid()
+    p = pts[i]
+    hit = wp.mesh_query_ray(mesh, wp.vec3(p[0], p[1], z_start), wp.vec3(0.0, 0.0, 1.0), max_t)
+    if hit.result and hit.normal[2] < 0.0:
+        out_z[i] = z_start + hit.t
+        out_hit[i] = 1
+    else:
+        out_z[i] = 0.0
+        out_hit[i] = 0
+
+
+def blend_real_heel_arch(
+    model: mujoco.MjModel,
+    d: mujoco.MjData,
+    last_foot: dict,
+    real_scan: Path,
+    *,
+    alpha: float = DEFAULT_HEEL_ARCH_BLEND,
+    x_blend0: float = 0.020,
+    x_blend1: float = 0.055,
+) -> dict:
+    """Blend anatomical heel pad & medial arch from a real foot scan onto the clean lasted forefoot/toes."""
+    if alpha <= 0.0:
+        return last_foot
+    real_foot = build_canonical_foot(model, d, real_scan)
+    lr, ll = last_foot["right"], last_foot["left"]
+    rr = real_foot["right"]
+
+    hull_last = lr["hull_w"].copy()
+    fhull_last = lr["hull_f"]
+    pv_last = lr["patch_w"]
+
+    # Match real foot's forefoot Y bounds to the lasted foot's Y bounds so medial arch & heel align cleanly.
+    v_real = rr["hull_w"].copy()
+    f_real = rr["hull_f"]
+    l_ball = pv_last[(pv_last[:, 0] > 0.03) & (pv_last[:, 0] < 0.07)]
+    r_ball = v_real[(v_real[:, 0] > 0.03) & (v_real[:, 0] < 0.07)]
+    l_y0, l_y1 = float(l_ball[:, 1].min()), float(l_ball[:, 1].max())
+    r_y0, r_y1 = float(r_ball[:, 1].min()), float(r_ball[:, 1].max())
+    sy_match = (l_y1 - l_y0) / max(r_y1 - r_y0, 1e-6)
+    v_real[:, 1] = 0.5 * (l_y0 + l_y1) + (v_real[:, 1] - 0.5 * (r_y0 + r_y1)) * sy_match
+
+    heel_g = model.geom("calcn_skin_1_r").id
+    heel_center_z = float(d.geom_xpos[heel_g, 2])
+    sole_z = float(lr["sole_z"])
+
+    tri_r = v_real[f_real]
+    nr = np.cross(tri_r[:, 1] - tri_r[:, 0], tri_r[:, 2] - tri_r[:, 0])
+    nrl = np.linalg.norm(nr, axis=1)
+    good_r = (nrl > 1e-12) & (nr[:, 2] < -0.10 * nrl)
+    rp_v, rp_f, _ = trimesh.intersections.slice_faces_plane(
+        v_real, f_real[good_r], [0.0, 0.0, -1.0], [0.0, 0.0, heel_center_z + 0.015],
+    )
+    used_r, inv_r = np.unique(rp_f, return_inverse=True)
+    rp_v = np.ascontiguousarray(rp_v[used_r], dtype=np.float32)
+    rp_f = inv_r.reshape(-1, 3).astype(np.int32)
+
+    dev = "cpu"
+    real_wp = wp.Mesh(
+        points=wp.array(rp_v, dtype=wp.vec3, device=dev),
+        indices=wp.array(rp_f.ravel(), device=dev),
+    )
+
+    n_v = len(hull_last)
+    t = np.clip((hull_last[:, 0] - x_blend0) / max(x_blend1 - x_blend0, 1e-6), 0.0, 1.0)
+    w_x = 1.0 - t * t * (3.0 - 2.0 * t)
+    plantar_mask = (w_x > 1e-4) & (hull_last[:, 2] <= heel_center_z + 0.005)
+
+    pts_wp = wp.array(hull_last.astype(np.float32), dtype=wp.vec3, device=dev)
+    z_wp = wp.empty(n_v, dtype=wp.float32, device=dev)
+    h_wp = wp.empty(n_v, dtype=wp.int32, device=dev)
+    wp.launch(
+        _sample_plantar_z, n_v,
+        inputs=[real_wp.id, pts_wp, float(sole_z - 0.05), 0.12],
+        outputs=[z_wp, h_wp], device=dev,
+    )
+    z_hit = z_wp.numpy().astype(np.float64)
+    is_hit = h_wp.numpy().astype(bool)
+
+    miss_mask = plantar_mask & (~is_hit)
+    if miss_mask.any():
+        tree = cKDTree(rp_v[:, :2])
+        dists, idxs = tree.query(hull_last[miss_mask, :2])
+        z_extrap = np.minimum(rp_v[idxs, 2].astype(np.float64) + 1.2 * dists, heel_center_z + 0.005)
+        z_hit[miss_mask] = np.maximum(hull_last[miss_mask, 2], z_extrap)
+
+    z_taper = np.clip((heel_center_z + 0.005 - hull_last[:, 2]) / 0.015, 0.0, 1.0)
+    w_eff = float(alpha) * w_x * z_taper
+    hull_hyb_r = hull_last.copy()
+    hull_hyb_r[plantar_mask, 2] = (
+        w_eff[plantar_mask] * z_hit[plantar_mask]
+        + (1.0 - w_eff[plantar_mask]) * hull_last[plantar_mask, 2]
+    )
+
+    tri_h = hull_hyb_r[fhull_last]
+    nh = np.cross(tri_h[:, 1] - tri_h[:, 0], tri_h[:, 2] - tri_h[:, 0])
+    nhl = np.linalg.norm(nh, axis=1)
+    good_h = (nhl > 1e-12) & (nh[:, 2] < -0.20 * nhl)
+    pv_hyb_r, pf_hyb_r, _ = trimesh.intersections.slice_faces_plane(
+        hull_hyb_r, fhull_last[good_h], [0.0, 0.0, -1.0], [0.0, 0.0, heel_center_z],
+    )
+    used_h, inv_h = np.unique(pf_hyb_r, return_inverse=True)
+    pv_hyb_r = pv_hyb_r[used_h]
+    pf_hyb_r = inv_h.reshape(-1, 3).astype(np.int32)
+
+    hull_hyb_l = hull_hyb_r.copy()
+    hull_hyb_l[:, 1] *= -1.0
+    pv_hyb_l = pv_hyb_r.copy()
+    pv_hyb_l[:, 1] *= -1.0
+    fhull_hyb_l = fhull_last[:, [0, 2, 1]].copy()
+    pf_hyb_l = pf_hyb_r[:, [0, 2, 1]].copy()
+
+    hx = pv_hyb_r[:, 0]
+    ym = float(np.median(pv_hyb_r[:, 1]))
+    hz_h = float(np.percentile(pv_hyb_r[(hx > -0.10) & (hx < -0.05), 2], 5))
+    hz_b = float(np.percentile(pv_hyb_r[(hx > 0.03) & (hx < 0.075), 2], 10))
+    hz_a = float(np.percentile(pv_hyb_r[(hx > -0.02) & (hx < 0.02) & (pv_hyb_r[:, 1] > ym), 2], 25))
+    print(
+        f"[Hybrid Foot R alpha={alpha:.2f}] verts={len(pv_hyb_r)}, faces={len(pf_hyb_r)} | "
+        f"heel={hz_h*1e3:+.2f}mm, ball={hz_b*1e3:+.2f}mm, med_arch={hz_a*1e3:+.2f}mm (+{(hz_a-hz_h)*1e3:.1f}mm arch lift)"
+    )
+    return {
+        "right": {
+            **lr,
+            "hull_w": hull_hyb_r, "hull_f": fhull_last,
+            "patch_w": pv_hyb_r, "patch_f": pf_hyb_r,
+            "patch_local": ((pv_hyb_r - lr["cal_p"]) @ lr["cal_R"]).astype(np.float32),
+        },
+        "left": {
+            **ll,
+            "hull_w": hull_hyb_l, "hull_f": fhull_hyb_l,
+            "patch_w": pv_hyb_l, "patch_f": pf_hyb_l,
+            "patch_local": ((pv_hyb_l - ll["cal_p"]) @ ll["cal_R"]).astype(np.float32),
+        },
+    }
+
+
+def _flatten_toe_rocker(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    mtp_w: np.ndarray,
+    mtp_ax: np.ndarray,
+    sole_z: float,
+    alpha_rad: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rigidly un-rock the toe half ahead of the MTP plane around the plantar MTP line so q_mtp=0 is flat."""
+    if abs(alpha_rad) < 1e-5:
+        return verts, faces
+    mtp_n = np.cross(mtp_ax, [0.0, 0.0, 1.0])
+    mtp_n /= np.linalg.norm(mtp_n)
+    heel_v, heel_f, _ = trimesh.intersections.slice_faces_plane(verts, faces, -mtp_n, mtp_w)
+    toe_v, toe_f, _ = trimesh.intersections.slice_faces_plane(verts, faces, mtp_n, mtp_w)
+    piv_sole = np.array([mtp_w[0], mtp_w[1], sole_z], dtype=np.float64)
+    R_flat = Rotation.from_rotvec(mtp_ax * alpha_rad).as_matrix()
+    toe_v = piv_sole + (toe_v - piv_sole) @ R_flat.T
+    merged_v = np.vstack([heel_v, toe_v])
+    merged_f = np.vstack([heel_f, toe_f + len(heel_v)]).astype(np.int32)
+    return merged_v, merged_f
+
+
 def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Path) -> dict:
-    """Build ONE upright weight-bearing anatomical right foot (+ exact Y-mirror left foot) on MS-Human-700."""
+    """Build ONE upright weight-bearing lasted right foot (+ exact Y-mirror left foot) on MS-Human-700."""
     src = trimesh.load(foot_scan, force="mesh", process=True)
     v_raw = np.asarray(src.vertices, dtype=np.float64)
     f_raw = np.asarray(src.faces, dtype=np.int32)
+    if float(np.ptp(v_raw, axis=0).max()) > 10.0:
+        v_raw *= 1e-3  # mm -> m
 
-    # 0002-B.obj is Blender Y-up: +X = heel->toe, +Y = UP (ankle cuff), +Z = big-toe side.
     # Map to MS-Human-700 RIGHT foot world convention (+X forward, +Y medial/left, +Z up).
-    v0 = np.column_stack([v_raw[:, 0], v_raw[:, 2], v_raw[:, 1]])
-    f0 = f_raw[:, [0, 2, 1]].copy()
+    # Instron Shoe Last STL is +Z heel->toe, +X medial, +Y up (det=+1 proper rotation).
+    # Legacy Blender Y-up OBJ (e.g. 0002-B.obj) is +X heel->toe, +Z medial, +Y up.
+    ext_raw = np.ptp(v_raw, axis=0)
+    is_instron_last = bool(ext_raw[2] > ext_raw[0])
+    if is_instron_last:
+        v0 = np.column_stack([v_raw[:, 2], v_raw[:, 0], v_raw[:, 1]])
+        f0 = f_raw.copy()
+        # Cut off the Instron upper mounting post + top flange above +36 mm from sole bottom.
+        z_cut = float(v0[:, 2].min()) + 0.036
+        v0, f0, _ = trimesh.intersections.slice_faces_plane(v0, f0, [0.0, 0.0, -1.0], [0.0, 0.0, z_cut])
+        used, inv = np.unique(f0, return_inverse=True)
+        v0 = v0[used]
+        f0 = inv.reshape(-1, 3).astype(np.int32)
+    else:
+        v0 = np.column_stack([v_raw[:, 0], v_raw[:, 2], v_raw[:, 1]])
+        f0 = f_raw[:, [0, 2, 1]].copy()
+
     tri0 = v0[f0]
     n0 = np.cross(tri0[:, 1] - tri0[:, 0], tri0[:, 2] - tri0[:, 0])
     c0 = tri0.mean(axis=1)
     if np.mean(n0[c0[:, 2] < np.percentile(c0[:, 2], 15), 2]) > 0:
         f0 = f0[:, [0, 2, 1]].copy()
 
-    # 1. Align longitudinal axis (+X) using lowest 25 mm of sole
-    sole0 = v0[v0[:, 2] < v0[:, 2].min() + 0.025]
+    # 1. Align longitudinal axis (+X) using lowest 18 mm of sole
+    sole0 = v0[v0[:, 2] < v0[:, 2].min() + 0.018]
     _, eig = np.linalg.eigh(np.cov(sole0[:, :2].T))
     pa = eig[:, 1]
     if pa[0] < 0:
         pa = -pa
     v1 = (v0 - v0.mean(axis=0)) @ Rotation.from_euler("z", -np.arctan2(pa[1], pa[0])).as_matrix().T
+    # Verify medial (+Y) handedness: medial toe apex sits on +Y (big toe side)
     if v1[v1[:, 0] > np.percentile(v1[:, 0], 98), 1].mean() <= 0:
-        raise RuntimeError("Expected big toe on +Y (medial right foot)")
+        raise RuntimeError("Expected big toe / medial apex on +Y (medial right foot)")
 
     # 2. Level the standing weight-bearing tripod (heel pad + medial ball + lateral ball) to exact Z=0
     x_min, x_max = v1[:, 0].min(), v1[:, 0].max()
     L0 = x_max - x_min
     heel_pts = v1[(v1[:, 0] >= x_min + 0.10 * L0) & (v1[:, 0] <= x_min + 0.26 * L0)]
-    ball_pts = v1[(v1[:, 0] >= x_min + 0.62 * L0) & (v1[:, 0] <= x_min + 0.76 * L0)]
+    ball_pts = v1[(v1[:, 0] >= x_min + 0.60 * L0) & (v1[:, 0] <= x_min + 0.74 * L0)]
     y_bmid = float(np.median(ball_pts[:, 1]))
     p_heel = heel_pts[heel_pts[:, 2] <= np.percentile(heel_pts[:, 2], 5)].mean(axis=0)
     bmed = ball_pts[ball_pts[:, 1] >= y_bmid]
@@ -112,13 +307,17 @@ def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Pat
         else v1.copy()
     )
 
-    # Fine-tune yaw so heel-pad contact center to ball contact center runs strictly along +X
+    # Fine-tune yaw so plantar outline midline (heel 12-26% -> ball 60-76%) runs strictly along +X
     x_min2, x_max2 = v2[:, 0].min(), v2[:, 0].max()
     L2 = x_max2 - x_min2
-    h2 = v2[(v2[:, 0] >= x_min2 + 0.10 * L2) & (v2[:, 0] <= x_min2 + 0.26 * L2)]
-    b2 = v2[(v2[:, 0] >= x_min2 + 0.62 * L2) & (v2[:, 0] <= x_min2 + 0.76 * L2)]
-    hc = h2[h2[:, 2] <= np.percentile(h2[:, 2], 15)].mean(axis=0)
-    bc = b2[b2[:, 2] <= np.percentile(b2[:, 2], 15)].mean(axis=0)
+    h2 = v2[(v2[:, 0] >= x_min2 + 0.12 * L2) & (v2[:, 0] <= x_min2 + 0.26 * L2)]
+    b2 = v2[(v2[:, 0] >= x_min2 + 0.60 * L2) & (v2[:, 0] <= x_min2 + 0.76 * L2)]
+    if is_instron_last:
+        hc = np.array([float(np.median(h2[:, 0])), 0.5 * (float(h2[:, 1].min()) + float(h2[:, 1].max()))])
+        bc = np.array([float(np.median(b2[:, 0])), 0.5 * (float(b2[:, 1].min()) + float(b2[:, 1].max()))])
+    else:
+        hc = h2[h2[:, 2] <= np.percentile(h2[:, 2], 15)].mean(axis=0)[:2]
+        bc = b2[b2[:, 2] <= np.percentile(b2[:, 2], 15)].mean(axis=0)[:2]
     v3 = v2 @ Rotation.from_euler("z", -np.arctan2(bc[1] - hc[1], bc[0] - hc[0])).as_matrix().T
 
     # 3. Scale & place cleanly onto MS-Human-700 right foot skeleton
@@ -127,13 +326,15 @@ def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Pat
     cal_id = model.body("calcn_r").id
     cal_p = d.xpos[cal_id].copy()
     cal_R = d.xmat[cal_id].reshape(3, 3).copy()
+    mtp_w_r = d.xanchor[mtp_j].copy()
+    mtp_ax_r = d.xaxis[mtp_j].copy()
 
     raw_len = float(v3[:, 0].max() - v3[:, 0].min())
     ball_band = v3[(v3[:, 0] > v3[:, 0].min() + 0.60 * raw_len) & (v3[:, 0] < v3[:, 0].min() + 0.80 * raw_len)]
     raw_wid = float(ball_band[:, 1].max() - ball_band[:, 1].min())
 
-    target_len = 0.260   # 260 mm anatomical foot: X in [-115.0, +145.0] mm, MTP at +63.8 mm (68.8%)
-    target_wid = 0.096   # 96 mm anatomical forefoot width
+    target_len = 0.260   # 260 mm canonical foot: X in [-115.0, +145.0] mm, MTP at +63.8 mm (68.8%)
+    target_wid = 0.090 if is_instron_last else 0.096  # 90 mm lasted forefoot fits cleanly inside insole sidewall cup
     sx = target_len / raw_len
     sy = target_wid / raw_wid
     sz = 0.5 * (sx + sy)
@@ -144,32 +345,64 @@ def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Pat
     x4_min = float(v4[:, 0].min())
     hb4 = v4[
         (v4[:, 0] < x4_min + 0.28 * target_len)
-        | ((v4[:, 0] > x4_min + 0.60 * target_len) & (v4[:, 0] < x4_min + 0.78 * target_len))
+        | ((v4[:, 0] > x4_min + 0.60 * target_len) & (v4[:, 0] < x4_min + 0.76 * target_len))
     ]
     sole_z_ref = float(np.percentile(hb4[:, 2], 3))
-    heel_y_ctr = float(np.median(v4[v4[:, 0] < x4_min + 0.28 * target_len, 1]))
-    foot_target_y = float(d.geom_xpos[heel_g, 1])  # -77.4 mm (same Y anchor as mounted_anchors)
+    if is_instron_last:
+        ball4 = v4[(v4[:, 0] > x4_min + 0.60 * target_len) & (v4[:, 0] < x4_min + 0.78 * target_len)]
+        heel4 = v4[v4[:, 0] < x4_min + 0.28 * target_len]
+        foot_y_ctr = 0.5 * (
+            0.5 * (float(heel4[:, 1].min()) + float(heel4[:, 1].max()))
+            + 0.5 * (float(ball4[:, 1].min()) + float(ball4[:, 1].max()))
+        )
+        foot_target_y = 0.5 * (float(d.geom_xpos[heel_g, 1]) + float(mtp_w_r[1]))  # -81.2 mm (centered in heel & ball)
+    else:
+        foot_y_ctr = float(np.median(v4[v4[:, 0] < x4_min + 0.28 * target_len, 1]))
+        foot_target_y = float(d.geom_xpos[heel_g, 1])  # -77.4 mm (same Y anchor as mounted_anchors)
 
     v_world_r = v4 + np.array([
         float(d.xpos[cal_id, 0]) - x4_min,
-        foot_target_y - heel_y_ctr,
+        foot_target_y - foot_y_ctr,
         heel_bottom_z - sole_z_ref,
     ])
+    f_hull_r = f0.copy()
 
-    # Standing-on-a-glass-plate weight-bearing plantar fat-pad flattening (4.0 mm compression, 0.8 mm smooth softplus)
-    pad_compress_m = 0.0040
-    smooth_m = 0.0008
-    dz_floor = (v_world_r[:, 2] - pad_compress_m) - heel_bottom_z
-    v_world_r[:, 2] = heel_bottom_z + np.maximum(dz_floor, 0.0) + smooth_m * np.log1p(np.exp(-np.abs(dz_floor) / smooth_m))
+    if is_instron_last:
+        # Neutralize the last's baked-in ~7° toe rocker ahead of the MTP hinge so q_mtp=0 is flat neutral
+        # and ShoeContact's per-shoe toe_rest_deg owns the full physical shoe toe spring.
+        mtp_n = np.cross(mtp_ax_r, [0.0, 0.0, 1.0])
+        mtp_n /= np.linalg.norm(mtp_n)
+        s_dist = (v_world_r - mtp_w_r) @ mtp_n
+        toe_mid = (s_dist >= 0.025) & (s_dist <= 0.068) & (v_world_r[:, 2] < heel_bottom_z + 0.020)
+        if toe_mid.sum() >= 10:
+            # Estimate rocker slope from the lowest plantar points in the distal toe pad
+            s_bins = np.linspace(0.025, 0.065, 6)
+            rock_angles = []
+            for s0, s1 in zip(s_bins[:-1], s_bins[1:]):
+                bm = toe_mid & (s_dist >= s0) & (s_dist < s1)
+                if bm.sum() >= 3:
+                    dz_b = float(np.percentile(v_world_r[bm, 2], 10)) - heel_bottom_z
+                    rock_angles.append(float(np.arctan2(max(dz_b, 0.0), 0.5 * (s0 + s1))))
+            alpha_rock = float(np.median(rock_angles)) if rock_angles else 0.0
+        else:
+            alpha_rock = 0.0
+        v_world_r, f_hull_r = _flatten_toe_rocker(v_world_r, f_hull_r, mtp_w_r, mtp_ax_r, heel_bottom_z, alpha_rock)
+        print(f"[Instron Last] Un-rocked baked-in toe spring by {np.rad2deg(alpha_rock):.2f}° around MTP hinge")
+    else:
+        # Standing-on-a-glass-plate weight-bearing plantar fat-pad flattening for barefoot scans
+        pad_compress_m = 0.0040
+        smooth_m = 0.0008
+        dz_floor = (v_world_r[:, 2] - pad_compress_m) - heel_bottom_z
+        v_world_r[:, 2] = heel_bottom_z + np.maximum(dz_floor, 0.0) + smooth_m * np.log1p(np.exp(-np.abs(dz_floor) / smooth_m))
 
     # Extract downward-facing plantar patch below heel center Z (+42.6 mm)
     heel_center_z = float(d.geom_xpos[heel_g, 2])
-    tri_r = v_world_r[f0]
+    tri_r = v_world_r[f_hull_r]
     norms = np.cross(tri_r[:, 1] - tri_r[:, 0], tri_r[:, 2] - tri_r[:, 0])
     nlen = np.linalg.norm(norms, axis=1)
     good = (nlen > 1e-12) & (norms[:, 2] < -0.20 * nlen)
     pv_w_r, pf_r, _ = trimesh.intersections.slice_faces_plane(
-        v_world_r, f0[good], [0.0, 0.0, -1.0], [0.0, 0.0, heel_center_z],
+        v_world_r, f_hull_r[good], [0.0, 0.0, -1.0], [0.0, 0.0, heel_center_z],
     )
     used, inv = np.unique(pf_r, return_inverse=True)
     pv_w_r = pv_w_r[used]
@@ -183,7 +416,7 @@ def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Pat
     v_world_l[:, 1] *= -1.0
     pv_w_l = pv_w_r.copy()
     pv_w_l[:, 1] *= -1.0
-    f_l = f0[:, [0, 2, 1]].copy()
+    f_l = f_hull_r[:, [0, 2, 1]].copy()
     pf_l = pf_r[:, [0, 2, 1]].copy()
 
     def _to_local(pts_w, p_body, R_body):
@@ -205,13 +438,13 @@ def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Pat
 
     return {
         "right": {
-            "hull_w": v_world_r, "hull_f": f0,
+            "hull_w": v_world_r, "hull_f": f_hull_r,
             "patch_w": pv_w_r, "patch_f": pf_r,
             "patch_local": _to_local(pv_w_r, cal_p, cal_R),
             "axis_local": (np.array([0.0, 0.0, 1.0]) @ cal_R).astype(np.float32),
             "cal_p": cal_p, "cal_R": cal_R,
-            "mtp_w": d.xanchor[mtp_j].copy(),
-            "mtp_axis_w": d.xaxis[mtp_j].copy(),
+            "mtp_w": mtp_w_r,
+            "mtp_axis_w": mtp_ax_r,
             "sole_z": heel_bottom_z,
         },
         "left": {
@@ -392,12 +625,16 @@ def fit_canonical_shoe(
     c_buf = wp.empty(n_cols, dtype=wp.int32, device=dev)
     g_buf = wp.empty(n_cols, dtype=wp.float32, device=dev)
 
-    f_heel_y = float(np.median(pv[(pv[:, 0] > -0.105) & (pv[:, 0] < -0.055), 1]))
-    f_ball_y = float(np.median(pv[(pv[:, 0] > 0.030) & (pv[:, 0] < 0.080), 1]))
-    f_rear_x, f_tip_x = float(pv[:, 0].min()), float(pv[:, 0].max())
+    anc_orig = np.asarray(shoe_r.column_bed.anchor_bottom_m, dtype=np.float64).copy()
+    anc_ctr = anc_orig.mean(axis=0)
 
-    def _eval_heel(dx, dy, dz, pitch, roll, yaw):
-        anc_loc = mounted_anchors(shoe_r, "r", (dx, dy, dz), pitch, roll, yaw, model=model)
+    def _eval_heel(pitch: float):
+        # Match export_canonical_shoe_artifacts() + zero-warp runtime mounted_anchors() bit-for-bit.
+        R_m = mount_rotation(pitch, 0.0, 0.0)
+        anc_rot = (anc_orig - anc_ctr) @ R_m.T + anc_ctr
+        anc_rot[:, 2] -= anc_rot[:, 2].min()
+        shoe_rot = replace(shoe_r, column_bed=replace(shoe_r.column_bed, anchor_bottom_m=anc_rot))
+        anc_loc = mounted_anchors(shoe_rot, "r", (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, model=model)
         bot_w = (cal_p + anc_loc @ cal_R.T).astype(np.float32)
         bot_wp = wp.array(bot_w, dtype=wp.vec3, device=dev)
         wp.launch(
@@ -407,72 +644,46 @@ def fit_canonical_shoe(
         )
         return bot_w, c_buf.numpy(), g_buf.numpy()
 
-    bot0, _, _ = _eval_heel(0, 0, 0, 0, 0, 0)
-    x_b0 = bot0[bonded, 0]
-    zt0 = bot0[bonded, 2] + rl[bonded]
-    L_b = x_b0.max() - x_b0.min()
-    mh0 = (x_b0 >= x_b0.min() + 0.12 * L_b) & (x_b0 <= x_b0.min() + 0.28 * L_b)
-    mb0 = (x_b0 >= x_b0.min() + 0.62 * L_b) & (x_b0 <= x_b0.min() + 0.78 * L_b)
-    pitch0 = -float(np.rad2deg(np.arctan2(np.median(zt0[mb0]) - np.median(zt0[mh0]), 0.50 * L_b)))
-    dx0 = 0.5 * (f_rear_x + f_tip_x) - 0.5 * (float(bot0[:, 0].min()) + float(bot0[:, 0].max()))
-    s_hy0 = float(np.median(bot0[bot0[:, 0] < bot0[:, 0].min() + 0.30 * np.ptp(bot0[:, 0]), 1]))
-    s_by0 = float(np.median(bot0[(bot0[:, 0] > bot0[:, 0].min() + 0.60 * np.ptp(bot0[:, 0])) & (bot0[:, 0] < bot0[:, 0].min() + 0.80 * np.ptp(bot0[:, 0])), 1]))
-    dy0 = 0.5 * ((f_heel_y - s_hy0) + (f_ball_y - s_by0))
-
-    def _loss(x):
-        dx, dy, dz, pitch, roll, yaw = (float(v) for v in x)
-        if abs(dx) > 0.035 or abs(dy) > 0.025 or abs(dz) > 0.025 or abs(pitch) > 8.0 or abs(roll) > 4.0 or abs(yaw) > 6.0:
-            return 1e6
-        bot_w, hc, hg = _eval_heel(dx, dy, dz, pitch, roll, yaw)
+    def _loss(pitch: float) -> float:
+        bot_w, hc, hg = _eval_heel(float(pitch))
         hit = hc == int(TOP_PRESSED)
         if hit.sum() < 120:
             return 1e5
         gap_mm = hg * 1e3
-        xv, yv = bot_w[:, 0], bot_w[:, 1]
-        is_heel = hit & (xv >= -0.100) & (xv <= -0.045)
-        is_ball = hit & (xv >= 0.020) & (xv <= 0.072)
+        xv = bot_w[:, 0]
+        is_heel = hit & bonded & (xv >= -0.100) & (xv <= -0.045)
+        is_ball = hit & bonded & (xv >= 0.020) & (xv <= 0.072)
         if is_heel.sum() < 20 or is_ball.sum() < 20:
             return 1e5
-        heel_q15 = float(np.percentile(gap_mm[is_heel], 15))
-        ball_q15 = float(np.percentile(gap_mm[is_ball], 15))
-        y_mid = float(np.median(yv[is_ball]))
-        med_b, lat_b = is_ball & (yv > y_mid), is_ball & (yv <= y_mid)
-        ml_diff = (float(np.percentile(gap_mm[med_b], 20)) - float(np.percentile(gap_mm[lat_b], 20))) if (med_b.sum() > 8 and lat_b.sum() > 8) else 0.0
-        buried_pen = float(np.mean(np.maximum(0.0, -1.5 - gap_mm[hit]) ** 2)) * 25.0
-        rear_margin = (f_rear_x - float(bot_w[:, 0].min())) * 1e3
-        front_margin = (float(bot_w[:, 0].max()) - f_tip_x) * 1e3
-        x_bal_pen = 0.08 * (rear_margin - front_margin) ** 2
-        s_hy = float(np.median(bot_w[(xv >= -0.105) & (xv <= -0.055), 1]))
-        s_by = float(np.median(bot_w[(xv >= 0.030) & (xv <= 0.080), 1]))
-        y_pen = 0.5 * (((s_hy - f_heel_y) * 1e3) ** 2 + ((s_by - f_ball_y) * 1e3) ** 2)
-        return 6.0 * heel_q15**2 + 6.0 * ball_q15**2 + 2.0 * ml_diff**2 + buried_pen + x_bal_pen + y_pen + 0.25 * roll**2 + 0.05 * yaw**2
+        heel_med = float(np.median(gap_mm[is_heel]))
+        ball_med = float(np.median(gap_mm[is_ball]))
+        buried_pen = float(np.mean(np.maximum(0.0, -4.5 - gap_mm[hit & bonded]) ** 2)) * 20.0
+        return 6.0 * heel_med**2 + 6.0 * ball_med**2 + buried_pen
 
-    _, hc0, hg0 = _eval_heel(dx0, dy0, 0.0, pitch0, 0.0, 0.0)
-    hit0 = hc0 == int(TOP_PRESSED)
-    dz0 = float(np.percentile(hg0[hit0], 15)) if hit0.sum() > 50 else 0.0
-    res = minimize(_loss, np.array([dx0, dy0, dz0, pitch0, 0.0, 0.0]), method="Nelder-Mead", options={"maxiter": 1000, "xatol": 1e-4, "fatol": 1e-4})
-    dx, dy, dz, pitch, roll, yaw = (float(v) for v in res.x)
+    res = minimize_scalar(_loss, bounds=(-5.0, 8.0), method="bounded")
+    pitch, roll, yaw = float(res.x), 0.0, 0.0
 
     canon_r_path, canon_l_path = export_canonical_shoe_artifacts(out_dir, shoe_name, art_r, art_l, pitch, roll, yaw)
     shoe_cr = load_foot_shoe(canon_r_path, "r")
     shoe_cl = load_foot_shoe(canon_l_path, "l")
 
-    # Fit passive MTP toe_rest_deg directly using exact Warp _moving_plantar_rays on the canonical shoe
-    # Constrain to realistic running-shoe toe-spring range [-14°, 0°] so distal toes stay in contact.
+    # Fit passive MTP toe_rest_deg directly using exact Warp _moving_plantar_rays on the canonical shoe.
+    # Flat-neutral lasted foot lets toe_rest_deg represent each shoe's true physical toe spring [-28°, 0°].
     best_toe, best_toe_loss = 0.0, 1e12
-    for td in np.linspace(-14.0, 0.0, 57):
+    for td in np.linspace(-28.0, 0.0, 113):
         dg = warp_raycast_plantar(model, d, shoe_cr, "r", fr["patch_local"], fr["patch_f"], fr["axis_local"], toe_deg=float(td))
         hit = dg["conn"] == int(TOP_PRESSED)
         ot = dg["on_toe"] & hit
         dist_ot = ot & (dg["bot_w"][:, 0] > 0.085)
         if dist_ot.sum() < 40:
             continue
-        g_all = dg["gap"][hit] * 1e3
+        g_ot = dg["gap"][ot] * 1e3
         g_dist = dg["gap"][dist_ot] * 1e3
+        toe_med = float(np.median(g_ot))
         dist_med = float(np.median(g_dist))
-        bur = float(np.sum(np.maximum(0.0, -3.5 - g_all) ** 2)) * 2.0 + float(np.sum(np.maximum(0.0, -5.0 - g_all) ** 2)) * 25.0
-        cov_pen = max(0.0, 100.0 - float(dist_ot.sum())) * 0.15
-        lval = 3.0 * (dist_med - 1.0) ** 2 + bur + cov_pen
+        bur = float(np.mean(np.maximum(0.0, -3.5 - g_ot) ** 2)) * 4.0 + float(np.mean(np.maximum(0.0, -5.0 - g_ot) ** 2)) * 25.0
+        cov_pen = max(0.0, 120.0 - float(dist_ot.sum())) * 0.15
+        lval = 3.0 * (dist_med - 0.5) ** 2 + 2.0 * toe_med ** 2 + bur + cov_pen
         if lval < best_toe_loss:
             best_toe_loss, best_toe = lval, float(td)
 
@@ -644,6 +855,11 @@ def render_inspection(foot: dict, fits: list[dict], fig_out: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--foot-scan", type=Path, default=DEFAULT_FOOT_SCAN)
+    parser.add_argument("--real-foot-scan", type=Path, default=DEFAULT_REAL_FOOT_SCAN)
+    parser.add_argument(
+        "--heel-arch-blend", type=float, default=DEFAULT_HEEL_ARCH_BLEND,
+        help="Blend weight of real anatomical heel+arch onto the lasted forefoot (0=pure last, 0.30=loaded running arch).",
+    )
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--fig-out", type=Path, default=DEFAULT_OUT_DIR / "canonical_shoe_attachment.png")
     args = parser.parse_args()
@@ -654,6 +870,8 @@ def main() -> None:
     mujoco.mj_forward(model, d)
 
     foot = build_canonical_foot(model, d, args.foot_scan)
+    if args.heel_arch_blend > 0.0 and args.real_foot_scan.is_file():
+        foot = blend_real_heel_arch(model, d, foot, args.real_foot_scan, alpha=float(args.heel_arch_blend))
     rp_path, lp_path = export_canonical_plantar(args.out_dir, foot)
 
     fits = [
@@ -666,6 +884,12 @@ def main() -> None:
     manifest = {
         "right_plantar_mesh": str(rp_path.relative_to(ROOT)),
         "left_plantar_mesh": str(lp_path.relative_to(ROOT)),
+        "canonical_foot": {
+            "last_scan": str(args.foot_scan),
+            "real_foot_scan": str(args.real_foot_scan) if args.heel_arch_blend > 0.0 else "",
+            "heel_arch_blend": float(args.heel_arch_blend),
+            "mtp_axis_obliquity_deg": float(MTP_AXIS_OBLIQUITY_DEG),
+        },
         "shoes": {
             f["shoe_name"]: {
                 "right_artifact": str(Path(f["right_artifact"]).relative_to(ROOT)),
@@ -684,6 +908,9 @@ def main() -> None:
                 "left_mass_kg": f["left_mass_kg"],
                 "right_toe_rest_deg": f["right_toe_rest_deg"],
                 "left_toe_rest_deg": f["left_toe_rest_deg"],
+                "right_mtp_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["mtp_stiffness_nm_rad"],
+                "left_mtp_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["mtp_stiffness_nm_rad"],
+                "measured_bending_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["measured_bending_stiffness_nm_rad"],
                 "friction": f["friction"],
                 "normal_damping": f["normal_damping"],
                 "bristle_shear_fraction": f["bristle_shear_fraction"],

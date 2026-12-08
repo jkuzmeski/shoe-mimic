@@ -26,6 +26,7 @@ Important MS-Human-700 / MuJoCo modeling note:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import mujoco
 import numpy as np
@@ -126,6 +127,50 @@ RAJAGOPAL_TENDON_SLACK_LEN_M: dict[str, float] = {
     "vasmed": 0.1120,
 }
 
+# Rajagopal et al. (2016) optimal pennation angles [rad] from official OpenSim Rajagopal2016.osim.
+RAJAGOPAL_PENNATION_ANGLE_RAD: dict[str, float] = {
+    "addbrev": 0.11478,
+    "addlong": 0.13777,
+    "addmagDist": 0.19471,
+    "addmagIsch": 0.16804,
+    "addmagMid": 0.20731,
+    "addmagProx": 0.31148,
+    "bflh": 0.17592,
+    "bfsh": 0.26422,
+    "edl": 0.21826,
+    "ehl": 0.19727,
+    "fdl": 0.22484,
+    "fhl": 0.25803,
+    "gaslat": 0.21023,
+    "gasmed": 0.16568,
+    "glmax1": 0.35401,
+    "glmax2": 0.36738,
+    "glmax3": 0.38242,
+    "glmed1": 0.31656,
+    "glmed2": 0.31656,
+    "glmed3": 0.31656,
+    "glmin1": 0.17453,
+    "glmin2": 0.00000,
+    "glmin3": 0.01745,
+    "grac": 0.17200,
+    "iliacus": 0.27991,
+    "perbrev": 0.20524,
+    "perlong": 0.24795,
+    "piri": 0.17453,
+    "psoas": 0.21553,
+    "recfem": 0.21701,
+    "sart": 0.02614,
+    "semimem": 0.25456,
+    "semiten": 0.24130,
+    "soleus": 0.38143,
+    "tfl": 0.05236,
+    "tibant": 0.19518,
+    "tibpost": 0.22649,
+    "vasint": 0.06310,
+    "vaslat": 0.25287,
+    "vasmed": 0.42222,
+}
+
 # Johnson et al. (1973) / Uchida et al. (2016) slow-twitch (Type I) fiber fractions.
 SLOW_TWITCH_FRACTION: dict[str, float] = {
     "addbrev": 0.55,
@@ -181,10 +226,49 @@ MUSCLE_GROUPS: dict[str, tuple[str, ...]] = {
 
 
 def strip_side(name: str) -> str:
-    """Strip trailing ``_r`` / ``_l`` / ``_R`` / ``_L`` side suffix from a muscle name."""
+    """Strip any namespace prefix and trailing ``_r`` / ``_l`` / ``_R`` / ``_L`` side suffix."""
+    name = name.rsplit("/", 1)[-1]
     if len(name) > 2 and name[-2] == "_" and name[-1] in ("r", "l", "R", "L"):
         return name[:-2]
     return name
+
+
+def pennation_cos(l_norm: np.ndarray, alpha0_rad: np.ndarray) -> np.ndarray:
+    """Constant-volume pennation cosine ``cos(alpha(l_m))`` for normalized fiber length ``l_norm``."""
+    sin_a = np.minimum(np.sin(alpha0_rad) / np.maximum(l_norm, 0.4), 0.90)
+    return np.sqrt(np.maximum(1.0 - sin_a * sin_a, 0.01))
+
+
+@lru_cache(maxsize=1)
+def _unscaled_locomotion_template() -> tuple[tuple[str, ...], np.ndarray]:
+    """Compile unscaled MS-Human-700 locomotion actuator spans once for automatic length-scale inference."""
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale, get_mshuman700_cfg
+
+    model = (
+        get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=SubjectScale())
+        .spec_fn()
+        .compile()
+    )
+    names = tuple(
+        (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i) or f"act_{i}").rsplit("/", 1)[-1]
+        for i in range(model.nu)
+    )
+    lr = np.asarray(model.actuator_lengthrange, dtype=np.float64)
+    return names, np.maximum(lr[:, 1] - lr[:, 0], 1e-4)
+
+
+def infer_muscle_length_scale(model: mujoco.MjModel) -> np.ndarray:
+    """Infer per-muscle MTU length scale from ``model.actuator_lengthrange`` vs the unscaled template."""
+    nu = model.nu
+    names = tuple(
+        (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i) or f"act_{i}").rsplit("/", 1)[-1]
+        for i in range(nu)
+    )
+    tmpl_names, tmpl_span = _unscaled_locomotion_template()
+    if names != tmpl_names:
+        return np.ones(nu, dtype=np.float64)
+    lr = np.asarray(model.actuator_lengthrange, dtype=np.float64)
+    return np.maximum(lr[:, 1] - lr[:, 0], 1e-4) / tmpl_span
 
 
 def muscle_group(name: str) -> str:
@@ -218,6 +302,7 @@ class MuscleMetabolicParams:
     lmax: np.ndarray  # (M,) MuJoCo actuator gainprm[5]
     mj_vmax: np.ndarray  # (M,) MuJoCo actuator gainprm[6]
     fvmax: np.ndarray  # (M,) MuJoCo actuator gainprm[8]
+    pennation_angle_rad: np.ndarray | None = None  # (M,) Rajagopal (2016) optimal pennation angle [rad]
 
 
 def extract_muscle_params(
@@ -227,7 +312,7 @@ def extract_muscle_params(
     specific_tension_pa: float = SPECIFIC_TENSION_PA,
     density_kg_m3: float = MUSCLE_DENSITY_KG_M3,
     vmax_lopt_s: float = VMAX_OPENSIM_LOPT_S,
-    length_scale: np.ndarray | float = 1.0,
+    length_scale: np.ndarray | float | None = None,
 ) -> MuscleMetabolicParams:
     """Build OpenSim-compatible physiological parameters for every muscle in ``model``."""
     nu = model.nu
@@ -238,11 +323,15 @@ def extract_muscle_params(
 
     f_max = g[:, 2].copy()
     lr_span = np.maximum(lr[:, 1] - lr[:, 0], 1e-4)
-    l_scale = np.broadcast_to(np.asarray(length_scale, dtype=np.float64), (nu,))
+    if length_scale is None:
+        l_scale = infer_muscle_length_scale(model)
+    else:
+        l_scale = np.broadcast_to(np.asarray(length_scale, dtype=np.float64), (nu,))
 
     l_opt = np.empty(nu, dtype=np.float64)
     l_t_slack = np.empty(nu, dtype=np.float64)
     f_slow = np.empty(nu, dtype=np.float64)
+    pennation = np.zeros(nu, dtype=np.float64)
     for i, name in enumerate(names):
         base = strip_side(name)
         if base in RAJAGOPAL_OPT_FIBER_LEN_M:
@@ -260,6 +349,10 @@ def extract_muscle_params(
             f_slow[i] = 0.49  # iliopsoas (Johnson et al. 1973)
         else:
             f_slow[i] = 0.50
+        if base in RAJAGOPAL_PENNATION_ANGLE_RAD:
+            pennation[i] = RAJAGOPAL_PENNATION_ANGLE_RAD[base]
+        elif base.startswith("Ps_"):
+            pennation[i] = RAJAGOPAL_PENNATION_ANGLE_RAD["psoas"]
 
     mass = (f_max * l_opt / specific_tension_pa) * density_kg_m3
     total_mass = float(body_mass_kg) if body_mass_kg is not None and body_mass_kg > 0 else float(model.body_mass.sum())
@@ -283,6 +376,7 @@ def extract_muscle_params(
         lmax=g[:, 5].copy(),
         mj_vmax=g[:, 6].copy(),
         fvmax=g[:, 8].copy(),
+        pennation_angle_rad=pennation,
     )
 
 
@@ -381,13 +475,18 @@ def muscle_states_from_qpos(
     act_force = f_iso * fv
     v_tendon = np.zeros_like(ten_vel)
     if compliant_tendons and T >= 2:
-        # Series-elastic tendon stretch: eps(F_norm) = eps0 / ln(1 + 1/beta) * ln(1 + F_norm / beta).
-        f_norm = np.maximum(act_force / np.maximum(params.f_max, 1e-6), 0.0)
+        # Series-elastic tendon stretch + pennation gearing: eps(F_norm) = eps0 / ln(1 + 1/beta) * ln(1 + F_norm / beta).
+        cos_a0 = (
+            np.cos(params.pennation_angle_rad)[None, :]
+            if params.pennation_angle_rad is not None
+            else np.ones((1, model.nu), dtype=np.float64)
+        )
+        f_norm = np.maximum(act_force * cos_a0 / np.maximum(params.f_max, 1e-6), 0.0)
         eps = (tendon_strain_at_fmax / np.log1p(1.0 / tendon_toe_beta)) * np.log1p(f_norm / tendon_toe_beta)
         dl_tendon = params.l_t_slack[None, :] * eps
         v_tendon = np.gradient(dl_tendon, dt, axis=0)
-        v_fiber = ten_vel - v_tendon
-        l_norm = np.clip(l_norm - dl_tendon / np.maximum(params.l_opt[None, :], 1e-6), 0.3, 1.8)
+        v_fiber = (ten_vel - v_tendon) / np.maximum(cos_a0, 0.1)
+        l_norm = np.clip(l_norm - dl_tendon / np.maximum(params.l_opt[None, :] * cos_a0, 1e-6), 0.3, 1.8)
         fl = _mujoco_fl(l_norm, params.lmin, params.lmax)
         f_iso = params.f_max * act * fl
     else:
@@ -725,6 +824,8 @@ class TorchMetabolicCost:
         self.min_heat_rate_w_kg = float(min_heat_rate_w_kg)
         self.tendon_coeff = float(tendon_strain_at_fmax / np.log1p(1.0 / tendon_toe_beta))
         self.tendon_beta = float(tendon_toe_beta)
+        pen = params.pennation_angle_rad if params.pennation_angle_rad is not None else np.zeros(len(params.names))
+        self.cos_alpha0 = t(np.cos(pen)).clamp(min=0.1)
 
     def net_power_w_kg(
         self,
@@ -748,16 +849,17 @@ class TorchMetabolicCost:
 
         l_norm = self.range0 + (L - self.lr0) / self.l0_mj.clamp(min=1e-12)
         if compliant_tendons:
-            # Analytical Millard (2013) activation rate -> series-elastic tendon velocity dl_T/dt.
+            # Analytical Millard (2013) activation rate -> series-elastic tendon velocity dl_T/dt with pennation gearing.
             scale = 0.5 + 1.5 * a
             dctrl = u - a
             tau = torch.where(dctrl >= 0.0, self.tau_act * scale, self.tau_deact / scale)
             adot = dctrl / tau.clamp(min=1e-6)
-            f_norm_dot = (f_act_cap / self.f_max.clamp(min=1e-6)) * adot
-            v_tendon = self.l_t_slack * self.tendon_coeff * f_norm_dot / (self.tendon_beta + f_norm)
-            v_fiber = Ld - v_tendon
-            dl_tendon = self.l_t_slack * self.tendon_coeff * torch.log1p(f_norm / self.tendon_beta)
-            l_norm = (l_norm - dl_tendon / self.l_opt.clamp(min=1e-6)).clamp(0.3, 1.8)
+            f_t_norm = f_norm * self.cos_alpha0
+            f_t_norm_dot = (f_act_cap * self.cos_alpha0 / self.f_max.clamp(min=1e-6)) * adot
+            v_tendon = self.l_t_slack * self.tendon_coeff * f_t_norm_dot / (self.tendon_beta + f_t_norm)
+            v_fiber = (Ld - v_tendon) / self.cos_alpha0
+            dl_tendon = self.l_t_slack * self.tendon_coeff * torch.log1p(f_t_norm / self.tendon_beta)
+            l_norm = (l_norm - dl_tendon / (self.l_opt * self.cos_alpha0).clamp(min=1e-6)).clamp(0.3, 1.8)
         else:
             v_fiber = Ld
 

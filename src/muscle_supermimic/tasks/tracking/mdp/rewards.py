@@ -27,6 +27,11 @@ def mimic_qpos(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch
     return H.mimic_qpos(*_ctx(env, command_name), w_exp=w_exp)
 
 
+@analytic(H.mimic_passive_mtp)
+def mimic_passive_mtp(env: ManagerBasedRlEnv, command_name: str, w_exp: float = 10.0) -> torch.Tensor:
+    return H.mimic_passive_mtp(*_ctx(env, command_name), w_exp=w_exp)
+
+
 @analytic(H.mimic_qvel)
 def mimic_qvel(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch.Tensor:
     return H.mimic_qvel(*_ctx(env, command_name), w_exp=w_exp)
@@ -43,8 +48,8 @@ def mimic_root_vel(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> t
 
 
 @analytic(H.mimic_forward_speed)
-def mimic_forward_speed(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
-    return H.mimic_forward_speed(*_ctx(env, command_name))
+def mimic_forward_speed(env: ManagerBasedRlEnv, command_name: str, scale_mps: float = 1.0) -> torch.Tensor:
+    return H.mimic_forward_speed(*_ctx(env, command_name), scale_mps=scale_mps)
 
 
 @analytic(H.mimic_rpos)
@@ -102,6 +107,8 @@ def metabolic_cost(
     scale_w_kg: float = 20.0,
     compliant_tendons: bool = True,
     use_uchida_recruitment: bool = True,
+    use_cot: bool = False,
+    basal_w_kg: float = 1.2,
 ) -> torch.Tensor:
     return H.metabolic_cost(
         *_ctx(env, command_name),
@@ -109,4 +116,6 @@ def metabolic_cost(
         scale_w_kg=scale_w_kg,
         compliant_tendons=compliant_tendons,
         use_uchida_recruitment=use_uchida_recruitment,
+        use_cot=use_cot,
+        basal_w_kg=basal_w_kg,
     )

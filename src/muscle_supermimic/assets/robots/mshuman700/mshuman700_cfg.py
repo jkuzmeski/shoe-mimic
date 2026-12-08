@@ -41,6 +41,11 @@ from muscle_supermimic.assets.robots.mshuman700.mshuman700_constants import (
     require_mshuman700_xml,
 )
 
+# Functional shod/push-off MTP hinge angle from the mediolateral axis (medial anterior to lateral).
+# Replaces OpenSim's 35.5 deg oblique cadaver axis (locked upstream) so the hinge passes through
+# the 1st (~72% length) and 5th (~66% length) MTP heads rather than slicing the hallux & midfoot.
+MTP_AXIS_OBLIQUITY_DEG = 12.0
+
 
 def _walk(body: mujoco.MjsBody):
     yield body
@@ -248,15 +253,18 @@ def _apply_subject_scale(spec: mujoco.MjSpec, scale: SubjectScale) -> None:
     orig_std = np.maximum(ten_orig.std(axis=0), 1e-6)
     sc_mean = ten_scaled.mean(axis=0)
     sc_std = np.maximum(ten_scaled.std(axis=0), 1e-6)
-    # Scale peak isometric muscle force F_max linearly with subject body mass relative to the 75.337 kg
-    # Rajagopal (2016) reference so strength-to-weight (F_max / BW) and muscle-mass fraction (~20% BW) stay physiological.
-    f_scale = float(scale.mass_kg) / RAJAGOPAL_REF_MASS_KG if scale.mass_kg > 0 else 1.0
+    # Handsfield (2014) / Rajagopal (2016) muscle-volume PCSA scaling:
+    # Muscle volume V_i scales with body mass (m / RAJAGOPAL_REF_MASS_KG) while l_opt_i scales by MTU span ratio,
+    # so PCSA and peak isometric force F_max_i = sigma * V_i / l_opt_i scale by (m / m_ref) / ratio (keeping
+    # bilateral lower-limb muscle mass strictly 20.35% BW and F_max ~ m^(2/3) under isometric scaling).
+    m_ref_ratio = float(scale.mass_kg) / RAJAGOPAL_REF_MASS_KG if scale.mass_kg > 0 else 1.0
     for act in spec.actuators:
         t_id = orig_model.tendon(act.target.split("/")[-1]).id
-        ratio = sc_std[t_id] / orig_std[t_id]
+        ratio = float(sc_std[t_id] / orig_std[t_id])
         lr = np.asarray(act.lengthrange, dtype=np.float64)
         act.lengthrange = (sc_mean[t_id] + ratio * (lr - orig_mean[t_id])).tolist()
-        if f_scale != 1.0:
+        f_scale = m_ref_ratio / max(ratio, 1e-4)
+        if abs(f_scale - 1.0) > 1e-6:
             if act.gainprm[2] > 0:
                 act.gainprm[2] *= f_scale
             if act.biasprm[2] > 0:
@@ -297,6 +305,10 @@ def get_spec(
                     geom.contype, geom.conaffinity = 1, 0
     if lock_hands:
         _lock_hands(spec)
+    mtp_rad = np.deg2rad(MTP_AXIS_OBLIQUITY_DEG)
+    s_mtp, c_mtp = float(np.sin(mtp_rad)), float(np.cos(mtp_rad))
+    for side, sign in (("r", 1.0), ("l", -1.0)):
+        spec.joint(f"mtp_angle_{side}").axis[:] = [sign * s_mtp, 0.0, -c_mtp]
     if digital_shoes:
         if passive_mtp:
             # Freeze the toe flexor/extensor tendon attachments in their

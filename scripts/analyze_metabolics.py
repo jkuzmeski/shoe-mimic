@@ -24,6 +24,7 @@ from muscle_supermimic.tasks.tracking.mdp.metabolics import (
     detect_stride_window,
     extract_muscle_params,
     muscle_states_from_qpos,
+    pennation_cos,
     summarize_running_economy,
     umberger2010_uchida2016,
 )
@@ -116,14 +117,20 @@ def analyze_rollout(
             scaled_model, qpos, act, fps, params, compliant_tendons=(compliant_tendons and not has_sim_tendons)
         )
         if has_sim_tendons and compliant_tendons:
-            # Use exact series-elastic fascicle kinematics and active contractile force F_CE = max(F_T - F_passive, 0)
-            # recorded from MuJoCo-Warp physics (passive titin recoil consumes zero ATP).
+            # Use exact series-elastic fascicle kinematics and active contractile fiber force
+            # F_CE = max(F_T / cos(alpha(lm)) - F_passive, 0) recorded from MuJoCo-Warp physics
+            # (passive titin recoil consumes zero ATP).
             v_fib = sim_v_fiber_all[:T_valid, ci].astype(np.float64)
             f_ten = sim_f_tendon_all[:T_valid, ci].astype(np.float64)
             lm = sim_l_m_norm_all[:T_valid, ci].astype(np.float64)
             x_p = (lm - 1.0) / 0.3
             fp_norm = np.where(lm <= 1.0, 0.0, np.where(lm <= 1.3, 0.5 * x_p * x_p, 0.5 + (lm - 1.3) / 0.3))
-            f_ce = np.maximum(f_ten - params.f_max[None, :] * fp_norm, 0.0)
+            cos_a = (
+                pennation_cos(lm, params.pennation_angle_rad[None, :])
+                if params.pennation_angle_rad is not None
+                else np.ones_like(lm)
+            )
+            f_ce = np.maximum(f_ten / cos_a - params.f_max[None, :] * fp_norm, 0.0)
             states["v_fiber"] = v_fib
             states["v_norm"] = v_fib / np.maximum(params.l_opt[None, :], 1e-6)
             states["l_norm"] = lm

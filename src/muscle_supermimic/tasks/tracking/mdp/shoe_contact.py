@@ -105,6 +105,8 @@ class ShoeProfileCfg:
     left_mass_kg: float | None = None
     right_toe_rest_deg: float | None = None
     left_toe_rest_deg: float | None = None
+    right_mtp_stiffness_nm_rad: float | None = None
+    left_mtp_stiffness_nm_rad: float | None = None
 
 
 @dataclass(kw_only=True)
@@ -130,6 +132,8 @@ class ShoeContactCfg:
     left_mass_kg: float | None = None
     right_toe_rest_deg: float = 0.0
     left_toe_rest_deg: float = 0.0
+    right_mtp_stiffness_nm_rad: float | None = None
+    left_mtp_stiffness_nm_rad: float | None = None
     shoes: tuple[ShoeProfileCfg, ...] = ()
     env_weights: tuple[float, ...] = ()
 
@@ -159,6 +163,8 @@ class ShoeContactCfg:
                     left_mass_kg=self.left_mass_kg,
                     right_toe_rest_deg=self.right_toe_rest_deg,
                     left_toe_rest_deg=self.left_toe_rest_deg,
+                    right_mtp_stiffness_nm_rad=self.right_mtp_stiffness_nm_rad,
+                    left_mtp_stiffness_nm_rad=self.left_mtp_stiffness_nm_rad,
                 ),
             )
         return tuple(
@@ -176,6 +182,16 @@ class ShoeContactCfg:
                 left_mass_kg=self.left_mass_kg if p.left_mass_kg is None else p.left_mass_kg,
                 right_toe_rest_deg=self.right_toe_rest_deg if p.right_toe_rest_deg is None else p.right_toe_rest_deg,
                 left_toe_rest_deg=self.left_toe_rest_deg if p.left_toe_rest_deg is None else p.left_toe_rest_deg,
+                right_mtp_stiffness_nm_rad=(
+                    self.right_mtp_stiffness_nm_rad
+                    if p.right_mtp_stiffness_nm_rad is None
+                    else p.right_mtp_stiffness_nm_rad
+                ),
+                left_mtp_stiffness_nm_rad=(
+                    self.left_mtp_stiffness_nm_rad
+                    if p.left_mtp_stiffness_nm_rad is None
+                    else p.left_mtp_stiffness_nm_rad
+                ),
             )
             for p in self.shoes
         )
@@ -213,6 +229,7 @@ def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
     for key in (
         "friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s",
         "right_mass_kg", "left_mass_kg", "right_toe_rest_deg", "left_toe_rest_deg",
+        "right_mtp_stiffness_nm_rad", "left_mtp_stiffness_nm_rad",
     ):
         if key in shoe_mount and shoe_mount[key] is not None:
             setattr(cfg, key, float(shoe_mount[key]))
@@ -299,18 +316,13 @@ def mount_rotation(pitch_deg: float = 0.0, roll_deg: float = 0.0, yaw_deg: float
     return yaw @ pitch @ roll
 
 
-def mounted_anchors(
+def mount_shoe_points(
+    points: np.ndarray,
     shoe, side: str, correction_m: tuple[float, float, float],
     pitch_deg: float = 0.0, roll_deg: float = 0.0, yaw_deg: float = 0.0,
     *, model: mujoco.MjModel | None = None,
 ) -> np.ndarray:
-    """Register heel and forefoot from the neutral model to the shoe's bonded footprint.
-
-    The shoe axes follow the neutral model's world axes. Place the posterior
-    bonded column tops against the anatomical heel capsule's plantar surface.
-    Rotate about the heel body origin, then translate in the neutral +X
-    forward, +Y left, +Z up axes.
-    """
+    """Transform points in the shoe's declared frame into the ``calcn_{side}`` body frame."""
     m = model if model is not None else mshuman700.compiled_model(locomotion=True)
     d = mujoco.MjData(m)
     mujoco.mj_kinematics(m, d)
@@ -330,7 +342,24 @@ def mounted_anchors(
     z = d.geom_xpos[heel, 2] - heel_depth - insole_z
     translation = np.array([x, y, z]) - d.xpos[foot]
     rotation = mount_rotation(pitch_deg, roll_deg, yaw_deg)
-    return ((bed.anchor_bottom_m + translation) @ rotation.T + correction_m) @ d.xmat[foot].reshape(3, 3)
+    return ((np.asarray(points, dtype=np.float64) + translation) @ rotation.T + correction_m) @ d.xmat[foot].reshape(3, 3)
+
+
+def mounted_anchors(
+    shoe, side: str, correction_m: tuple[float, float, float],
+    pitch_deg: float = 0.0, roll_deg: float = 0.0, yaw_deg: float = 0.0,
+    *, model: mujoco.MjModel | None = None,
+) -> np.ndarray:
+    """Register heel and forefoot from the neutral model to the shoe's bonded footprint.
+
+    The shoe axes follow the neutral model's world axes. Place the posterior
+    bonded column tops against the anatomical heel capsule's plantar surface.
+    Rotate about the heel body origin, then translate in the neutral +X
+    forward, +Y left, +Z up axes.
+    """
+    return mount_shoe_points(
+        shoe.column_bed.anchor_bottom_m, shoe, side, correction_m, pitch_deg, roll_deg, yaw_deg, model=model
+    )
 
 
 @wp.kernel
@@ -639,6 +668,17 @@ class ShoeContact:
                 for qadr, val in g.toe_spring_updates:
                     self.sim.model.qpos_spring[g.envs_t, qadr] = float(val)
 
+        if any(
+            abs(val - float(self.sim.mj_model.jnt_stiffness[jid])) > 1e-9
+            for g in self._groups
+            for jid, val in g.toe_stiffness_updates
+        ):
+            if "jnt_stiffness" not in self.sim._expanded_fields:
+                self.sim.expand_model_fields(("jnt_stiffness",))
+            for g in self._groups:
+                for jid, val in g.toe_stiffness_updates:
+                    self.sim.model.jnt_stiffness[g.envs_t, jid] = float(val)
+
         # Keep single-group attributes directly reachable for scripts/tests using one shoe pair.
         self.feet = self._groups[0].feet
         self._moving_toes = self._groups[0].moving_toes
@@ -672,18 +712,18 @@ class ShoeContact:
         group_reset_wp = wp.from_torch(group_reset, dtype=wp.bool)
 
         feet, moving_toes, body_f, reaction, fore_mask = [], [], [], [], []
-        probes, coms, mat_props, body_inertia_updates, toe_spring_updates = [], [], [], [], []
+        probes, coms, mat_props, body_inertia_updates, toe_spring_updates, toe_stiffness_updates = [], [], [], [], [], []
         uses_plantar = False
         damping_time_s = 4 * env.physics_dt if prof.bristle_damping_time_s is None else prof.bristle_damping_time_s
         neutral_kin = mujoco.MjData(self.sim.mj_model)
         mujoco.mj_kinematics(self.sim.mj_model, neutral_kin)
-        for side, path, mesh_path, offset, angles, mass_override, toe_rest_deg in (
+        for side, path, mesh_path, offset, angles, mass_override, toe_rest_deg, mtp_stiff_override in (
             ("r", right, prof.right_plantar_mesh, prof.right_offset_m,
              (prof.right_pitch_deg, prof.right_roll_deg, prof.right_yaw_deg), prof.right_mass_kg,
-             float(prof.right_toe_rest_deg)),
+             float(prof.right_toe_rest_deg), prof.right_mtp_stiffness_nm_rad),
             ("l", left, prof.left_plantar_mesh, prof.left_offset_m,
              (prof.left_pitch_deg, prof.left_roll_deg, prof.left_yaw_deg), prof.left_mass_kg,
-             float(prof.left_toe_rest_deg)),
+             float(prof.left_toe_rest_deg), prof.left_mtp_stiffness_nm_rad),
         ):
             s_foot = foot_scale_from_model(model, side)
             shoe = scale_shoe_footprint(load_foot_shoe(path, side), s_foot)
@@ -772,10 +812,18 @@ class ShoeContact:
                     mtp.dt = self.dt
                     mtp.inertia_over_dt = float(inertia[local_dof, local_dof]) / self.dt
                     mtp.damping = float(model.dof_damping[local_dof])
-                    mtp.spring = float(model.jnt_stiffness[toe_joint])
+                    mtp_stiff = (
+                        float(model.jnt_stiffness[toe_joint])
+                        if mtp_stiff_override is None
+                        else float(mtp_stiff_override)
+                    )
+                    if not np.isfinite(mtp_stiff) or mtp_stiff < 0.0:
+                        raise ValueError(f"MTP stiffness must be finite and nonnegative, got {mtp_stiff}")
+                    mtp.spring = mtp_stiff
                     mtp.springref = float(np.deg2rad(toe_rest_deg))
                     mtp.min_angle, mtp.max_angle = (float(x) - mtp.q0 for x in model.jnt_range[toe_joint])
                     toe_spring_updates.append((mtp.qadr, mtp.q0 + mtp.springref))
+                    toe_stiffness_updates.append((int(robot.indexing.joint_ids[local_id]), mtp_stiff))
                     mtp.max_rate = 0.2 * geometry.spacing_m / (self.dt * float(np.abs(moment_arm[distal]).max()))
                     toe = SimpleNamespace(
                         surface=mtp, mesh=toe_mesh, up=wp.vec3(*up),
@@ -843,6 +891,7 @@ class ShoeContact:
             uses_plantar_mesh=uses_plantar,
             body_inertia_updates=body_inertia_updates,
             toe_spring_updates=toe_spring_updates,
+            toe_stiffness_updates=toe_stiffness_updates,
         )
 
     def shoe_prior_data(self, include_material: bool = False) -> tuple[torch.Tensor, ...]:

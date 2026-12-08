@@ -1295,6 +1295,7 @@ def _resolve_canonical_mount(canonical_shoe: dict) -> dict:
             "right_yaw_deg", "left_yaw_deg",
             "right_mass_kg", "left_mass_kg",
             "right_toe_rest_deg", "left_toe_rest_deg",
+            "right_mtp_stiffness_nm_rad", "left_mtp_stiffness_nm_rad",
             "friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s",
         ):
             mount[k] = v
@@ -1549,6 +1550,7 @@ def _process_one_clip(task: dict) -> dict:
                 shoe_artifacts=(Path(task["shoe_right"]), Path(task["shoe_left"])),
                 zero_slip=True,
                 subject_scale=task["scale_path"],
+                shoe_toe_rest_deg=tuple(task["shoe_toe_rest_deg"]) if task.get("shoe_toe_rest_deg") is not None else None,
             )
         except ValueError as exc:
             return {
@@ -1679,6 +1681,29 @@ def main() -> None:
     trial_dirs = export_visual3d_trials(
         args.v3d_app, cmz_path, trials, out / "v3d_exports", meta, force=args.force_export
     )
+    req_centers = ("LHIP", "RHIP", "LKNEE", "RKNEE", "LANKLE", "RANKLE")
+    valid_trials, valid_dirs = [], []
+    for tr, tdir in zip(trials, trial_dirs):
+        missing = []
+        for fname in ("static_joint_centers.txt", "motion_joint_centers.txt"):
+            fpath = tdir / fname
+            if not fpath.is_file():
+                missing.append(fname)
+                continue
+            with fpath.open(encoding="utf-8", errors="ignore") as fh:
+                _ = fh.readline()
+                hdr = fh.readline()
+            for c in req_centers:
+                if c not in hdr:
+                    missing.append(f"{fname}:{c}")
+        if missing:
+            print(f"[Skip Trial] {tr['name']}: incomplete V3D export ({', '.join(missing[:4])})", flush=True)
+            continue
+        valid_trials.append(tr)
+        valid_dirs.append(tdir)
+    if not {tr["shoe"] for tr in valid_trials} >= {"FR3", "Dev3"}:
+        raise RuntimeError(f"{subject}: need at least one complete FR3 and Dev3 trial after V3D QC")
+    trials, trial_dirs = valid_trials, valid_dirs
 
     # 3. Consensus SubjectScale
     scale_dict = compute_consensus_scale(trial_dirs, meta["mass_pre_kg"])
@@ -1695,11 +1720,19 @@ def main() -> None:
             )
             for name in ("FR3", "Dev3")
         }
+        shoe_toe_rests = {
+            name: (
+                float(canonical_manifest["shoes"][name].get("right_toe_rest_deg", 0.0)),
+                float(canonical_manifest["shoes"][name].get("left_toe_rest_deg", 0.0)),
+            )
+            for name in ("FR3", "Dev3")
+        }
     else:
         shoe_artifacts = {
             "FR3": _shoe_artifacts_from_cal(args.fr3_calibration),
             "Dev3": _shoe_artifacts_from_cal(args.dev3_calibration),
         }
+        shoe_toe_rests = {"FR3": None, "Dev3": None}
     clip_tasks: list[dict] = []
     for tr, tdir in zip(trials, trial_dirs):
         manifest = json.loads((tdir / "visual3d_manifest.json").read_text(encoding="utf-8"))
@@ -1731,6 +1764,7 @@ def main() -> None:
                         "grf_clip": str(grf_clip),
                         "shoe_right": str(shoe_r),
                         "shoe_left": str(shoe_l),
+                        "shoe_toe_rest_deg": shoe_toe_rests[tr["shoe"]],
                         "scale_path": str(scale_path),
                         "force_retarget": bool(args.force_retarget),
                         "max_seg_err_deg": float(args.max_seg_err_deg),

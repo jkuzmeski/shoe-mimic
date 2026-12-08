@@ -119,3 +119,34 @@ def test_compliant_tendon_uses_physics_dt_and_consistent_fiber_velocity():
     v_rec = ct.step_v_fiber[0]
     err = (dlf_dt[unclamped] - v_rec[unclamped]).abs().max().item()
     assert err < 1e-4, f"Integrated dl_f/dt disagrees with step_v_fiber by {err:.6f} m/s"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MuJoCo-Warp")
+def test_compliant_tendon_scales_lopt_and_applies_pennation_angle():
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.tasks.tracking.mdp.metabolics import RAJAGOPAL_PENNATION_ANGLE_RAD, extract_muscle_params
+
+    scale = SubjectScale(mass_kg=75.75, femur_scale=(1.12, 1.12), tibia_scale=(1.10, 1.10))
+    model = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=scale).spec_fn().compile()
+    wm = mjwarp.put_model(model)
+    wd = mjwarp.make_data(model, nworld=1)
+    sim = SimpleNamespace(mj_model=model, wp_model=wm, wp_data=wd, wp_device=wp.get_device("cuda:0"), device="cuda:0")
+
+    ct = CompliantTendonPhysics(sim, model, decimation=20, dt=0.0005)
+    params = extract_muscle_params(model, body_mass_kg=scale.mass_kg)
+    np.testing.assert_allclose(wp.to_torch(ct.l_opt_wp).cpu().numpy(), params.l_opt, rtol=1e-5)
+
+    sol_i = list(params.names).index("soleus_r")
+    assert float(wp.to_torch(ct.sin_alpha0_wp)[sol_i]) == pytest.approx(
+        np.sin(RAJAGOPAL_PENNATION_ANGLE_RAD["soleus"]), rel=1e-5
+    )
+    mjwarp.step1(wm, wd)
+    ct.reset(torch.tensor([0], device="cuda:0"))
+    lm_sol = float(ct.l_m_norm[0, sol_i])
+    sin_a0 = float(wp.to_torch(ct.sin_alpha0_wp)[sol_i])
+    cos_a = float(np.sqrt(1.0 - (sin_a0 / lm_sol) ** 2))
+    l_mtu = float(wp.to_torch(wd.ten_length)[0, model.actuator_trnid[sol_i, 0]])
+    l_t = l_mtu - lm_sol * float(params.l_opt[sol_i]) * cos_a
+    # Exact pennation equilibrium reset places tendon right at slack length (when unclamped).
+    if 0.51 < lm_sol < 1.29:
+        assert l_t == pytest.approx(float(wp.to_torch(ct.l_t_slack_wp)[sol_i]), abs=1e-4)

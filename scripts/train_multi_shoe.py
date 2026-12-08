@@ -13,9 +13,11 @@ import yaml
 
 import mjlab.tasks  # noqa: F401
 from mjlab.envs import ManagerBasedRlEnv
+from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.scripts.train import TrainConfig, run_train
 from mjlab.tasks.registry import load_runner_cls
+from muscle_supermimic.tasks.tracking.mdp import rewards as mdp_rewards
 from muscle_supermimic.tasks.tracking.mdp.motion import motion_files
 from muscle_supermimic.tasks.tracking.mdp.shoe_contact import apply_shoe_mount
 from muscle_supermimic.tasks.tracking.scripts.evaluate import _apply_subject_scale_env, build, evaluate
@@ -182,13 +184,22 @@ def main():
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--no-material", action="store_true", help="Disable per-shoe 14D material descriptor ablation")
     parser.add_argument("--metabolic-weight", type=float, default=3.5, help="Metabolic cost reward weight (0 disables)")
-    parser.add_argument("--metabolic-scale", type=float, default=15.0, help="Metabolic reward exponential scale (W/kg)")
+    parser.add_argument("--metabolic-scale", type=float, default=15.0, help="Metabolic reward exponential scale (W/kg or J/kg/m)")
+    parser.add_argument("--metabolic-cot", action="store_true", help="Minimize gross Cost of Transport (J/kg/m) instead of net power (W/kg)")
     parser.add_argument("--muscle-effort-weight", type=float, default=None, help="Override muscle_effort reward weight")
     parser.add_argument("--qpos-weight", type=float, default=None, help="Override mimic_qpos reward weight")
     parser.add_argument("--qpos-wexp", type=float, default=None, help="Override mimic_qpos exponential scale w_exp")
+    parser.add_argument("--mimic-scale", type=float, default=None, help="Multiplier on kinematic mimic_* reward weights")
+    parser.add_argument("--rpos-weight", type=float, default=None, help="Override mimic_rpos reward weight")
+    parser.add_argument("--rpos-wexp", type=float, default=None, help="Override mimic_rpos exponential scale w_exp")
+    parser.add_argument("--root-pos-weight", type=float, default=None, help="Override mimic_root_pos reward weight")
+    parser.add_argument("--mtp-weight", type=float, default=0.0, help="Soft passive-MTP tracking reward weight (0 disables)")
+    parser.add_argument("--mtp-wexp", type=float, default=10.0, help="Soft passive-MTP exponential scale w_exp")
     parser.add_argument("--grf-weight", type=float, default=None, help="Override mimic_grf reward weight")
+    parser.add_argument("--grf-scale-bw", type=float, default=None, help="Override mimic_grf stance scale_bw")
     parser.add_argument("--grf-xy-weight", type=float, default=None, help="Override mimic_grf_xy reward weight")
     parser.add_argument("--speed-weight", type=float, default=None, help="Override mimic_forward_speed reward weight")
+    parser.add_argument("--speed-scale", type=float, default=None, help="Override mimic_forward_speed Cauchy width (m/s)")
     parser.add_argument(
         "--flight-zero",
         action=argparse.BooleanOptionalAction,
@@ -207,6 +218,12 @@ def main():
         help="Train on a 1:1 shoe-balanced, trial-matched subset of clips (written to <out>/multi-train-balanced.txt)",
     )
     parser.add_argument("--rigid-tendons", action="store_true", help="Disable compliant series-elastic tendon physics")
+    parser.add_argument(
+        "--bristle-shear-fraction",
+        type=float,
+        default=None,
+        help="Override tangential bristle_shear_fraction on all mounted shoes (e.g. 1.0 for true foam G_eq)",
+    )
     parser.add_argument("--no-anti-cocontract", action="store_true", help="Disable activation-smoothing / effort preset")
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
     parser.add_argument("--no-overlap", action="store_true", help="Disable collect/wm stream overlap")
@@ -252,6 +269,10 @@ def main():
         train_list, held_list = write_motion_lists(args.out)
 
     mount = combined_mount(fr3_cal, dev3_cal)
+    if args.bristle_shear_fraction is not None:
+        for entry in mount["shoes"]:
+            entry["bristle_shear_fraction"] = float(args.bristle_shear_fraction)
+        print(f"[Contact] Overriding bristle_shear_fraction={args.bristle_shear_fraction:.3f} on all shoes", flush=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     _apply_subject_scale_env(subject_scale)
 
@@ -275,6 +296,8 @@ def main():
     if args.metabolic_weight > 0:
         cfg.env.rewards["metabolic_cost"].weight = float(args.metabolic_weight)
         cfg.env.rewards["metabolic_cost"].params["scale_w_kg"] = float(args.metabolic_scale)
+        if args.metabolic_cot:
+            cfg.env.rewards["metabolic_cost"].params["use_cot"] = True
     for grf_term, xy_scale in (("mimic_grf", 1.0), ("mimic_grf_xy", 0.75)):
         if grf_term in cfg.env.rewards:
             cfg.env.rewards[grf_term].params["flight_zero"] = bool(args.flight_zero)
@@ -284,12 +307,33 @@ def main():
         cfg.env.rewards["mimic_qpos"].weight = float(args.qpos_weight)
     if args.qpos_wexp is not None:
         cfg.env.rewards["mimic_qpos"].params["w_exp"] = float(args.qpos_wexp)
+    if args.mimic_scale is not None:
+        for k in ("mimic_qpos", "mimic_qvel", "mimic_root_pos", "mimic_root_vel",
+                  "mimic_rpos", "mimic_rquat", "mimic_rvel_rot", "mimic_rvel_lin"):
+            if k in cfg.env.rewards:
+                cfg.env.rewards[k].weight = float(cfg.env.rewards[k].weight) * float(args.mimic_scale)
+    if args.rpos_weight is not None and "mimic_rpos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rpos"].weight = float(args.rpos_weight)
+    if args.rpos_wexp is not None and "mimic_rpos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rpos"].params["w_exp"] = float(args.rpos_wexp)
+    if args.root_pos_weight is not None and "mimic_root_pos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_root_pos"].weight = float(args.root_pos_weight)
+    if args.mtp_weight > 0:
+        cfg.env.rewards["mimic_passive_mtp"] = RewardTermCfg(
+            func=mdp_rewards.mimic_passive_mtp,
+            weight=float(args.mtp_weight),
+            params={"command_name": "motion", "w_exp": float(args.mtp_wexp)},
+        )
     if args.grf_weight is not None and "mimic_grf" in cfg.env.rewards:
         cfg.env.rewards["mimic_grf"].weight = float(args.grf_weight)
+    if args.grf_scale_bw is not None and "mimic_grf" in cfg.env.rewards:
+        cfg.env.rewards["mimic_grf"].params["scale_bw"] = float(args.grf_scale_bw)
     if args.grf_xy_weight is not None and "mimic_grf_xy" in cfg.env.rewards:
         cfg.env.rewards["mimic_grf_xy"].weight = float(args.grf_xy_weight)
     if args.speed_weight is not None and "mimic_forward_speed" in cfg.env.rewards:
         cfg.env.rewards["mimic_forward_speed"].weight = float(args.speed_weight)
+    if args.speed_scale is not None and "mimic_forward_speed" in cfg.env.rewards:
+        cfg.env.rewards["mimic_forward_speed"].params["scale_mps"] = float(args.speed_scale)
     motion = cfg.env.commands["motion"]
     if args.balance_shoes:
         train_list = balance_shoe_clips(train_list, args.out)
