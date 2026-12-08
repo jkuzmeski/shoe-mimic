@@ -142,18 +142,16 @@ def resolve_subject_scale(subject_scale: SubjectScale | str | Path | dict | None
     return None
 
 
-def _tendon_lengths_sample(model: mujoco.MjModel, q_samples: np.ndarray) -> np.ndarray:
+def _neutral_tendon_lengths(model: mujoco.MjModel) -> np.ndarray:
+    """MTU tendon lengths at the coupled neutral standing pose (q_indep = 0)."""
     info = ModelInfo(model)
     d = mujoco.MjData(model)
-    full_q = info.full_joint_pos(q_samples)[0]
-    out = np.empty((len(q_samples), model.ntendon), dtype=np.float64)
-    for i in range(len(q_samples)):
-        d.qpos[:] = model.qpos0
-        d.qpos[7:] = full_q[i]
-        mujoco.mj_kinematics(model, d)
-        mujoco.mj_tendon(model, d)
-        out[i] = d.ten_length
-    return out
+    q0 = model.qpos0[model.jnt_qposadr[info.indep_ids]]
+    d.qpos[:] = model.qpos0
+    d.qpos[7:] = info.full_joint_pos(q0[None, :])[0][0]
+    mujoco.mj_kinematics(model, d)
+    mujoco.mj_tendon(model, d)
+    return d.ten_length.copy()
 
 
 # Rajagopal et al. (2016) reference adult body mass for MS-Human-700's 100 lower-limb muscle F_max values
@@ -162,13 +160,9 @@ RAJAGOPAL_REF_MASS_KG = 75.337
 
 
 def _apply_subject_scale(spec: mujoco.MjSpec, scale: SubjectScale) -> None:
-    """Apply anthropometric segment/mass/strength scaling and rescale muscle ``lengthrange`` bounds."""
+    """Apply OpenSim-faithful anthropometric segment/mass/strength scaling and MTU length scaling."""
     orig_model = spec.compile()
-    info = ModelInfo(orig_model)
-    rng = np.random.default_rng(0)
-    q0 = orig_model.qpos0[orig_model.jnt_qposadr[info.indep_ids]]
-    q_samples = np.vstack([q0[None, :], rng.uniform(info.q_lo, info.q_hi, size=(63, len(info.indep_ids)))])
-    ten_orig = _tendon_lengths_sample(orig_model, q_samples)
+    ten_orig_0 = _neutral_tendon_lengths(orig_model)
 
     seg_scales: dict[str, float] = {}
     pw = float(scale.pelvis_width_scale)
@@ -224,6 +218,8 @@ def _apply_subject_scale(spec: mujoco.MjSpec, scale: SubjectScale) -> None:
                     or eq.name1.startswith(f"knee_angle_{side}_beta_translation")
                 ):
                     eq.data[:5] *= sf
+                    jnt = spec.joint(eq.name1)
+                    jnt.range[:] = [float(jnt.range[0]) * sf, float(jnt.range[1]) * sf]
         _scale_body_isotropic(f"tibia_{side}", st, (f"{side}_tibia", f"{side}_fibula"))
         if sfoot != 1.0:
             _scale_body_isotropic(f"talus_{side}", sfoot, (f"{side}_talus",))
@@ -248,21 +244,17 @@ def _apply_subject_scale(spec: mujoco.MjSpec, scale: SubjectScale) -> None:
                     geom.density *= m_ratio
 
     scaled_model = spec.compile()
-    ten_scaled = _tendon_lengths_sample(scaled_model, q_samples)
-    orig_mean = ten_orig.mean(axis=0)
-    orig_std = np.maximum(ten_orig.std(axis=0), 1e-6)
-    sc_mean = ten_scaled.mean(axis=0)
-    sc_std = np.maximum(ten_scaled.std(axis=0), 1e-6)
-    # Handsfield (2014) / Rajagopal (2016) muscle-volume PCSA scaling:
-    # Muscle volume V_i scales with body mass (m / RAJAGOPAL_REF_MASS_KG) while l_opt_i scales by MTU span ratio,
-    # so PCSA and peak isometric force F_max_i = sigma * V_i / l_opt_i scale by (m / m_ref) / ratio (keeping
-    # bilateral lower-limb muscle mass strictly 20.35% BW and F_max ~ m^(2/3) under isometric scaling).
+    ten_scaled_0 = _neutral_tendon_lengths(scaled_model)
+    # OpenSim ScaleTool + Handsfield (2014) / Rajagopal (2016) muscle-volume PCSA scaling:
+    # Each MTU scales l_opt and l_t_slack by its neutral-standing length ratio alpha = L_MT_scaled(0) / L_MT_orig(0).
+    # Muscle volume V_i scales with body mass (m / RAJAGOPAL_REF_MASS_KG), so F_max_i = sigma * V_i / l_opt_i scales
+    # by (m / m_ref) / alpha (preserving bilateral lower-limb muscle mass = 20.35% BW and scale-invariant l_m_norm).
     m_ref_ratio = float(scale.mass_kg) / RAJAGOPAL_REF_MASS_KG if scale.mass_kg > 0 else 1.0
     for act in spec.actuators:
         t_id = orig_model.tendon(act.target.split("/")[-1]).id
-        ratio = float(sc_std[t_id] / orig_std[t_id])
+        ratio = float(ten_scaled_0[t_id] / max(ten_orig_0[t_id], 1e-6))
         lr = np.asarray(act.lengthrange, dtype=np.float64)
-        act.lengthrange = (sc_mean[t_id] + ratio * (lr - orig_mean[t_id])).tolist()
+        act.lengthrange = (ten_scaled_0[t_id] + ratio * (lr - ten_orig_0[t_id])).tolist()
         f_scale = m_ref_ratio / max(ratio, 1e-4)
         if abs(f_scale - 1.0) > 1e-6:
             if act.gainprm[2] > 0:

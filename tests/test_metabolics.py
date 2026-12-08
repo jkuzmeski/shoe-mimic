@@ -221,3 +221,29 @@ def test_auto_length_scale_pennation_and_volume_pcsa_scaling():
     assert p_auto.pennation_angle_rad is not None
     assert p_auto.pennation_angle_rad[sol_i] == pytest.approx(RAJAGOPAL_PENNATION_ANGLE_RAD["soleus"])
     assert pennation_cos(np.array([0.8]), np.array([p_auto.pennation_angle_rad[sol_i]]))[0] < np.cos(p_auto.pennation_angle_rad[sol_i])
+
+
+def test_opensim_neutral_mtu_scaling_preserves_normalized_fiber_length():
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.tasks.tracking.mdp.metabolics import _coupled_neutral_tendon_lengths
+
+    scale = SubjectScale(
+        mass_kg=87.5, pelvis_width_scale=1.15, femur_scale=(1.28, 1.27), tibia_scale=(1.04, 1.07), foot_scale=(1.10, 1.08)
+    )
+    m0 = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=SubjectScale()).spec_fn().compile()
+    ms = get_mshuman700_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=scale).spec_fn().compile()
+    p0 = extract_muscle_params(m0, body_mass_kg=75.337)
+    ps = extract_muscle_params(ms, body_mass_kg=87.5)
+
+    L0 = _coupled_neutral_tendon_lengths(m0)[m0.actuator_trnid[:, 0]]
+    Ls = _coupled_neutral_tendon_lengths(ms)[ms.actuator_trnid[:, 0]]
+    cos_a = np.cos(p0.pennation_angle_rad)
+
+    # OpenSim ScaleTool invariance: l_opt, l_t_slack, and L_MT(0) scale by the exact same alpha = Ls / L0.
+    alpha = Ls / L0
+    np.testing.assert_allclose(ps.l_opt / p0.l_opt, alpha, rtol=1e-5)
+    np.testing.assert_allclose(ps.l_t_slack / p0.l_t_slack, alpha, rtol=1e-5)
+    lm0 = (L0 - p0.l_t_slack) / (p0.l_opt * cos_a)
+    lms = (Ls - ps.l_t_slack) / (ps.l_opt * cos_a)
+    np.testing.assert_allclose(lms, lm0, atol=1e-5)
+    assert np.all((lm0 >= 0.65) & (lm0 <= 1.25)), (lm0.min(), lm0.max())

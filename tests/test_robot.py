@@ -436,3 +436,27 @@ def test_impedance_muscle_mapper_act_aware_and_smoothed():
     u_act.square().sum().backward()
     assert bool(torch.isfinite(theta.grad).all() and theta.grad.abs().sum() > 0)
     assert bool(torch.isfinite(q.grad).all() and q.grad.abs().sum() > 0)
+
+
+def test_subject_scale_keeps_coupled_knee_slide_limits_unblocked():
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+
+    qs = np.linspace(0.0, np.deg2rad(120.0), 121)
+    for sf_val in (0.85, 1.0, 1.28):
+        m_k = compiled_model(
+            locomotion=True,
+            digital_shoes=True,
+            subject_scale=SubjectScale(mass_kg=80.0, femur_scale=(sf_val, sf_val)),
+        )
+        for side in ("r", "l"):
+            k_id = m_k.joint(f"knee_angle_{side}").id
+            for e in range(m_k.neq):
+                if m_k.eq_type[e] == mujoco.mjtEq.mjEQ_JOINT and int(m_k.eq_obj2id[e]) == k_id:
+                    j1 = int(m_k.eq_obj1id[e])
+                    if m_k.jnt_type[j1] == mujoco.mjtJoint.mjJNT_SLIDE and m_k.jnt_limited[j1]:
+                        p = m_k.eq_data[e, :5]
+                        vals = p[0] + qs * (p[1] + qs * (p[2] + qs * (p[3] + qs * p[4])))
+                        lo, hi = m_k.jnt_range[j1]
+                        assert vals.min() >= lo - 1e-4 and vals.max() <= hi + 1e-4, (
+                            sf_val, m_k.joint(j1).name, vals.min(), vals.max(), lo, hi
+                        )

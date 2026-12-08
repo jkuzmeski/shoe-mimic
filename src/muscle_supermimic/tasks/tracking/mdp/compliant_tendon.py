@@ -43,13 +43,12 @@ def _fl_curve(ln: float) -> float:
 
 @wp.func
 def _fp_curve(ln: float) -> float:
-    """Smooth passive fiber force-length curve (zero for ln <= 1.0)."""
+    """Rajagopal (2016) / Thelen (2003) passive fiber force-length curve (k_PE=4, eps_0^M=0.6)."""
     if ln <= 1.0:
         return 0.0
-    x = (ln - 1.0) / 0.3
-    if ln <= 1.3:
-        return 0.5 * x * x
-    return 0.5 + (ln - 1.3) / 0.3
+    if ln <= 1.6:
+        return (wp.exp(4.0 * (ln - 1.0) / 0.6) - 1.0) / 53.598150033144236
+    return 1.0 + 6.791038 * (ln - 1.6)
 
 
 @wp.func
@@ -226,11 +225,7 @@ class CompliantTendonPhysics:
         params = extract_muscle_params(model)
         pen = params.pennation_angle_rad if params.pennation_angle_rad is not None else np.zeros(self.nm)
         sin_a0 = np.sin(pen)
-        cos_a0 = np.cos(pen)
-        # Calibrate tendon slack length to MS-Human-700's lengthrange so every muscle operates
-        # near optimal fiber length l_m ~ 0.95 at mid-range while preserving subject-scaled l_opt and pennation.
-        lr_mid = 0.5 * (params.lr0 + params.lr1)
-        l_t_slack = np.maximum(lr_mid - 0.95 * params.l_opt * cos_a0, 0.02)
+        l_t_slack = np.maximum(params.l_t_slack, 0.02)
 
         self.trn_id_wp = wp.array(model.actuator_trnid[:, 0].astype(np.int32), dtype=wp.int32, device=self.device)
         self.f_max_wp = wp.array(params.f_max.astype(np.float32), dtype=float, device=self.device)

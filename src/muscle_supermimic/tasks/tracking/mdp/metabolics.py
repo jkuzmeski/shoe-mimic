@@ -305,6 +305,37 @@ class MuscleMetabolicParams:
     pennation_angle_rad: np.ndarray | None = None  # (M,) Rajagopal (2016) optimal pennation angle [rad]
 
 
+# Muscles whose MS-Human-700 MuJoCo tendon routing has a fixed path-length offset relative to Rajagopal2016.osim
+# (quadriceps route past the patella to the tibial tuberosity, adding ~70-92 mm of patellar ligament; addmagDist
+# inserts ~89 mm shorter). Anchoring neutral-standing (q = 0) unloaded fiber length reproduces Rajagopal's
+# torque-angle curve (peak isometric knee extension at ~60 deg, minimal swing passive resistance) and scales
+# strictly by alpha = L_MT_scaled(0) / L_MT_orig(0).
+MSHUMAN700_NEUTRAL_LM_OVERRIDE: dict[str, float] = {
+    "vaslat": 0.72,
+    "vasmed": 0.72,
+    "vasint": 0.72,
+    "recfem": 0.77,
+    "addmagDist": 0.80,
+}
+
+
+def _coupled_neutral_tendon_lengths(model: mujoco.MjModel) -> np.ndarray | None:
+    """Evaluate MTU tendon lengths at coupled neutral standing pose (q_indep = 0)."""
+    if model.ntendon == 0:
+        return None
+    from muscle_supermimic.assets.robots.model_info import ModelInfo
+
+    info = ModelInfo(model)
+    d = mujoco.MjData(model)
+    d.qpos[:] = model.qpos0
+    if len(info.indep_ids) > 0:
+        q0 = model.qpos0[model.jnt_qposadr[info.indep_ids]]
+        d.qpos[7:] = info.full_joint_pos(q0[None, :])[0][0]
+    mujoco.mj_kinematics(model, d)
+    mujoco.mj_tendon(model, d)
+    return d.ten_length.copy()
+
+
 def extract_muscle_params(
     model: mujoco.MjModel,
     *,
@@ -332,15 +363,28 @@ def extract_muscle_params(
     l_t_slack = np.empty(nu, dtype=np.float64)
     f_slow = np.empty(nu, dtype=np.float64)
     pennation = np.zeros(nu, dtype=np.float64)
+    ten_l0 = _coupled_neutral_tendon_lengths(model)
+    trn_ids = np.asarray(model.actuator_trnid[:, 0], dtype=np.int64)
     for i, name in enumerate(names):
         base = strip_side(name)
+        if base in RAJAGOPAL_PENNATION_ANGLE_RAD:
+            pennation[i] = RAJAGOPAL_PENNATION_ANGLE_RAD[base]
+        elif base.startswith("Ps_"):
+            pennation[i] = RAJAGOPAL_PENNATION_ANGLE_RAD["psoas"]
+        cos_a0 = float(np.cos(pennation[i]))
         if base in RAJAGOPAL_OPT_FIBER_LEN_M:
             l_opt[i] = RAJAGOPAL_OPT_FIBER_LEN_M[base] * l_scale[i]
         else:
             # MS-Human-700 sets lengthrange span ~= anatomical l_opt (e.g., psoas fascicles).
             l_opt[i] = lr_span[i]
-        if base in RAJAGOPAL_TENDON_SLACK_LEN_M:
+        t_id = int(trn_ids[i])
+        has_l0 = ten_l0 is not None and 0 <= t_id < len(ten_l0) and float(ten_l0[t_id]) > 1e-4
+        if base in MSHUMAN700_NEUTRAL_LM_OVERRIDE and has_l0:
+            l_t_slack[i] = max(float(ten_l0[t_id]) - MSHUMAN700_NEUTRAL_LM_OVERRIDE[base] * l_opt[i] * cos_a0, 0.02)
+        elif base in RAJAGOPAL_TENDON_SLACK_LEN_M:
             l_t_slack[i] = RAJAGOPAL_TENDON_SLACK_LEN_M[base] * l_scale[i]
+        elif has_l0:
+            l_t_slack[i] = max(float(ten_l0[t_id]) - l_opt[i] * cos_a0, 0.02)
         else:
             l_t_slack[i] = max(float(lr[i, 0]) - l_opt[i], 0.02)
         if base in SLOW_TWITCH_FRACTION:
@@ -349,10 +393,6 @@ def extract_muscle_params(
             f_slow[i] = 0.49  # iliopsoas (Johnson et al. 1973)
         else:
             f_slow[i] = 0.50
-        if base in RAJAGOPAL_PENNATION_ANGLE_RAD:
-            pennation[i] = RAJAGOPAL_PENNATION_ANGLE_RAD[base]
-        elif base.startswith("Ps_"):
-            pennation[i] = RAJAGOPAL_PENNATION_ANGLE_RAD["psoas"]
 
     mass = (f_max * l_opt / specific_tension_pa) * density_kg_m3
     total_mass = float(body_mass_kg) if body_mass_kg is not None and body_mass_kg > 0 else float(model.body_mass.sum())
