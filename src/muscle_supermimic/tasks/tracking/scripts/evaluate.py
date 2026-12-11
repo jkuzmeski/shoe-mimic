@@ -93,8 +93,10 @@ def _apply_env_yaml_rewards(cfg, env_yaml: str | Path | None) -> None:
         if isinstance(spec.get("params"), dict):
             reward.params = {key: yaml.safe_load(value) for key, value in spec["params"].items()}
     saved_motion = (saved.get("commands") or {}).get("motion") or {}
-    if "compliant_tendons" in saved_motion and "motion" in cfg.commands:
-        cfg.commands["motion"].compliant_tendons = bool(yaml.safe_load(saved_motion["compliant_tendons"]))
+    if "motion" in cfg.commands:
+        for key in ("compliant_tendons", "include_phase"):
+            if key in saved_motion:
+                setattr(cfg.commands["motion"], key, bool(yaml.safe_load(saved_motion[key])))
 
 
 def build(task: str, motion_path: str, device: str, copies: int = 1, decimation: int | None = None,
@@ -128,6 +130,20 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
         cmd.stride = stride
     cfg.scene.num_envs = len(motion_files(motion_path)) * copies  # world i plays clip i % C (sampling_mode "start")
     cfg.terminations.pop("time_out", None)  # every clip runs to its end
+    if "motion_end" in cfg.terminations:
+        # Stop before the final clamped-lookahead braking tail while keeping >= 97% of every clip.
+        cfg.terminations["motion_end"].params = {
+            **cfg.terminations["motion_end"].params,
+            "tail_frames": 2 * cmd.stride,
+            "max_tail_frac": 0.03,
+        }
+    if "root_pos_dev" in cfg.terminations:
+        # Eval only terminates on real falls (|dz| > 0.35 m), not open-loop lateral (X, Y) yaw drift on long clips.
+        cfg.terminations["root_pos_dev"].params = {
+            **cfg.terminations["root_pos_dev"].params,
+            "z_only": True,
+            "threshold": 0.35,
+        }
     cfg.episode_length_s = 1e9
     cfg.auto_reset = False
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=device))
@@ -171,12 +187,15 @@ def _angle(Ra: torch.Tensor, Rb: torch.Tensor) -> torch.Tensor:
     return torch.atan2(s, M[..., 0, 0] + M[..., 1, 1] + M[..., 2, 2] - 1.0)
 
 
-def _track_errors(cmd) -> dict[str, torch.Tensor]:
+def _track_errors(cmd, ctx=None, f: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
     """Per world, the current state's errors against its reference frame (the per-state means ``METRICS`` average):
     squared and absolute errors of the joints [rad], squared and plain distances of the bodies [m], the root's rotation
     angle [rad] and the bodies' velocity errors [m/s]."""
-    ctx = cmd.obs_ctx()
-    h, m, f = cmd.heads, cmd.motion, cmd.f
+    if ctx is None:
+        ctx = cmd.obs_ctx()
+    h, m = cmd.heads, cmd.motion
+    if f is None:
+        f = cmd.f
     P, _, V, _ = h.fk(ctx)
     rP, R, rR = m.body_p[f], ctx.S[1], m.root_R[f]  # canonical root rotations (x forward, z up)
     dq, dqa = ctx.S[4] - m.q[f], h.joints(ctx)[0] - h.ref_q[f]
@@ -208,12 +227,13 @@ METRICS = {  # name: (the per-state error it averages, the transform of that ave
 CSV_HEAD = "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed"
 
 
-def _grf_step_errors(cmd) -> dict[str, torch.Tensor] | None:
+def _grf_step_errors(cmd, f: torch.Tensor | None = None) -> dict[str, torch.Tensor] | None:
     """Per world, step-averaged GRF sums, valid stance sample counts, and step peak vertical load."""
     m = cmd.motion
     if cmd.shoe_contact is None or m.grf_z_n is None or m.grf_z_valid is None:
         return None
-    f = cmd.f
+    if f is None:
+        f = cmd.f
     pred = cmd.shoe_contact.step_force_xyz()
     measured = m.grf_z_valid[f]
     mask = measured.float()
@@ -288,18 +308,325 @@ def _metrics(acc: dict, n: torch.Tensor, names, grf_acc: dict | None = None) -> 
     return {**out, **grf_out, "per_clip_err": per}
 
 
+def _effective_clip_steps(u, cmd) -> torch.Tensor:
+    """Effective evaluated step count per clip, accounting for any ``motion_end`` tail trimming."""
+    m = cmd.motion
+    steps = (m.clip_len - 1).clamp(min=1)
+    tm = u.termination_manager
+    if "motion_end" in tm._term_names:
+        params = tm.get_term_cfg("motion_end").params
+        tail_frames = int(params.get("tail_frames", 0))
+        max_tail_frac = float(params.get("max_tail_frac", 0.03))
+        if tail_frames > 0:
+            cap = (m.clip_len.float() * max_tail_frac).long()
+            tail = torch.minimum(torch.full_like(cap, tail_frames), cap)
+            steps = (m.clip_len - 1 - tail).clamp(min=1)
+    return steps
+
+
+def _can_graph_eval(u, runner, action_noise: float, use_graph: bool) -> bool:
+    return (
+        use_graph
+        and str(u.device).startswith("cuda")
+        and action_noise == 0.0
+        and runner.hist == 0
+        and not u.event_manager.available_modes
+        and not u.cfg.auto_reset
+    )
+
+
+class _GraphedEvalStepper:
+    """CUDA-graphed evaluation stepper (modeled on ``Collector``) with zero per-step host syncs."""
+
+    def __init__(self, env, runner, policies: list, *, warmup: int = 3):
+        import mujoco_warp as mjwarp
+        from muscle_supermimic.tasks.tracking.mdp.heads import StepCtx
+
+        self._StepCtx = StepCtx
+        self.r, self.u, self.cmd, self.mjwarp = runner, env.unwrapped, runner.cmd, mjwarp
+        u, r, cmd = self.u, self.r, self.cmd
+        self.sim = sim = u.sim
+        d = sim.data
+        self.qpos, self.qvel, self.act, self.ctrl = (getattr(d, k)._tensor for k in ("qpos", "qvel", "act", "ctrl"))
+        self.reset_mask = sim._reset_mask._tensor
+        self.ctrl_ids = cmd.robot.indexing.ctrl_ids.long()
+        N, C = u.num_envs, len(cmd.motion.names)
+        K = N // C
+        assert N == K * C and 1 <= len(policies) <= K, (N, C, len(policies))
+        self.N, self.C, self.K = N, C, K
+        self.pols = list(policies) + [policies[-1]] * (K - len(policies))
+        self.a_last = torch.zeros_like(u.action_manager.action)
+        self.a_prev = torch.zeros_like(u.action_manager.prev_action)
+        self.imp_states = (
+            [torch.zeros(C, r.imp_state_dim, device=u.device) for _ in self.pols]
+            if r.imp_state_dim and any(p.raw_output for p in self.pols)
+            else None
+        )
+        self.fail_terms = [(fn, {k: v for k, v in p.items() if k != "soft_width"}) for fn, p in r.fail_terms]
+        tm = u.termination_manager
+        self.time_outs = [(tc.func, tc.params) for tc in tm._term_cfgs if tc.time_out]
+        self.env_clip_id = torch.arange(N, device=u.device, dtype=torch.long) % C
+        self.start_frames = cmd.motion.clip_start[self.env_clip_id].clone()
+        self.start_bins = torch.zeros(N, dtype=torch.long, device=u.device)
+        self.ret = torch.zeros(N, device=u.device)
+        self.done_eval = torch.zeros(N, dtype=torch.bool, device=u.device)
+        self.failed = torch.zeros(N, dtype=torch.bool, device=u.device)
+        self.n_ok = torch.zeros(N, device=u.device)
+        self.acc = {
+            k: torch.zeros(N, device=u.device)
+            for k in ("q_sq", "q_abs", "qa_abs", "b_sq", "b_d", "b_d_pelvis", "b_root", "b_heading", "g_d", "root_ori", "body_vel")
+        }
+        m = cmd.motion
+        if cmd.shoe_contact is not None and m.grf_z_n is not None and m.grf_z_valid is not None:
+            gkeys = ["fz_sq", "fz_pred", "fz_ref", "n_grf", "peak_fz"]
+            if m.grf_xy_n is not None:
+                gkeys.extend(("fx_sq", "fy_sq"))
+            self.grf_acc: dict[str, torch.Tensor] | None = {k: torch.zeros(N, device=u.device) for k in gkeys}
+        else:
+            self.grf_acc = None
+        self.touch = cmd.read_state(fresh_touch=True)[7].clone()
+        self.warmup, self.calls, self.graph, self.wp_graph = warmup, 0, None, None
+
+    def _step(self) -> None:
+        r, u, cmd, mjwarp, StepCtx = self.r, self.u, self.cmd, self.mjwarp, self._StepCtx
+        heads, m, sim = r.heads, cmd.motion, self.sim
+        S = cmd.read_state(fresh_touch=True)[:7] + (self.touch.clone(),)
+        f = cmd.f.clone()
+        alive = ~self.done_eval
+        ctx = StepCtx(S, f, self.a_last, self.a_prev)
+        ctx.cache.update(cmd._shared_obs(S))
+        obs = r.obs_policy.assemble(None, ctx)
+        goal = r.obs_goal.assemble(None, ctx)
+        if self.K == 1:
+            policy = self.pols[0]
+            if self.imp_states is not None and policy.raw_output:
+                a, next_imp0 = r.map_action(
+                    policy, obs, goal, S, f, imp_state=self.imp_states[0], return_imp_state=True
+                )
+                next_imps = [next_imp0]
+            else:
+                a = r.map_action(policy, obs, goal, S if policy.raw_output else None, f)
+                next_imps = None
+        else:
+            actions, next_imps = [], ([] if self.imp_states is not None else None)
+            for k, policy in enumerate(self.pols):
+                w = slice(k * self.C, (k + 1) * self.C)
+                state_k = tuple(v[w] for v in S) if policy.raw_output else None
+                if self.imp_states is not None and policy.raw_output:
+                    act_k, imp_k = r.map_action(
+                        policy, obs[w], goal[w], state_k, f[w], imp_state=self.imp_states[k], return_imp_state=True
+                    )
+                    next_imps.append(imp_k)
+                else:
+                    act_k = r.map_action(policy, obs[w], goal[w], state_k, f[w])
+                    if next_imps is not None:
+                        next_imps.append(self.imp_states[k])
+                actions.append(act_k)
+            a = torch.cat(actions, dim=0)
+
+        self.ctrl[:, self.ctrl_ids] = a
+        if cmd.shoe_contact is not None or cmd.compliant_tendons is not None:
+            if cmd.shoe_contact is not None:
+                cmd.shoe_contact.begin_step()
+            if cmd.compliant_tendons is not None:
+                cmd.compliant_tendons.begin_step()
+            dec = u.cfg.decimation
+            for sub in range(dec):
+                mjwarp.step1(sim.wp_model, sim.wp_data)
+                if cmd.compliant_tendons is not None:
+                    cmd.compliant_tendons.clear_qfrc()
+                if cmd.shoe_contact is not None:
+                    cmd.shoe_contact.apply(scoped=True, sync_kinematics=False, record_end_of_step=(sub == dec - 1))
+                if cmd.compliant_tendons is not None:
+                    cmd.compliant_tendons.apply(scoped=True, sync_tendons=False, clear_qfrc=False)
+                mjwarp.step2(sim.wp_model, sim.wp_data)
+                if r.guard_passive and cmd.shoe_contact is not None:
+                    cmd.shoe_contact.finish_substep(scoped=True)
+        else:
+            for _ in range(u.cfg.decimation):
+                mjwarp.step(sim.wp_model, sim.wp_data)
+        u.episode_length_buf.add_(1)
+
+        S1 = cmd.read_state(fresh_touch=True)
+        valid = None
+        if r.guard_passive:
+            S1, valid = cmd.shoe_contact.clean_transition(S, S1)
+        f1 = torch.minimum(f + 1, m.clip_end[m.clip_id[f]])
+        tctx = StepCtx(S1, f1, a, self.a_last)
+        tctx.cache.update(cmd._shared_transition(S1))
+        if cmd.shoe_contact is not None:
+            tctx.cache["grf_xyz"] = cmd.shoe_contact.step_force_xyz()
+        terms = torch.stack(
+            [torch.nan_to_num(r.reward_w[i] * fn(heads, tctx, **p), nan=0.0, posinf=0.0, neginf=0.0)
+             for i, (fn, _, p) in enumerate(r.reward_terms)],
+            -1,
+        )
+        if valid is not None:
+            terms = torch.where(valid[:, None], terms, 0.0)
+        rew = terms.sum(-1)
+        fail = ~valid if valid is not None else torch.zeros_like(f, dtype=torch.bool)
+        for fn, p in self.fail_terms:
+            fail = fail | fn(heads, tctx, **p)
+        trunc = torch.zeros_like(fail)
+        for fn, p in self.time_outs:
+            trunc = trunc | fn(u, **p)
+        done = fail | trunc
+
+        mjwarp.forward(sim.wp_model, sim.wp_data)
+        cmd.f.add_(1)
+
+        self.ret.add_(torch.where(alive, rew, 0.0))
+        ok = (alive & ~done).float()
+        f_post = torch.minimum(cmd.f, m.clip_end[self.env_clip_id])
+        S_post = cmd.read_state(fresh_touch=True)
+        post_ctx = StepCtx(S_post, f_post, a, self.a_last)
+        errs = _track_errors(cmd, ctx=post_ctx, f=f_post)
+        for k, e in errs.items():
+            self.acc[k].add_(e * ok)
+        self.n_ok.add_(ok)
+        if self.grf_acc is not None:
+            grf = _grf_step_errors(cmd, f=f_post)
+            assert grf is not None
+            ok_b = alive & ~done
+            for k, v in grf.items():
+                if k == "peak_fz":
+                    self.grf_acc[k].copy_(torch.maximum(self.grf_acc[k], torch.where(ok_b, v, 0.0)))
+                else:
+                    self.grf_acc[k].add_(v * ok)
+
+        self.failed.logical_or_(fail & alive)
+        self.done_eval.logical_or_(done)
+
+        # Device-side masked reset for finished worlds (leaves unfinished worlds untouched).
+        self.reset_mask.copy_(done)
+        mjwarp.reset_data(sim.wp_model, sim.wp_data, reset=sim._reset_mask_wp)
+        cmd.write_reference_state_masked(done, self.start_frames, self.start_bins, self.qpos, self.qvel, self.act)
+        u.episode_length_buf.masked_fill_(done, 0)
+        dm = done.unsqueeze(-1)
+        self.a_prev.copy_(torch.where(dm, 0.0, self.a_last))
+        self.a_last.copy_(torch.where(dm, 0.0, a))
+        if self.imp_states is not None and next_imps is not None:
+            done_mat = done.view(self.K, self.C)
+            for k in range(self.K):
+                self.imp_states[k].copy_(torch.where(done_mat[k].unsqueeze(-1), 0.0, next_imps[k]))
+        mjwarp.forward(sim.wp_model, sim.wp_data)
+        if cmd.compliant_tendons is not None:
+            cmd.compliant_tendons.reset(done, masked=True, scoped=True, sync_tendons=False)
+        fresh = cmd.read_state(fresh_touch=True)[7]
+        self.touch.copy_(torch.where(done.any(), fresh, S1[7]))
+
+    def _capture(self) -> None:
+        import warp as wp
+
+        torch.cuda.synchronize()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, capture_error_mode="thread_local"), wp.ScopedDevice(self.sim.wp_device):
+            ws = wp.stream_from_torch(torch.cuda.current_stream())
+            with wp.ScopedStream(ws, sync_enter=False, sync_exit=False):
+                wp.capture_begin(stream=ws, external=True)
+                try:
+                    self._step()
+                finally:
+                    self.wp_graph = wp.capture_end(stream=ws)
+        torch.cuda.synchronize()
+
+    @torch.no_grad()
+    def step(self) -> None:
+        import warp as wp
+
+        self.calls += 1
+        if self.calls <= self.warmup:
+            with wp.ScopedDevice(self.sim.wp_device), wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream())):
+                self._step()
+        else:
+            if self.graph is None:
+                self._capture()
+            self.graph.replay()
+
+
 @torch.no_grad()
-def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, seed: int = 0) -> dict:
+def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, seed: int = 0,
+             *, use_graph: bool = True) -> dict:
     u, cmd = env.unwrapped, runner.cmd
     m, C = cmd.motion, len(cmd.motion.names)
     ids = torch.arange(C, device=u.device)
     obs = TensorDict(u.reset(env_ids=ids)[0], batch_size=[C])
+    eff_steps = _effective_clip_steps(u, cmd)
+    q_adr = torch.cat((cmd._free_q, cmd.robot.indexing.joint_q_adr.long()))
+
+    if _can_graph_eval(u, runner, action_noise, use_graph):
+        pi = runner.deployed
+        pi.eval()
+        stepper = _GraphedEvalStepper(env, runner, [pi])
+        max_steps = int(eff_steps.max().item()) + 4
+        bufs: dict[str, torch.Tensor] | None = None
+        if record:
+            q_dim = int(q_adr.numel())
+            n_act = int(cmd._act_adr.numel())
+            bufs = {
+                "qpos": torch.empty((max_steps, C, q_dim), dtype=u.sim.data.qpos.dtype, device=u.device),
+                "f": torch.empty((max_steps, C), dtype=cmd.f.dtype, device=u.device),
+                "alive": torch.empty((max_steps, C), dtype=torch.bool, device=u.device),
+                "act": torch.empty((max_steps, C, n_act), dtype=u.sim.data.act.dtype, device=u.device),
+            }
+            if cmd.shoe_contact is not None:
+                bufs["sim_grf_z_n"] = torch.empty((max_steps, C, 2), dtype=cmd.shoe_contact.touch.dtype, device=u.device)
+            if cmd.compliant_tendons is not None:
+                ct = cmd.compliant_tendons
+                bufs["sim_v_fiber"] = torch.empty((max_steps, C, n_act), dtype=ct.step_v_fiber.dtype, device=u.device)
+                bufs["sim_f_tendon"] = torch.empty((max_steps, C, n_act), dtype=ct.step_f_tendon.dtype, device=u.device)
+                bufs["sim_l_m_norm"] = torch.empty((max_steps, C, n_act), dtype=ct.l_m_norm.dtype, device=u.device)
+        t = 0
+        check_every = 32
+        while t < max_steps:
+            if bufs is not None:
+                qpos = u.sim.data.qpos[:, q_adr]
+                bufs["qpos"][t].copy_(qpos)
+                bufs["qpos"][t, :, :3].sub_(u.scene.env_origins)
+                bufs["f"][t].copy_(cmd.f)
+                bufs["alive"][t].copy_(~stepper.done_eval)
+                bufs["act"][t].copy_(u.sim.data.act[:, cmd._act_adr])
+                if "sim_grf_z_n" in bufs:
+                    bufs["sim_grf_z_n"][t].copy_(cmd.shoe_contact.touch[:, ::2])
+                if "sim_v_fiber" in bufs:
+                    ct = cmd.compliant_tendons
+                    bufs["sim_v_fiber"][t].copy_(ct.step_v_fiber)
+                    bufs["sim_f_tendon"][t].copy_(ct.step_f_tendon)
+                    bufs["sim_l_m_norm"][t].copy_(ct.l_m_norm)
+            stepper.step()
+            t += 1
+            if (t % check_every == 0 or t == max_steps) and bool(stepper.done_eval.all()):
+                break
+        cmd._obs_ctx, cmd._ctx_step = None, -1
+        cmd.touch_sensor._invalidate_cache()
+        ret, failed, acc, n_ok, grf_acc = stepper.ret, stepper.failed, stepper.acc, stepper.n_ok, stepper.grf_acc
+        norm = ret / (eff_steps.float() * cmd.max_step_reward)
+        errs = _metrics(acc, n_ok, m.names, grf_acc)
+        res = {
+            "norm_return": norm.mean().item(),
+            "norm_return_framew": (ret.sum() / (eff_steps.sum() * cmd.max_step_reward)).item(),
+            "n_failed": int(failed.sum().item()),
+            "failed": [m.names[i] for i in failed.nonzero().flatten().tolist()],
+            "per_clip": {m.names[i]: round(norm[i].item(), 4) for i in range(C)},
+            **errs,
+        }
+        if record and bufs is not None:
+            any_alive = bufs["alive"][:t].any(dim=1).nonzero(as_tuple=False).flatten()
+            t_rec = int(any_alive[-1].item()) + 1 if len(any_alive) > 0 else 0
+            ref_q, _ = cmd.kin.full_joint_state(m.q, m.qd)
+            ref_quat = mat_to_quat(m.root_R @ cmd.kin.R_off.T)
+            np.savez_compressed(
+                record, names=np.array(m.names), **{k: v[:t_rec].cpu().numpy() for k, v in bufs.items()},
+                ref_qpos=torch.cat((m.root_p, ref_quat, ref_q), -1).cpu().numpy(),
+                clip_start=m.clip_start.cpu().numpy(), clip_len=m.clip_len.cpu().numpy(), fps=1.0 / u.step_dt,
+            )
+        return res
+
     policy = runner.get_inference_policy()
     gen = torch.Generator(device=u.device).manual_seed(seed)
     ret = torch.zeros(C, device=u.device)
     done_eval = torch.zeros(C, dtype=torch.bool, device=u.device)
     failed = torch.zeros_like(done_eval)
-    q_adr = torch.cat((cmd._free_q, cmd.robot.indexing.joint_q_adr.long()))
     traj = {"qpos": [], "f": [], "alive": [], "act": []}
     if record and cmd.shoe_contact is not None:
         traj["sim_grf_z_n"] = []  # right, left; frames match the recorded poses
@@ -334,11 +661,11 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
         reset_ids = dones.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_ids) > 0:  # finished clips restart but no longer count
             obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[C])
-    norm = ret / ((m.clip_len - 1).float() * cmd.max_step_reward)
+    norm = ret / (eff_steps.float() * cmd.max_step_reward)
     errs = _metrics(acc, n_ok, m.names, grf_acc)
     res = {
         "norm_return": norm.mean().item(),
-        "norm_return_framew": (ret.sum() / ((m.clip_len - 1).sum() * cmd.max_step_reward)).item(),
+        "norm_return_framew": (ret.sum() / (eff_steps.sum() * cmd.max_step_reward)).item(),
         "n_failed": int(failed.sum().item()),
         "failed": [m.names[i] for i in failed.nonzero().flatten().tolist()],
         "per_clip": {m.names[i]: round(norm[i].item(), 4) for i in range(C)},
@@ -354,7 +681,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
 
 
 @torch.no_grad()
-def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: int = 0) -> list[dict]:
+def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: int = 0,
+                  *, use_graph: bool = True) -> list[dict]:
     """:func:`evaluate` of several policies at once, in an env built with ``copies >= len(policies)``: policy k drives
     worlds k C .. k C + C - 1, one per clip; worlds of unused copies follow the last policy and are ignored."""
     u, cmd = env.unwrapped, runner.cmd
@@ -364,53 +692,68 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
     assert N == K * C and 1 <= len(policies) <= K, (N, C, len(policies))
     pols = list(policies) + [policies[-1]] * (K - len(policies))
     obs = TensorDict(u.reset(env_ids=torch.arange(N, device=u.device))[0], batch_size=[N])
-    gen = torch.Generator(device=u.device).manual_seed(seed)
-    ret = torch.zeros(N, device=u.device)
-    done_eval = torch.zeros(N, dtype=torch.bool, device=u.device)
-    failed = torch.zeros_like(done_eval)
-    acc, n_ok, grf_acc = None, torch.zeros(N, device=u.device), None
-    needs_state = any(p.raw_output for p in pols)
-    imp_states = [torch.zeros(C, runner.imp_state_dim, device=u.device) for _ in pols] if runner.imp_state_dim else None
-    while not bool(done_eval.all()):
-        alive = ~done_eval
-        S = cmd.read_state() if needs_state else ()
-        actions = []
-        for k, policy in enumerate(pols):
-            worlds = slice(k * C, (k + 1) * C)
-            state = tuple(value[worlds] for value in S) if policy.raw_output else None
-            if imp_states is not None and policy.raw_output:
-                act_k, imp_states[k] = runner.map_action(
-                    policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds],
-                    imp_state=imp_states[k], return_imp_state=True,
-                )
-            else:
-                act_k = runner.map_action(policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds])
-            actions.append(act_k)
-        a = torch.cat(actions)
-        if action_noise > 0:
-            a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
-        obs, rew, dones, _ = env.step(a)
-        ret += torch.where(alive, rew, 0.0)
-        ok = (alive & ~dones.bool()).float()
-        acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
-        failed |= u.reset_terminated & alive
-        done_eval |= dones.bool()
-        reset_ids = dones.nonzero(as_tuple=False).squeeze(-1)
-        if len(reset_ids) > 0:  # finished clips restart but no longer count
-            if imp_states is not None:
-                done_mat = dones.bool().view(K, C)
-                for k in range(K):
-                    imp_states[k].masked_fill_(done_mat[k].unsqueeze(-1), 0.0)
-            obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[N])
+    eff_steps = _effective_clip_steps(u, cmd)
+
+    if _can_graph_eval(u, runner, action_noise, use_graph):
+        stepper = _GraphedEvalStepper(env, runner, policies)
+        max_steps = int(eff_steps.max().item()) + 4
+        t = 0
+        while t < max_steps:
+            stepper.step()
+            t += 1
+            if (t % 32 == 0 or t == max_steps) and bool(stepper.done_eval.all()):
+                break
+        cmd._obs_ctx, cmd._ctx_step = None, -1
+        cmd.touch_sensor._invalidate_cache()
+        ret, failed, acc, n_ok, grf_acc = stepper.ret, stepper.failed, stepper.acc, stepper.n_ok, stepper.grf_acc
+    else:
+        gen = torch.Generator(device=u.device).manual_seed(seed)
+        ret = torch.zeros(N, device=u.device)
+        done_eval = torch.zeros(N, dtype=torch.bool, device=u.device)
+        failed = torch.zeros_like(done_eval)
+        acc, n_ok, grf_acc = None, torch.zeros(N, device=u.device), None
+        needs_state = any(p.raw_output for p in pols)
+        imp_states = [torch.zeros(C, runner.imp_state_dim, device=u.device) for _ in pols] if runner.imp_state_dim else None
+        while not bool(done_eval.all()):
+            alive = ~done_eval
+            S = cmd.read_state() if needs_state else ()
+            actions = []
+            for k, policy in enumerate(pols):
+                worlds = slice(k * C, (k + 1) * C)
+                state = tuple(value[worlds] for value in S) if policy.raw_output else None
+                if imp_states is not None and policy.raw_output:
+                    act_k, imp_states[k] = runner.map_action(
+                        policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds],
+                        imp_state=imp_states[k], return_imp_state=True,
+                    )
+                else:
+                    act_k = runner.map_action(policy, obs["policy"][worlds], obs["goal"][worlds], state, cmd.f[worlds])
+                actions.append(act_k)
+            a = torch.cat(actions)
+            if action_noise > 0:
+                a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
+            obs, rew, dones, _ = env.step(a)
+            ret += torch.where(alive, rew, 0.0)
+            ok = (alive & ~dones.bool()).float()
+            acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
+            failed |= u.reset_terminated & alive
+            done_eval |= dones.bool()
+            reset_ids = dones.nonzero(as_tuple=False).squeeze(-1)
+            if len(reset_ids) > 0:  # finished clips restart but no longer count
+                if imp_states is not None:
+                    done_mat = dones.bool().view(K, C)
+                    for k in range(K):
+                        imp_states[k].masked_fill_(done_mat[k].unsqueeze(-1), 0.0)
+                obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[N])
     out = []
     for k in range(len(policies)):
         rk, fk = ret[k * C:(k + 1) * C], failed[k * C:(k + 1) * C]
         gk = {key: val[k * C:(k + 1) * C] for key, val in grf_acc.items()} if grf_acc is not None else None
         errs = _metrics({key: a_[k * C:(k + 1) * C] for key, a_ in acc.items()}, n_ok[k * C:(k + 1) * C], m.names, gk)
-        norm = rk / ((m.clip_len - 1).float() * cmd.max_step_reward)
+        norm = rk / (eff_steps.float() * cmd.max_step_reward)
         out.append({
             "norm_return": norm.mean().item(),
-            "norm_return_framew": (rk.sum() / ((m.clip_len - 1).sum() * cmd.max_step_reward)).item(),
+            "norm_return_framew": (rk.sum() / (eff_steps.sum() * cmd.max_step_reward)).item(),
             "n_failed": int(fk.sum().item()),
             "failed": [m.names[i] for i in fk.nonzero().flatten().tolist()],
             "per_clip": {m.names[i]: round(norm[i].item(), 4) for i in range(C)},
@@ -439,6 +782,7 @@ def main():
     ap.add_argument("--env-yaml", type=Path, default=None, help="Training params/env.yaml for reward weights (auto-detected from run dir)")
     ap.add_argument("--skip-before-min", type=float, default=0.0,
                     help="--run-dir: skip checkpoints saved before this many minutes of training (not written to eval.csv)")
+    ap.add_argument("--no-graph", action="store_true", help="disable CUDA-graphed evaluation loop (run eager env.step)")
     args = ap.parse_args()
     assert args.checkpoint or args.run_dir, "pass --checkpoint or --run-dir"
     cal = json.loads(args.shoe_calibration.read_text(encoding="utf-8")) if args.shoe_calibration else None
@@ -462,7 +806,7 @@ def main():
     C = len(runner.motion.names)
     if args.checkpoint:
         runner.load(args.checkpoint, load_cfg={"actor": True})
-        res = evaluate(env, runner, args.record, args.action_noise, args.seed)
+        res = evaluate(env, runner, args.record, args.action_noise, args.seed, use_graph=not args.no_graph)
         print(json.dumps({k: v for k, v in res.items() if not k.startswith("per_clip")}, indent=1))
         return
     out_csv = os.path.join(args.run_dir, args.csv)
@@ -485,7 +829,8 @@ def main():
         if not pending:
             return
         t0 = time.time()
-        results = evaluate_many(env, runner, [p[3] for p in pending], action_noise=args.action_noise, seed=args.seed)
+        results = evaluate_many(env, runner, [p[3] for p in pending], action_noise=args.action_noise, seed=args.seed,
+                                use_graph=not args.no_graph)
         for (it, c, ck, _), res in zip(pending, results, strict=True):
             line = (f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},{res['norm_return']:.4f},"
                     f"{res['norm_return_framew']:.4f},{res['n_failed']},{'|'.join(res['failed'])}"

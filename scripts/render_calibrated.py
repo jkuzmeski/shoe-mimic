@@ -1,4 +1,4 @@
-"""Render the calibrated F01 motion clips and their Digital Shoe column histories."""
+"""Render calibrated F01 motion clips and 3D Digital Shoe deformation in Light Studio style."""
 
 from __future__ import annotations
 
@@ -23,38 +23,44 @@ from muscle_supermimic.assets.robots import mshuman700
 from muscle_supermimic.assets.robots.model_info import ModelInfo, root_offset
 from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec
 from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mounted_anchors
-from muscle_supermimic.tasks.tracking.scripts.render import build_scene
+from muscle_supermimic.tasks.tracking.scripts.render import (
+    COMPRESSION_MAX_MM,
+    add_grf_arrow,
+    add_shoe_columns,
+    build_scene,
+    compression_rgb,
+    studio_option,
+    update_shoe_mesh,
+)
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 DT, MOTION_FPS, VIDEO_FPS = 0.0005, 50, 25
 STRIDE = round(1 / (DT * MOTION_FPS))
+
 WIDTH, HEIGHT = 1280, 720
-MOTION_WIDTH, MOTION_HEIGHT = 820, 552
+MOTION_WIDTH, MOTION_HEIGHT = 804, 548
+CLOSEUP_WIDTH, CLOSEUP_HEIGHT = 388, 188
 SHOE_SIDES = ("r", "l")
 ENTITY = mshuman700.compiled_model(locomotion=True, digital_shoes=True)
 INFO = ModelInfo(ENTITY)
 FONTS = Path("C:/Windows/Fonts")
-PALETTE = np.array([[69, 99, 133], [40, 151, 197], [65, 206, 184], [248, 203, 107], [250, 101, 61]])
-COLOR_MAX_MM = 30
-NIGHT = "#132334"
-LIGHT = "#f5f7fa"
-_rest = mujoco.MjData(ENTITY)
-mujoco.mj_kinematics(ENTITY, _rest)
-REST_FEET = [_rest.xmat[ENTITY.body(f"calcn_{side}").id].reshape(3, 3).copy() for side in SHOE_SIDES]
+
+BG_LIGHT = "#f4f6f9"
+CARD_BG = "#ffffff"
+CARD_BORDER = "#dce3ec"
+INK_PRIMARY = "#102132"
+INK_SECONDARY = "#52667a"
+INK_MUTED = "#7b8fa3"
+ACCENT_TEAL = "#0d8a96"
+TRACK_BG = "#dfe7ef"
 
 
 @cache
-def font(size, bold=False):
+def font(size: int, bold: bool = False):
     return ImageFont.truetype(str(FONTS / ("segoeuib.ttf" if bold else "segoeui.ttf")), size)
 
 
-def rgb_for(compression):
-    value = np.clip(np.asarray(compression) / (COLOR_MAX_MM / 1000), 0.0, 1.0)
-    xp = np.linspace(0.0, 1.0, len(PALETTE))
-    return np.stack([np.interp(value, xp, channel) for channel in PALETTE.T], axis=-1).astype(np.uint8)
-
-
-def motion(clip_path):
+def motion(clip_path: Path):
     with np.load(clip_path, allow_pickle=False) as clip:
         names = list(clip["joint_names"])
         joints = clip["joint_pos"][:, [names.index(name) for name in INFO.indep_names]]
@@ -87,7 +93,7 @@ def motion(clip_path):
     return clock, qpos, poses.astype(np.float32), vel.astype(np.float32)
 
 
-def replay_bed(mount, side_index, pose, velocity, frame_count):
+def replay_bed(mount, side_index: int, pose, velocity, frame_count: int):
     side, word = (("r", "right"), ("l", "left"))[side_index]
     asset_path = Path(mount[f"{word}_artifact"])
     shoe = load_foot_shoe(asset_path, side)
@@ -134,111 +140,192 @@ def replay_bed(mount, side_index, pose, velocity, frame_count):
                 for k, signal in enumerate(signals):
                     states[frame, :, k].copy_(signal)
                 force_history[frame].copy_(force)
-    return anchors, geom.rest_length_m, states.cpu().numpy(), force_history.cpu().numpy(), asset_path
+    return {
+        "anchors": anchors,
+        "lengths": geom.rest_length_m,
+        "spacing_m": float(geom.spacing_m),
+        "states": states.cpu().numpy(),
+        "force": force_history.cpu().numpy(),
+        "asset_path": asset_path,
+    }
 
 
-def endpoints(anchors, lengths, shoe_pose, state):
-    matrix = Rotation.from_quat(shoe_pose[3:]).as_matrix()
-    rest_bottom = anchors @ matrix.T + shoe_pose[:3]
-    bottom, top = rest_bottom.copy(), rest_bottom.copy()
-    top[:, 2] += lengths - state[0]
-    bottom[:, 2] -= state[1]
-    return bottom, top, rgb_for(state[2])
+class StudioRenderer:
+    """Light Studio MuJoCo renderer for full-body skeleton + real 3D close-up shoe views."""
 
-
-class Renderer:
-    def __init__(self):
-        self.model = build_scene(lambda: get_spec(locomotion=True, digital_shoes=True))
-        self.model.vis.quality.shadowsize = 4096
+    def __init__(
+        self,
+        shoe_mount: dict,
+        *,
+        shoe_style: str = "columns",
+        show_upper: bool = True,
+        show_skin: bool = False,
+        show_grf: bool = True,
+    ):
+        self.shoe_style = shoe_style
+        self.model, self.shoe_handles = build_scene(
+            lambda: get_spec(locomotion=True, digital_shoes=True),
+            shoe_mount=shoe_mount,
+            shoe_style=shoe_style,
+            show_upper=show_upper,
+            shadowsize=4096,
+            offsamples=8,
+            offwidth=MOTION_WIDTH,
+            offheight=MOTION_HEIGHT,
+            return_shoe_handles=True,
+        )
         self.data = mujoco.MjData(self.model)
-        self.renderer = mujoco.Renderer(self.model, MOTION_HEIGHT, MOTION_WIDTH, max_geom=6000)
-        self.camera = mujoco.MjvCamera()
-        self.camera.type = mujoco.mjtCamera.mjCAMERA_FREE
-        self.camera.azimuth = 106.0
-        self.camera.elevation = -11.0
-        self.camera.distance = 2.40
-        self.opt = mujoco.MjvOption()
-        self.opt.geomgroup[3] = 0
-        self.opt.flags[mujoco.mjtVisFlag.mjVIS_TENDON] = 1
-        self.identity = np.eye(3).ravel()
-        self.gsize = np.zeros(3)
-        self.gpos = np.zeros(3)
+        max_g = 8000 if shoe_style == "columns" else 4000
+        self.body_renderer = mujoco.Renderer(self.model, MOTION_HEIGHT, MOTION_WIDTH, max_geom=max_g)
+        self.closeup_renderer = mujoco.Renderer(self.model, CLOSEUP_HEIGHT, CLOSEUP_WIDTH, max_geom=max_g)
+        self.opt = studio_option(show_skin=show_skin, show_tendons=True)
+        self.closeup_opt = studio_option(show_skin=show_skin, show_tendons=False)
+        self.show_grf = show_grf
 
-    def run_frame(self, qpos, soles):
+        self.body_cam = mujoco.MjvCamera()
+        self.body_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        self.body_cam.azimuth = 104.0
+        self.body_cam.elevation = -9.5
+        self.body_cam.distance = 2.72
+
+        self.closeup_cam = mujoco.MjvCamera()
+        self.closeup_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        self.closeup_cam.elevation = -18.0
+        self.closeup_cam.distance = 0.42
+
+    def render_views(self, qpos: np.ndarray, states, forces) -> tuple[Image.Image, list[Image.Image]]:
         self.data.qpos[:] = qpos
         mujoco.mj_forward(self.model, self.data)
-        self.camera.lookat[:] = (qpos[0] + 0.05, qpos[1], 0.81)
-        self.renderer.update_scene(self.data, self.camera, self.opt)
-        scene = self.renderer.scene
-        scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = 0
-        scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 1
-        scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
-        for bottom, top, colors in soles:
-            for a, b, rgb in zip(bottom[::3], top[::3], colors[::3], strict=True):
-                geom = scene.geoms[scene.ngeom]
-                color = np.asarray([*(rgb / 255.0), 1.0], dtype=np.float32)
-                mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_CAPSULE, self.gsize, self.gpos, self.identity, color)
-                mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_CAPSULE, 0.0025, a, b)
-                scene.ngeom += 1
-        return Image.fromarray(self.renderer.render())
+
+        # Compute rigidly-rotated deformed column endpoints (and update GPU mesh/texture if shoe_style == "mesh")
+        world_soles = []
+        renderers = [self.body_renderer, self.closeup_renderer]
+        for side, state in zip(SHOE_SIDES, states, strict=True):
+            handle = self.shoe_handles[side]
+            bid = handle["bid"]
+            bottom_w, top_w, comp = update_shoe_mesh(
+                self.model,
+                renderers,
+                handle,
+                self.data.xpos[bid],
+                self.data.xmat[bid].reshape(3, 3),
+                top_disp=state[0],
+                bot_disp=state[1],
+                compression=state[2],
+                max_mm=COMPRESSION_MAX_MM,
+            )
+            world_soles.append((bottom_w, top_w, comp))
+
+        # Full-body studio view (skull to shoes + ground shadow cleanly framed)
+        self.body_cam.lookat[:] = (float(qpos[0]) + 0.04, float(qpos[1]), 0.90)
+        self.body_renderer.update_scene(self.data, self.body_cam, self.opt)
+        bscene = self.body_renderer.scene
+        bscene.flags[mujoco.mjtRndFlag.mjRND_FOG] = 1
+        bscene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 1
+        bscene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 1
+        if self.shoe_style == "columns":
+            for bottom_w, top_w, comp in world_soles:
+                add_shoe_columns(bscene, bottom_w, top_w, comp, radius_m=0.00105, max_mm=COMPRESSION_MAX_MM)
+        body_img = Image.fromarray(self.body_renderer.render())
+
+        # Dedicated 3D close-up view for Right (0) and Left (1) shoes
+        closeups = []
+        for idx, (bottom_w, top_w, comp) in enumerate(world_soles):
+            center = 0.5 * (bottom_w.mean(axis=0) + top_w.mean(axis=0))
+            self.closeup_cam.azimuth = 108.0
+            self.closeup_cam.lookat[:] = (float(center[0]), float(center[1]), max(0.052, float(center[2]) + 0.012))
+            self.closeup_renderer.update_scene(self.data, self.closeup_cam, self.closeup_opt)
+            cscene = self.closeup_renderer.scene
+            cscene.flags[mujoco.mjtRndFlag.mjRND_FOG] = 0
+            cscene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 1
+            cscene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 1
+            if self.shoe_style == "columns":
+                add_shoe_columns(cscene, bottom_w, top_w, comp, radius_m=0.0011, max_mm=COMPRESSION_MAX_MM)
+            if self.show_grf:
+                add_grf_arrow(cscene, bottom_w, comp, float(forces[idx]))
+            closeups.append(Image.fromarray(self.closeup_renderer.render()))
+
+        return body_img, closeups
+
+    def close(self):
+        self.body_renderer.close()
+        self.closeup_renderer.close()
 
 
-def draw_sole(canvas, xy, title, sole, pose, foot, compression, force):
+def _paste_rounded(canvas: Image.Image, img: Image.Image, xy: tuple[int, int], radius: int = 10) -> None:
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, img.width - 1, img.height - 1), radius=radius, fill=255)
+    canvas.paste(img, xy, mask)
+
+
+def _draw_shoe_card(
+    canvas: Image.Image,
+    xy: tuple[int, int],
+    title: str,
+    closeup: Image.Image,
+    compression: np.ndarray,
+    force_n: float,
+) -> None:
     x, y = xy
+    w, h = 412, 252
     draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle((x, y, x + 366, y + 238), radius=14, fill=NIGHT)
-    draw.text((x + 16, y + 12), title, fill="#ffffff", font=font(20, True))
-    draw.text(
-        (x + 16, y + 43),
-        f"Peak {1000 * compression.max():4.1f} mm     Load {force:4.0f} N",
-        fill="#b6c9da",
-        font=font(15),
-    )
-    bottom, top, colors = sole
-    to_view = Rotation.from_quat(pose[3:]).as_matrix() @ REST_FEET[foot].T
-    bottom = (bottom - pose[:3]) @ to_view
-    top = (top - pose[:3]) @ to_view
-    origin = (bottom + top).mean(axis=0) * 0.5
-
-    # Follow the shoe frame so rotation during swing never clips the close-up.
-    def project(points):
-        p = points - origin
-        return np.column_stack((171 + 920 * (p[:, 0] - 0.48 * p[:, 1]), 82 - 920 * (p[:, 2] + 0.46 * p[:, 1])))
-
-    pix_b, pix_t = project(bottom), project(top)
-    layer = Image.new("RGB", (342, 160), NIGHT)
-    detail = ImageDraw.Draw(layer)
-    order = np.argsort(-bottom[:, 1] + bottom[:, 0] * 0.3)
-    for i in order:
-        anchor = pix_b[i]
-        cap = pix_t[i]
-        color = tuple(colors[i])
-        detail.line((*anchor, *cap), fill=color, width=4)
-        detail.ellipse((cap[0] - 2, cap[1] - 2, cap[0] + 2, cap[1] + 2), fill=color)
-    canvas.paste(layer, (x + 12, y + 70))
+    draw.rounded_rectangle((x, y, x + w, y + h), radius=14, fill=CARD_BG, outline=CARD_BORDER, width=1)
+    draw.text((x + 14, y + 10), title, fill=INK_PRIMARY, font=font(18, True))
+    peak_mm = 1000.0 * float(compression.max())
+    load_color = ACCENT_TEAL if force_n > 50.0 else INK_MUTED
+    draw.text((x + w - 14, y + 12), f"{force_n:4.0f} N", fill=load_color, font=font(17, True), anchor="ra")
+    draw.text((x + 14, y + 34), f"Peak compression {peak_mm:4.1f} mm", fill=INK_SECONDARY, font=font(13))
+    _paste_rounded(canvas, closeup, (x + 12, y + 56), radius=10)
+    draw.rounded_rectangle((x + 12, y + 56, x + 12 + CLOSEUP_WIDTH, y + 56 + CLOSEUP_HEIGHT), radius=10, outline="#e5ecf3", width=1)
 
 
-def compose(body_view, soles, poses, states, force, shoe_name, title, time_s, duration):
-    canvas = Image.new("RGB", (WIDTH, HEIGHT), LIGHT)
+def compose(body_view, closeups, states, force, shoe_name: str, title: str, time_s: float, duration: float) -> Image.Image:
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), BG_LIGHT)
     draw = ImageDraw.Draw(canvas)
-    draw.text((34, 20), shoe_name, font=font(31, True), fill="#142c3b")
-    draw.text((35, 62), f"{title}  |  Calibrated reference replay", font=font(19), fill="#486176")
-    canvas.paste(body_view, (31, 104))
-    xmark, ymark = 47, 661
-    draw.text((xmark, ymark + 17), f"Motion time {time_s:04.2f} s   •   ½ speed", font=font(16), fill="#486176")
-    draw.rounded_rectangle((xmark, ymark + 5, 832, ymark + 9), radius=2, fill="#d8e2e9")
+
+    # Header
+    draw.text((28, 16), shoe_name, font=font(28, True), fill=INK_PRIMARY)
+    draw.text((29, 54), f"{title}  ·  Calibrated reference replay", font=font(16), fill=INK_SECONDARY)
+
+    # Main 3D studio skeleton + shoe viewport card
+    bx, by = 24, 92
     draw.rounded_rectangle(
-        (xmark, ymark + 5, max(xmark + 1, xmark + (832 - xmark) * time_s / duration), ymark + 9), radius=2, fill="#1c8c91"
+        (bx - 1, by - 1, bx + MOTION_WIDTH + 1, by + MOTION_HEIGHT + 1),
+        radius=14,
+        fill=CARD_BG,
+        outline=CARD_BORDER,
+        width=1,
     )
+    _paste_rounded(canvas, body_view, (bx, by), radius=13)
+
+    # Timeline footer under main viewport
+    xmark, ymark = 30, 658
+    bar_end = bx + MOTION_WIDTH - 6
+    draw.rounded_rectangle((xmark, ymark, bar_end, ymark + 6), radius=3, fill=TRACK_BG)
+    progress_x = max(xmark + 6, xmark + (bar_end - xmark) * min(1.0, time_s / max(duration, 1e-6)))
+    draw.rounded_rectangle((xmark, ymark, progress_x, ymark + 6), radius=3, fill=ACCENT_TEAL)
+    draw.text((xmark, ymark + 14), f"Motion time {time_s:04.2f} s   ·   ½ speed   ·   8× MSAA Light Studio", font=font(14), fill=INK_SECONDARY)
+
+    # Right column: Right & Left 3D shoe close-ups
+    rx = 846
     for col, name in enumerate(("Right shoe", "Left shoe")):
-        draw_sole(canvas, (881, 104 + 249 * col), name, soles[col], poses[col], col, states[col][2], force[col])
-    draw.text((893, 604), "Column compression", font=font(16, True), fill="#142c3b")
-    ramp = rgb_for(np.linspace(0, COLOR_MAX_MM / 1000, 316))
-    canvas.paste(Image.fromarray(np.repeat(ramp[None], 12, axis=0)), (895, 633))
-    for value in (0, 10, 20, 30):
-        xx = 895 + 315 * value / 30
-        draw.line((xx, 646, xx, 652), fill="#486176")
-        draw.text((xx, 657), f"{value} mm" + ("+" if value == 30 else ""), anchor="mt", font=font(13), fill="#486176")
+        _draw_shoe_card(canvas, (rx, 92 + 264 * col), name, closeups[col], states[col][2], float(force[col]))
+
+    # Colorbar card
+    cy = 620
+    draw.rounded_rectangle((rx, cy, rx + 412, cy + 78), radius=14, fill=CARD_BG, outline=CARD_BORDER, width=1)
+    draw.text((rx + 14, cy + 10), "Midsole compression", font=font(14, True), fill=INK_PRIMARY)
+    draw.text((rx + 398, cy + 12), "Light foam → peak load", font=font(12), fill=INK_MUTED, anchor="ra")
+    ramp_w = 384
+    ramp = compression_rgb(np.linspace(0.0, COMPRESSION_MAX_MM / 1000.0, ramp_w), max_mm=COMPRESSION_MAX_MM)
+    ramp_img = Image.fromarray(np.repeat(ramp[None], 12, axis=0))
+    _paste_rounded(canvas, ramp_img, (rx + 14, cy + 34), radius=4)
+    for value in (0, 6, 12, 18, 24):
+        xx = rx + 14 + (ramp_w - 1) * value / COMPRESSION_MAX_MM
+        draw.line((xx, cy + 48, xx, cy + 53), fill=INK_MUTED)
+        label = f"{value} mm" + ("+" if value == int(COMPRESSION_MAX_MM) else "")
+        anchor = "lt" if value == 0 else ("rt" if value == int(COMPRESSION_MAX_MM) else "mt")
+        draw.text((xx, cy + 55), label, anchor=anchor, font=font(12), fill=INK_SECONDARY)
     return canvas
 
 
@@ -246,6 +333,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--preview", action="store_true")
     ap.add_argument("--out-dir", type=Path, default=DATA / "calibrated_motion_video")
+    ap.add_argument("--overwrite", action="store_true", help="overwrite existing output video if present")
+    ap.add_argument("--shoe-style", choices=("columns", "mesh"), default="columns", help="thin column filaments or smooth mesh")
+    ap.add_argument("--no-upper", action="store_true", help="hide translucent shoe upper meshes")
+    ap.add_argument("--no-grf", action="store_true", help="hide 3D GRF arrows in shoe close-ups")
+    ap.add_argument("--show-skin", action="store_true", help="show translucent collision skin capsules")
     args = ap.parse_args()
     groups = [
         (
@@ -259,13 +351,14 @@ def main():
         groups = [(groups[0][0], groups[0][1], [groups[0][2][0]])]
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    output = out / ("preview_v2.mp4" if args.preview else "calibrated_motions.mp4")
-    if output.exists():
+    output = out / ("preview_v3.mp4" if args.preview else "calibrated_motions.mp4")
+    if output.exists() and not args.overwrite:
         raise FileExistsError(output)
-    renderer = Renderer()
+
     proc = subprocess.Popen(
         [
             "ffmpeg",
+            "-y",
             "-v",
             "error",
             "-f",
@@ -286,7 +379,7 @@ def main():
             "-preset",
             "fast",
             "-crf",
-            "20",
+            "18",
             "-movflags",
             "+faststart",
             str(output),
@@ -308,54 +401,63 @@ def main():
             all_pose = np.stack([m[2][:ticks] for m in motions], axis=1)
             all_vel = np.stack([m[3][:ticks] for m in motions], axis=1)
             replay = [replay_bed(mount, i, all_pose[:, :, i], all_vel[:, :, i], n) for i in range(2)]
-            for j, ((trial, role), path, (clock, qpos, poses, _)) in enumerate(zip(names, paths, motions, strict=True)):
-                label = f"{Path(trial).name} · {role}"
-                comp_range = [float((1000 * bed[2][:, j, 2]).max()) for bed in replay]
-                active = [int(np.count_nonzero(bed[3][:, j] > 50)) for bed in replay]
-                if not np.isfinite(comp_range).all() or min(comp_range) <= 0 or min(active) <= 0:
-                    raise RuntimeError(f"{label}: both shoes must show finite compression under load")
-                start_frame = frames_written
-                for i in range(n):
-                    pose = poses[i * STRIDE]
-                    state = [bed[2][i, j] for bed in replay]
-                    force = [bed[3][i, j] for bed in replay]
-                    soles = [endpoints(bed[0], bed[1], pose[k], state[k]) for k, bed in enumerate(replay)]
-                    body = renderer.run_frame(qpos[i * STRIDE], soles)
-                    result = compose(body, soles, pose, state, force, shoe_name, label, clock[i * STRIDE], clock[-1])
-                    proc.stdin.write(np.asarray(result).tobytes())
-                    if args.preview and i in (0, 10, 26, 42):
-                        result.save(out / f"preview_v2_{i:02d}.png")
-                    frames_written += 1
-                sources = (path, summary, *(bed[4] for bed in replay))
-                delivered.append(
-                    {
-                        "trial": Path(trial).name,
-                        "role": role,
-                        "shoe": shoe_name,
-                        "video_start_s": start_frame / VIDEO_FPS,
-                        "frames": n,
-                        "peak_compression_mm_right_left": comp_range,
-                        "loaded_frames_right_left": active,
-                        "sha256": {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in sources},
-                    }
-                )
-                print(label, n, "frames", "compression maxima mm", np.round(comp_range, 1), flush=True)
+            renderer = StudioRenderer(
+                mount,
+                shoe_style=args.shoe_style,
+                show_upper=not args.no_upper,
+                show_skin=args.show_skin,
+                show_grf=not args.no_grf,
+            )
+            try:
+                for j, ((trial, role), path, (clock, qpos, poses, _)) in enumerate(zip(names, paths, motions, strict=True)):
+                    label = f"{Path(trial).name} · {role}"
+                    comp_range = [float((1000 * bed["states"][:, j, 2]).max()) for bed in replay]
+                    active = [int(np.count_nonzero(bed["force"][:, j] > 50)) for bed in replay]
+                    if not np.isfinite(comp_range).all() or min(comp_range) <= 0 or min(active) <= 0:
+                        raise RuntimeError(f"{label}: both shoes must show finite compression under load")
+                    peak_frames = {int(np.argmax(bed["force"][:, j])) for bed in replay}
+                    preview_frames = {0, 10, 26, 42} | peak_frames
+                    start_frame = frames_written
+                    for i in range(n):
+                        state = [bed["states"][i, j] for bed in replay]
+                        force = [bed["force"][i, j] for bed in replay]
+                        body, closeups = renderer.render_views(qpos[i * STRIDE], state, force)
+                        result = compose(body, closeups, state, force, shoe_name, label, clock[i * STRIDE], clock[-1])
+                        proc.stdin.write(np.asarray(result).tobytes())
+                        if args.preview and i in preview_frames:
+                            result.save(out / f"preview_v3_{i:02d}.png")
+                        frames_written += 1
+                    sources = (path, summary, *(bed["asset_path"] for bed in replay))
+                    delivered.append(
+                        {
+                            "trial": Path(trial).name,
+                            "role": role,
+                            "shoe": shoe_name,
+                            "video_start_s": start_frame / VIDEO_FPS,
+                            "frames": n,
+                            "peak_compression_mm_right_left": comp_range,
+                            "loaded_frames_right_left": active,
+                            "sha256": {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in sources},
+                        }
+                    )
+                    print(label, n, "frames", "compression maxima mm", np.round(comp_range, 1), flush=True)
+            finally:
+                renderer.close()
     finally:
         proc.stdin.close()
         code = proc.wait()
-        renderer.renderer.close()
     if code:
         raise RuntimeError(f"ffmpeg exited with status {code}")
     output.with_suffix(".json").write_text(
         json.dumps(
             {
                 "video": str(output),
-                "mode": "prescribed calibrated kinematics with Digital Shoe deformation",
+                "mode": "prescribed calibrated kinematics with 3D Light Studio Digital Shoe deformation",
                 "physics_dt_s": DT,
                 "source_sampling_fps": MOTION_FPS,
                 "video_fps": VIDEO_FPS,
                 "video_frames": frames_written,
-                "colorbar_max_mm": COLOR_MAX_MM,
+                "colorbar_max_mm": COMPRESSION_MAX_MM,
                 "chapters": delivered,
             },
             indent=2,

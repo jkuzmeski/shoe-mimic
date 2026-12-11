@@ -23,8 +23,8 @@ def _ctx(env: ManagerBasedRlEnv, command_name: str):
 
 
 @analytic(H.mimic_qpos)
-def mimic_qpos(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch.Tensor:
-    return H.mimic_qpos(*_ctx(env, command_name), w_exp=w_exp)
+def mimic_qpos(env: ManagerBasedRlEnv, command_name: str, w_exp: float, controlled_only: bool = False) -> torch.Tensor:
+    return H.mimic_qpos(*_ctx(env, command_name), w_exp=w_exp, controlled_only=controlled_only)
 
 
 @analytic(H.mimic_passive_mtp)
@@ -38,8 +38,12 @@ def mimic_qvel(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch
 
 
 @analytic(H.mimic_root_pos)
-def mimic_root_pos(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch.Tensor:
-    return H.mimic_root_pos(*_ctx(env, command_name), w_exp=w_exp)
+def mimic_root_pos(
+    env: ManagerBasedRlEnv, command_name: str, w_exp: float, z_weight: float = 1.0, flight_z_weight: float = 0.0,
+) -> torch.Tensor:
+    return H.mimic_root_pos(
+        *_ctx(env, command_name), w_exp=w_exp, z_weight=z_weight, flight_z_weight=flight_z_weight,
+    )
 
 
 @analytic(H.mimic_root_vel)
@@ -53,13 +57,20 @@ def mimic_forward_speed(env: ManagerBasedRlEnv, command_name: str, scale_mps: fl
 
 
 @analytic(H.mimic_rpos)
-def mimic_rpos(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch.Tensor:
-    return H.mimic_rpos(*_ctx(env, command_name), w_exp=w_exp)
+def mimic_rpos(
+    env: ManagerBasedRlEnv, command_name: str, w_exp: float, calcn_forefoot_offset_m: float = 0.0,
+) -> torch.Tensor:
+    return H.mimic_rpos(*_ctx(env, command_name), w_exp=w_exp, calcn_forefoot_offset_m=calcn_forefoot_offset_m)
 
 
 @analytic(H.mimic_rquat)
-def mimic_rquat(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> torch.Tensor:
-    return H.mimic_rquat(*_ctx(env, command_name), w_exp=w_exp)
+def mimic_rquat(env: ManagerBasedRlEnv, command_name: str, w_exp: float, foot_weight: float = 1.0) -> torch.Tensor:
+    return H.mimic_rquat(*_ctx(env, command_name), w_exp=w_exp, foot_weight=foot_weight)
+
+
+@analytic(H.mimic_foot_ori)
+def mimic_foot_ori(env: ManagerBasedRlEnv, command_name: str, w_exp: float = 15.0) -> torch.Tensor:
+    return H.mimic_foot_ori(*_ctx(env, command_name), w_exp=w_exp)
 
 
 @analytic(H.mimic_rvel_rot)

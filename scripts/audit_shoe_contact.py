@@ -170,21 +170,22 @@ class _SubstepHook:
         return out
 
     def column_frame(self, world: int, origin: torch.Tensor) -> list[np.ndarray]:
-        """World-space endpoints and compression at the last physics substep."""
+        """World-space endpoints (bottom, top) and strain at the last physics substep."""
         import warp as wp
 
         frames = []
         for (_, bed, carrier, _), info in zip(self.sc.feet, self.foot_info, strict=True):
             pose = wp.to_torch(carrier.body_q)[world]
             rotation = quat_to_mat(pose[[6, 3, 4, 5]])
+            up_w = rotation[:, 1]  # OpenSim calcn +Y is world +Z (column up axis) in neutral pose
             local = wp.to_torch(bed.bed.anchor_local)
             anchor = local @ rotation.T + pose[:3] - origin
-            top = anchor.clone()
-            bottom = anchor.clone()
-            top[:, 2] += info["rest"] - wp.to_torch(bed.bed.top).view(self.sc.nworld, -1)[world]
-            bottom[:, 2] -= wp.to_torch(bed.bed.bottom).view(self.sc.nworld, -1)[world]
-            compression = wp.to_torch(bed.bed.compression).view(self.sc.nworld, -1)[world]
-            frames.append(torch.cat((bottom, top, compression[:, None]), dim=1).cpu().numpy())
+            top_disp = wp.to_torch(bed.bed.top).view(self.sc.nworld, -1)[world]
+            bot_disp = wp.to_torch(bed.bed.bottom).view(self.sc.nworld, -1)[world]
+            top = anchor + (info["rest"] - top_disp)[:, None] * up_w[None, :]
+            bottom = anchor - bot_disp[:, None] * up_w[None, :]
+            strain = wp.to_torch(bed.bed.compression).view(self.sc.nworld, -1)[world] / info["rest"].clamp(min=1e-6)
+            frames.append(torch.cat((bottom, top, strain[:, None]), dim=1).cpu().numpy())
         return frames
 
     def __enter__(self):
@@ -700,202 +701,6 @@ def _compare_16d(pred: torch.Tensor, true: torch.Tensor, stance: torch.Tensor, m
     }
 
 
-def _make_plot(results: dict[str, dict], out_path: Path) -> None:
-    import matplotlib.pyplot as plt
-
-    labels = list(results.keys())
-    fig, axes = plt.subplots(2, 2, figsize=(13, 8.5), dpi=150)
-
-    # Panel 1: Shoe deformation & usage comparison across Replay vs Policies
-    ax = axes[0, 0]
-    metrics = [
-        ("active_area_frac_mean", "Area frac"),
-        ("strain_mean_stance", "Mean strain"),
-        ("strain_p95_mean", "p95 strain"),
-        ("bottom_out_any_step_frac", "Bottom-out steps"),
-        ("heel_load_share", "Heel share"),
-        ("bristle_stuck_frac", "Stuck frac"),
-    ]
-    x = np.arange(len(metrics))
-    w = 0.8 / max(len(labels), 1)
-    for i, lab in enumerate(labels):
-        vals = [results[lab][k] for k, _ in metrics]
-        ax.bar(x + (i - (len(labels) - 1) / 2) * w, vals, width=w, label=lab)
-    ax.set_xticks(x)
-    ax.set_xticklabels([n for _, n in metrics], rotation=20, ha="right", fontsize=8)
-    ax.set_ylabel("Fraction / Dimensionless")
-    ax.set_title("ColumnBed Shoe Usage: Replay vs Policies")
-    ax.grid(axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
-
-    # Panel 2: Clip-0 Right/Left Max Strain trajectory (first 250 steps)
-    ax = axes[0, 1]
-    for lab in labels:
-        smax = np.asarray(results[lab]["_trace"]["strain_max_clip0"])[:250, 0]
-        ax.plot(np.arange(len(smax)) * 0.01, smax, lw=1.4, label=f"{lab} (R)")
-    ax.set_xlabel("Time [s] (clip 0)")
-    ax.set_ylabel("Max Bonded Column Strain")
-    ax.set_title("Peak Column Strain Time Series (Right Foot, Clip 0)")
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=8)
-
-    # Panel 3: Microsample & Modulus Prior Ablation (Kinematic Replay vs v2 rollout)
-    ax = axes[1, 0]
-    p_keys = ["k2_mid_2mpa", "k4_mid_2mpa", "k5_trap_2mpa", "k5_trap_5mpa", "k5_trap_10mpa", "k5_shear_2mpa"]
-    p_names = ["k2 2MPa", "k4 2MPa", "k5 2MPa", "k5 5MPa", "k5 10MPa", "k5+shear"]
-    xp = np.arange(len(p_keys))
-    wp_b = 0.8 / max(len(labels), 1)
-    for i, lab in enumerate(labels):
-        pc = results[lab]["prior_comparison"]
-        vals = [pc[k]["fz_rmse_stance_n"] for k in p_keys]
-        ax.bar(xp + (i - (len(labels) - 1) / 2) * wp_b, vals, width=wp_b, label=lab)
-    ax.set_xticks(xp)
-    ax.set_xticklabels(p_names, rotation=20, ha="right", fontsize=8)
-    ax.set_ylabel("Stance Fz RMSE vs ColumnBed [N]")
-    ax.set_title("Analytical Prior Microsample & Modulus Audit")
-    ax.grid(axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
-
-    # Panel 4: Moments & Shear RMSE on Replay vs v2
-    ax = axes[1, 1]
-    sub_keys = [("k2_mid_2mpa", "k2 2MPa"), ("k5_trap_2mpa", "k5 2MPa"), ("k5_shear_2mpa", "k5+shear")]
-    if "trained_wm_head" in results[labels[-1]]["prior_comparison"]:
-        sub_keys.append(("trained_wm_head", f"{labels[-1]} WM"))
-    target_lab = labels[-1]
-    pc = results[target_lab]["prior_comparison"]
-    xm = np.arange(len(sub_keys))
-    bw = 0.25
-    ax.bar(xm - bw, [pc[k]["fx_rmse_stance_n"] for k, _ in sub_keys], width=bw, label="Fx [N]")
-    ax.bar(xm, [pc[k]["fy_rmse_stance_n"] for k, _ in sub_keys], width=bw, label="Fy [N]")
-    ax.bar(xm + bw, [pc[k]["mx_rmse_stance_nm"] * 10.0 for k, _ in sub_keys], width=bw, label="Mx*10 [0.1 Nm]")
-    ax.set_xticks(xm)
-    ax.set_xticklabels([n for _, n in sub_keys], fontsize=8)
-    ax.set_ylabel("Error")
-    ax.set_title(f"Shear & Moment Errors on {target_lab}")
-    ax.grid(axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
-
-    fig.tight_layout()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path)
-    plt.close(fig)
-
-
-def _make_heatmap_grf_plot(results: dict[str, dict], hook: _SubstepHook, out_path: Path) -> None:
-    """Plot spatial sole pressure/strain heatmaps (kin_replay vs policy) and 3D GRF waveforms."""
-    import matplotlib.pyplot as plt
-    from matplotlib.gridspec import GridSpec
-
-    labels = list(results.keys())
-    ref_lab = labels[0]
-    pol_lab = labels[-1]
-    fig = plt.figure(figsize=(15, 11.5), dpi=150)
-    gs = GridSpec(3, 4, figure=fig, height_ratios=[1.15, 1.05, 0.95], hspace=0.35, wspace=0.28)
-
-    # Row 1: Stance-mean plantar pressure [kPa] for Left & Right shoes (kin_replay vs policy)
-    press_all = []
-    for lab in (ref_lab, pol_lab):
-        for fi in (0, 1):
-            p = np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi], dtype=np.float32)
-            if len(p):
-                press_all.append(p)
-    vmax_p = float(max(np.percentile(np.concatenate(press_all), 99.5), 1.0)) if press_all else 200.0
-
-    # Anatomical left-to-right display: Left foot (fi=1) on left, Right foot (fi=0) on right
-    row1_specs = [
-        (0, ref_lab, 1, f"{ref_lab} — Left"),
-        (1, ref_lab, 0, f"{ref_lab} — Right"),
-        (2, pol_lab, 1, f"{pol_lab} — Left"),
-        (3, pol_lab, 0, f"{pol_lab} — Right"),
-    ]
-    sc_ref = None
-    for col_i, lab, fi, title in row1_specs:
-        ax = fig.add_subplot(gs[0, col_i])
-        zx = hook.foot_info[fi]["anc_zx"]
-        val = np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi], dtype=np.float32)
-        sc = ax.scatter(zx[:, 0] * 100.0, zx[:, 1] * 100.0, c=val, cmap="inferno", vmin=0.0, vmax=vmax_p, s=16, edgecolors="none")
-        sc_ref = sc
-        ax.axhline(hook.foot_info[fi]["x_split"] * 100.0, color="cyan", ls="--", lw=0.9, alpha=0.8)
-        ax.set_aspect("equal")
-        ax.set_title(title, fontsize=9.5)
-        ax.set_xlabel("Med/Lat z [cm]", fontsize=8)
-        if col_i == 0:
-            ax.set_ylabel("Heel -> Toe x [cm]", fontsize=8)
-        ax.tick_params(labelsize=7.5)
-        ax.set_facecolor("#15151a")
-    if sc_ref is not None:
-        cax = fig.add_axes([0.92, 0.67, 0.012, 0.21])
-        fig.colorbar(sc_ref, cax=cax, label="Mean Stance Pressure [kPa]")
-
-    # Row 2: Difference Heatmaps (policy - kin_replay) in Pressure [kPa] + A/P Load Profile
-    diff_vals = [
-        np.asarray(results[pol_lab]["_trace"]["col_press_mean_kpa"][fi]) - np.asarray(results[ref_lab]["_trace"]["col_press_mean_kpa"][fi])
-        for fi in (0, 1)
-    ]
-    vlim_d = float(max(np.max(np.abs(np.concatenate(diff_vals))), 10.0)) if all(len(d) for d in diff_vals) else 50.0
-    gs_row2 = gs[1, :].subgridspec(1, 3, width_ratios=[1.0, 1.0, 2.2], wspace=0.40)
-    sc_diff = None
-    diff_axes = []
-    for col_i, fi, side_name in ((0, 1, "Left"), (1, 0, "Right")):
-        ax = fig.add_subplot(gs_row2[0, col_i])
-        diff_axes.append(ax)
-        zx = hook.foot_info[fi]["anc_zx"]
-        sc_diff = ax.scatter(zx[:, 0] * 100.0, zx[:, 1] * 100.0, c=diff_vals[fi], cmap="RdBu_r", vmin=-vlim_d, vmax=vlim_d, s=16, edgecolors="none")
-        ax.axhline(hook.foot_info[fi]["x_split"] * 100.0, color="k", ls="--", lw=0.9, alpha=0.7)
-        ax.set_aspect("equal")
-        ax.set_title(f"{pol_lab} - {ref_lab}\n({side_name}, kPa)", fontsize=9)
-        ax.set_xlabel("Med/Lat z [cm]", fontsize=8)
-        if col_i == 0:
-            ax.set_ylabel("Heel -> Toe x [cm]", fontsize=8)
-        ax.tick_params(labelsize=7.5)
-    if sc_diff is not None:
-        fig.colorbar(sc_diff, ax=diff_axes, fraction=0.032, pad=0.04, label="Delta Pressure [kPa]")
-
-    # Row 2 right side: Anterior-Posterior (Heel -> Toe) binned pressure profile
-    ax_ap = fig.add_subplot(gs_row2[0, 2])
-    edges = np.linspace(0.0, 23.5, 18)
-    ctrs = 0.5 * (edges[:-1] + edges[1:])
-    for lab, col in ((ref_lab, "#1f77b4"), (pol_lab, "#2ca02c")):
-        x_all = np.concatenate([hook.foot_info[fi]["anc_zx"][:, 1] * 100.0 for fi in (0, 1)])
-        p_all = np.concatenate([np.asarray(results[lab]["_trace"]["col_press_mean_kpa"][fi]) for fi in (0, 1)])
-        prof = [float(p_all[(x_all >= lo) & (x_all < hi)].mean()) if ((x_all >= lo) & (x_all < hi)).any() else 0.0 for lo, hi in zip(edges[:-1], edges[1:])]
-        ax_ap.plot(ctrs, prof, "-o", lw=1.8, ms=4, color=col, label=f"{lab} (kPa)")
-    ax_ap.axvline(hook.foot_info[0]["x_split"] * 100.0, color="gray", ls="--", lw=1.0, label="Heel / Forefoot split")
-    ax_ap.set_xlabel("Sole Position x: Heel (0) -> Toe (23 cm)", fontsize=8.5)
-    ax_ap.set_ylabel("Mean Column Pressure [kPa]", fontsize=8.5)
-    ax_ap.set_title("Heel-to-Toe Pressure Distribution (Stance Average)", fontsize=9.5)
-    ax_ap.grid(alpha=0.3)
-    ax_ap.legend(fontsize=8)
-
-    # Row 3: 3D GRF Time Series on Clip 0 (Right Foot, first 2.5 s)
-    grf_ref_z = np.asarray(results[ref_lab]["_trace"]["ref_fz_clip0"], dtype=np.float32)
-    grf_ref_xy = np.asarray(results[ref_lab]["_trace"]["ref_xy_clip0"], dtype=np.float32)
-    tmax = min(250, len(grf_ref_z))
-    t_s = np.arange(tmax) * 0.01
-    comp_specs = [
-        (0, "Fz (Vertical GRF) [N]", lambda g: g[:tmax, 0, 2], grf_ref_z[:tmax, 0]),
-        (1, "Fx (Fore-Aft GRF) [N]", lambda g: g[:tmax, 0, 0], grf_ref_xy[:tmax, 0, 0]),
-        (2, "Fy (Mediolateral GRF) [N]", lambda g: g[:tmax, 0, 1], grf_ref_xy[:tmax, 0, 1]),
-    ]
-    gs_grf = gs[2, :].subgridspec(1, 3, wspace=0.22)
-    for ci, title, fn, ref_curve in comp_specs:
-        ax = fig.add_subplot(gs_grf[0, ci])
-        ax.plot(t_s, ref_curve, "k--", lw=1.5, label="Ref (.npz)")
-        for lab, col in ((ref_lab, "#1f77b4"), (pol_lab, "#2ca02c")):
-            g = np.asarray(results[lab]["_trace"]["grf_xyz_clip0"], dtype=np.float32)
-            ax.plot(t_s, fn(g), lw=1.35, color=col, alpha=0.9, label=lab)
-        ax.set_title(f"Clip 0 Right Foot — {title}", fontsize=9)
-        ax.set_xlabel("Time [s]", fontsize=8)
-        if ci == 0:
-            ax.set_ylabel("Force [N]", fontsize=8)
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=7.5)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, bbox_inches="tight")
-    plt.close(fig)
-
-
 _PALETTE = ["#1f77b4", "#2ca02c", "#d62728", "#9467bd", "#ff7f0e"]
 
 
@@ -1280,47 +1085,164 @@ def _render_running_gif(
     *,
     passive_mtp: bool = False,
     ghost: bool = True,
-    max_seconds: float = 4.5,
-    gif_fps: int = 25,
-    width: int = 720,
-    height: int = 480,
+    max_seconds: float = 3.5,
+    playback_speed: float = 0.5,
+    gif_fps: int = 50,
+    width: int = 864,
+    height: int = 486,
 ) -> None:
-    """Render an animated GIF of the running skeleton using render.py's MuJoCo studio scene."""
+    """Render a sagittal-3/4 studio GIF with live shoe-column strain heatmap, hidden arms, and slow-mo playback."""
+    import matplotlib
     import mujoco
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
+    from muscle_supermimic.assets.robots.model_info import ModelInfo, root_offset
     from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec as mshuman700_spec
-    from muscle_supermimic.tasks.tracking.scripts.render import build_scene, render as render_frames
+    from muscle_supermimic.tasks.tracking.scripts.render import activation_rgb, muscle_tendons
 
+    arm_prefixes = (
+        "clavicle_", "clavphant_", "scapula_", "scapphant_", "humphant",
+        "humerus_", "ulna_", "radius_", "proximal_row_", "hand_",
+    )
     spec_fn = lambda: mshuman700_spec(
         locomotion=True, digital_shoes=True, passive_mtp=passive_mtp, subject_scale=subject_scale
     )
     entity = spec_fn().compile()
-    m = build_scene(spec_fn, ghost=ghost)
-    foot_bodies = {"robot/calcn_r", "robot/toes_r", "robot/calcn_l", "robot/toes_l"}
-    feet = [
-        g for g in range(m.ngeom)
-        if m.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH and m.body(m.geom_bodyid[g]).name in foot_bodies
-    ]
+
+    scene = mujoco.MjSpec()
+    v = scene.visual
+    v.global_.offwidth, v.global_.offheight = max(1280, width), max(720, height)
+    v.quality.shadowsize = 4096
+    v.headlight.ambient, v.headlight.diffuse, v.headlight.specular = [0.45] * 3, [0.40] * 3, [0.08] * 3
+    v.rgba.fog = v.rgba.haze = [0.97, 0.975, 0.985, 1.0]
+    v.map.fogstart, v.map.fogend = 5.0, 18.0
+    scene.add_texture(
+        name="sky", type=mujoco.mjtTexture.mjTEXTURE_SKYBOX, builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
+        rgb1=[0.90, 0.93, 0.97], rgb2=[0.98, 0.985, 0.99], width=512, height=1024,
+    )
+    scene.add_texture(
+        name="grid", type=mujoco.mjtTexture.mjTEXTURE_2D, builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
+        rgb1=[0.94, 0.95, 0.96], rgb2=[0.86, 0.88, 0.91], width=512, height=512,
+    )
+    scene.add_material(name="floor", texuniform=True, texrepeat=[1.0, 1.0], reflectance=0.05, specular=0.05, shininess=0.1)
+    scene.materials[-1].textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "grid"
+    scene.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.05], material="floor")
+    scene.worldbody.add_light(
+        pos=[0, 0, 6], dir=[0.12, 0.18, -1.0], type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL,
+        mode=mujoco.mjtCamLight.mjCAMLIGHT_TRACKCOM, diffuse=[0.60] * 3, specular=[0.18] * 3, castshadow=True,
+    )
+    for prefix, is_ghost in (("robot/", False), ("ref/", True))[: 2 if ghost else 1]:
+        spec = spec_fn()
+        for body in spec.bodies:
+            hide_body = body.name.startswith(arm_prefixes)
+            for geom in body.geoms:
+                geom.contype = geom.conaffinity = 0
+                if hide_body or geom.type != mujoco.mjtGeom.mjGEOM_MESH:
+                    geom.rgba = [0.0, 0.0, 0.0, 0.0]
+                elif is_ghost:
+                    geom.rgba = [0.22, 0.52, 0.95, 0.22]
+        if is_ghost:
+            for tendon in spec.tendons:
+                tendon.rgba = [0.0, 0.0, 0.0, 0.0]
+        scene.attach(spec, prefix=prefix, frame=scene.worldbody.add_frame())
+    m = scene.compile()
 
     src_fps = float(gif_data["fps"])
-    every = max(1, round(src_fps / gif_fps))
+    sample_fps = gif_fps / max(playback_speed, 0.1)  # e.g., 25 fps @ 0.5x -> sample at 50 Hz (every 2nd sim step)
+    every = max(1, round(src_fps / sample_fps))
     n_max = min(len(gif_data["qpos"]), int(max_seconds * src_fps))
     idx = slice(0, n_max, every)
-    q = (
+    qpos = (
         np.concatenate((gif_data["qpos"][idx], gif_data["ref_qpos"][idx]), -1)
         if ghost
         else gif_data["qpos"][idx]
     )
     act = gif_data["act"][idx]
-    frames, _ = render_frames(m, entity, q, width, height, feet, act)
+    col_seq = [c[idx] for c in gif_data["columns"]] if "columns" in gif_data else None
+
+    # Pre-build a 256-entry RGBA LUT for column strain (0 -> 0.80) using inferno; idle columns stay sleek slate-blue.
+    cmap = matplotlib.colormaps["inferno"]
+    strain_max = 0.80
+    lut = np.asarray(cmap(np.linspace(0.0, 1.0, 256)), dtype=np.float32)
+    lut[:, 3] = 0.96
+    idle_rgba = np.array([0.24, 0.30, 0.42, 0.72], dtype=np.float32)
+
+    data = mujoco.MjData(m)
+    tendons = muscle_tendons(m, entity) if act is not None else None
+    root = m.body(f"robot/{ModelInfo(entity).root_name}").id
+    renderer = mujoco.Renderer(m, height, width, max_geom=16000)
+    data.qpos[:] = qpos[0]
+    mujoco.mj_kinematics(m, data)
+    front = (data.xmat[root].reshape(3, 3) @ root_offset(entity))[:, 0]
+    heading_deg = float(np.degrees(np.arctan2(front[1], front[0])))
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.distance = 2.85
+    cam.elevation = -9.0
+    cam.azimuth = heading_deg - 90.0 + 18.0
+    opt = mujoco.MjvOption()
+
+    # Build a crisp vertical colorbar legend overlay once (stamped in top-right corner of each frame).
+    bar_w, bar_h = 16, 140
+    bar_img = Image.new("RGBA", (74, bar_h + 44), (255, 255, 255, 205))
+    draw = ImageDraw.Draw(bar_img)
+    draw.text((8, 6), "Strain", fill=(30, 35, 45, 255))
+    for py in range(bar_h):
+        c_idx = int(round((1.0 - py / max(bar_h - 1, 1)) * 255))
+        rgb = tuple(int(round(v * 255)) for v in lut[c_idx, :3])
+        draw.line([(10, 22 + py), (10 + bar_w, 22 + py)], fill=rgb + (255,))
+    draw.rectangle([(10, 22), (10 + bar_w, 22 + bar_h)], outline=(60, 65, 75, 255))
+    draw.text((31, 18), f"{int(strain_max * 100)}%", fill=(30, 35, 45, 255))
+    draw.text((31, 22 + bar_h // 2 - 5), f"{int(strain_max * 50)}%", fill=(30, 35, 45, 255))
+    draw.text((31, 22 + bar_h - 10), "0%", fill=(30, 35, 45, 255))
+    draw.text((8, bar_h + 28), f"{playback_speed:.1f}x speed", fill=(55, 65, 80, 255))
+
+    zero3 = np.zeros(3, dtype=np.float64)
+    eye9 = np.eye(3, dtype=np.float64).ravel()
+    frames = []
+    for i, x in enumerate(qpos):
+        data.qpos[:] = x
+        if act is not None:
+            m.tendon_rgba[tendons, :3] = activation_rgb(act[i])
+        mujoco.mj_forward(m, data)
+        p = data.xpos[root]
+        cam.lookat[:] = (float(p[0]), float(p[1]), 0.82)
+        renderer.update_scene(data, cam, opt)
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = 1
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 1
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
+        if col_seq is not None:
+            scn = renderer.scene
+            for foot_cols in col_seq:
+                cols = foot_cols[i]
+                bots = cols[:, :3].astype(np.float64)
+                tops = cols[:, 3:6].astype(np.float64)
+                strains = cols[:, 6]
+                for c in range(len(cols)):
+                    if scn.ngeom >= scn.maxgeom:
+                        break
+                    s_val = float(strains[c])
+                    rgba = idle_rgba if s_val < 0.015 else lut[min(255, max(0, int(s_val / strain_max * 255)))]
+                    g = scn.geoms[scn.ngeom]
+                    mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_CAPSULE, zero3, zero3, eye9, rgba)
+                    mujoco.mjv_connector(g, mujoco.mjtGeom.mjGEOM_CAPSULE, 0.0026, bots[c], tops[c])
+                    scn.ngeom += 1
+        frame_img = Image.fromarray(renderer.render()).convert("RGBA")
+        if col_seq is not None:
+            frame_img.alpha_composite(bar_img, (width - bar_img.width - 14, 14))
+        frames.append(frame_img.convert("RGB"))
+    renderer.close()
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    imgs = [Image.fromarray(f).quantize(colors=128) for f in frames]
-    duration_ms = max(20, round(1000.0 * every / src_fps))
+    imgs = [f.quantize(colors=256, method=Image.Quantize.MEDIANCUT) for f in frames]
+    duration_ms = max(20, round(1000.0 * every / (src_fps * max(playback_speed, 0.1))))
     imgs[0].save(
-        out_path, save_all=True, append_images=imgs[1:], duration=duration_ms, loop=0, optimize=False
+        out_path, save_all=True, append_images=imgs[1:], duration=duration_ms, loop=0, optimize=True
     )
-    print(f"Saved skeleton running GIF -> {out_path} ({len(imgs)} frames @ {src_fps / every:.1f} fps, {out_path.stat().st_size / 1e6:.2f} MB)")
+    print(
+        f"Saved skeleton running GIF -> {out_path} ({len(imgs)} frames @ {1000.0 / duration_ms:.1f} fps, "
+        f"{playback_speed:.1f}x speed, {out_path.stat().st_size / 1e6:.2f} MB)"
+    )
 
 
 def _save_trace(trace: dict, hook: _SubstepHook, dt: float, out_path: Path) -> None:
@@ -1669,8 +1591,6 @@ def main() -> None:
     ap.add_argument("--results-dir", type=Path, default=None, help="Directory to write all 4 figures, GIF, trace, and JSON")
     ap.add_argument("--out-json", type=Path, default=None)
     ap.add_argument("--out-trace", type=Path, default=None)
-    ap.add_argument("--out-plot", type=Path, default=None)
-    ap.add_argument("--out-grf-heatmap", type=Path, default=None)
     ap.add_argument("--out-grf", type=Path, default=None)
     ap.add_argument("--out-kinematics", type=Path, default=None)
     ap.add_argument("--out-moments", type=Path, default=None)
@@ -1719,6 +1639,7 @@ def main() -> None:
             env, runner, hook, path,
             clip_idx=args.clip_index, moment_refs=moment_refs,
             capture_gif=(args.out_gif is not None and ci == len(args.checkpoints) - 1),
+            capture_columns=(args.out_gif is not None and ci == len(args.checkpoints) - 1),
         )
         res["checkpoint_tag"] = it_tag
         results[label] = res
@@ -1771,14 +1692,6 @@ def main() -> None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(clean, indent=2), encoding="utf-8")
         print(f"Saved JSON -> {args.out_json}")
-
-    if args.out_plot:
-        _make_plot(results, args.out_plot)
-        print(f"\nSaved plot -> {args.out_plot}")
-
-    if args.out_grf_heatmap:
-        _make_heatmap_grf_plot(results, hook, args.out_grf_heatmap)
-        print(f"Saved GRF + heatmap plot -> {args.out_grf_heatmap}")
 
     if args.out_grf:
         _plot_grf(results, args.out_grf, dt=dt)

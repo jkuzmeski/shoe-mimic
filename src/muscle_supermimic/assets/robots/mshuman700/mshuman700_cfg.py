@@ -46,6 +46,77 @@ from muscle_supermimic.assets.robots.mshuman700.mshuman700_constants import (
 # the 1st (~72% length) and 5th (~66% length) MTP heads rather than slicing the hallux & midfoot.
 MTP_AXIS_OBLIQUITY_DEG = 12.0
 
+# Physiological passive human MTP / plantar-fascia dorsiflexion stiffness [Nm/rad] about anatomical neutral (0 deg).
+HUMAN_PASSIVE_MTP_STIFFNESS_NM_RAD = 15.0
+
+# Physiological passive joint viscous damping [Nm*s/rad] and numerical armature floor [kg*m^2] for
+# shod locomotion (replaces MS-Human-700 XML's 1.0/0.5 Nm*s/rad damping that dissipated 89-139 W in swing
+# and 0.01 kg*m^2 armature that inflated ankle/subtalar inertias by 3x-4x).
+# Coupled knee/patella mjEQ_JOINT DoFs MUST keep 0.01 armature: MuJoCo equality compliance scales with
+# dof_invweight0, so lowering coupled armature to 1e-4 inflates invweight0 90x-100x on beta_rotation1
+# and translation{2,3}, detaching the patella under quad load while 0.01 adds only ~1.4% knee inertia.
+LOCOMOTION_JOINT_DAMPING: dict[str, float] = {
+    "hip_flexion": 0.10,
+    "hip_adduction": 0.10,
+    "hip_rotation": 0.10,
+    "knee_angle": 0.10,
+    "ankle_angle": 0.05,
+    "subtalar_angle": 0.05,
+}
+LOCOMOTION_JOINT_ARMATURE: dict[str, float] = {
+    "hip_flexion": 5.0e-4,
+    "hip_adduction": 5.0e-4,
+    "hip_rotation": 5.0e-4,
+    "knee_angle": 5.0e-4,
+    "ankle_angle": 2.0e-3,
+    "subtalar_angle": 2.0e-3,
+    "mtp_angle": 2.0e-3,
+}
+LOCOMOTION_COUPLED_ARMATURE: float = 0.01
+# Upstream MS-Human-700-Locomotion.xml doubles piriformis F_max (1030 N vs Rajagopal 2016's 514 N).
+PIRIFORMIS_FMAX_SCALE: float = 514.0 / 1030.0
+
+
+def _apply_physiological_locomotion_physics(spec: mujoco.MjSpec) -> None:
+    """Fix unphysiological joint damping/armature, piriformis F_max, and Hill vmax on shod locomotion."""
+    from muscle_supermimic.tasks.tracking.mdp.metabolics import (
+        RAJAGOPAL_OPT_FIBER_LEN_M,
+        RAJAGOPAL_PSOAS_OPT_FIBER_LEN_M,
+        VMAX_OPENSIM_LOPT_S,
+        strip_side,
+    )
+
+    for joint in spec.joints:
+        if joint.name == FREE_JOINT:
+            continue
+        base = strip_side(joint.name)
+        if base in LOCOMOTION_JOINT_DAMPING:
+            joint.damping[0] = LOCOMOTION_JOINT_DAMPING[base]
+        if base in LOCOMOTION_JOINT_ARMATURE:
+            joint.armature = LOCOMOTION_JOINT_ARMATURE[base]
+        else:
+            joint.armature = LOCOMOTION_COUPLED_ARMATURE
+
+    for act in spec.actuators:
+        base = strip_side(act.name)
+        if base == "piri":
+            if act.gainprm[2] > 0:
+                act.gainprm[2] *= PIRIFORMIS_FMAX_SCALE
+            if act.biasprm[2] > 0:
+                act.biasprm[2] *= PIRIFORMIS_FMAX_SCALE
+        lr0, lr1 = float(act.lengthrange[0]), float(act.lengthrange[1])
+        span_r = max(float(act.gainprm[1]) - float(act.gainprm[0]), 1e-6)
+        l0_mj = max((lr1 - lr0) / span_r, 1e-6)
+        if base in RAJAGOPAL_OPT_FIBER_LEN_M:
+            l_opt = RAJAGOPAL_OPT_FIBER_LEN_M[base]
+        elif base.startswith("Ps_"):
+            l_opt = RAJAGOPAL_PSOAS_OPT_FIBER_LEN_M
+        else:
+            l_opt = max(lr1 - lr0, 1e-4)
+        vmax_mj = (VMAX_OPENSIM_LOPT_S * l_opt) / l0_mj
+        act.gainprm[6] = vmax_mj
+        act.biasprm[6] = vmax_mj
+
 
 def _walk(body: mujoco.MjsBody):
     yield body
@@ -315,8 +386,9 @@ def get_spec(
             else:
                 joint.stiffness[0] = 30.0
                 joint.damping[0] = 0.5
-                # Per-shoe toe-up rest angle is applied in ShoeContact (qpos_spring); keep the
-                # base model neutral with a 5 deg droop limit to prevent swing-phase toe stubs.
+                # ShoeContact splits passive MTP elasticity into human stiffness about 0 deg plus
+                # per-shoe bending stiffness about toe_rest_deg; keep the base model neutral with a
+                # 5 deg droop limit to prevent swing-phase toe stubs.
                 joint.springref = 0.0
                 joint.range[:] = [float(np.deg2rad(-55.0)), float(np.deg2rad(5.0))]
                 # Smooth limit stop over ~10 substeps to prevent bounce when exploration hits the extension bound.
@@ -338,6 +410,7 @@ def get_spec(
             for name in ("calcn", "toes"):
                 for geom in spec.body(f"{name}_{side}").geoms:
                     geom.contype, geom.conaffinity = 0, 0
+        _apply_physiological_locomotion_physics(spec)
     resolved_scale = resolve_subject_scale(subject_scale)
     if resolved_scale is not None:
         if not locomotion:

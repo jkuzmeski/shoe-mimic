@@ -26,7 +26,7 @@ from muscle_supermimic.utils.rotations import mat_to_6d, mat_to_quat, mm3, mv3, 
 
 from .kinematics import SkeletonKinematics
 from .metabolics import TorchMetabolicCost
-from .motion import MotionLib
+from .motion import MotionLib, _flight_mask_from_valid
 from .muscle_geometry import MuscleGeometry
 
 BODY_STATE_DIM_EXTRA = 3 + 4 + 3 + 3  # p, quat, v, w (+ q, qd)
@@ -89,9 +89,10 @@ _mv = mv3
 
 class TrackingHeads:
     def __init__(self, kin: SkeletonKinematics, motion: MotionLib, geometry: MuscleGeometry, lookahead: int = 5,
-                 stride: int = 20, *, passive_joints: tuple[str, ...] = ()):  # fmt: skip
+                 stride: int = 20, *, passive_joints: tuple[str, ...] = (), include_phase: bool = True):  # fmt: skip
         assert kin.tracked_on_root[0], "the first tracked body must be rigid with the root (MuscleMimic's main site)"
         self.kin, self.motion, self.geo, self.lookahead, self.stride = kin, motion, geometry, lookahead, stride
+        self.include_phase = bool(include_phase)
         self.nq = kin.num_q
         self.body_state_dim = BODY_STATE_DIM_EXTRA + 2 * self.nq
         self.inv_dim = 1 + 6 + 3 + 3 + 2 * self.nq
@@ -105,14 +106,44 @@ class TrackingHeads:
         self.ref_q, self.ref_qd = kin.full_joint_state(m.q, m.qd)
         tracked_joints = [i for i, name in enumerate(kin.info.joint_names) if name not in passive_joints]
         passive_joint_idx = [i for i, name in enumerate(kin.info.joint_names) if name in passive_joints]
+        controlled_indep = [i for i, name in enumerate(kin.info.indep_names) if name not in passive_joints]
         self.n_tracked_joints = len(tracked_joints)
         self.tracked_joints = torch.as_tensor(tracked_joints, device=self.ref_q.device) if passive_joints else slice(None)
+        self.controlled_indep_idx = torch.as_tensor(controlled_indep, device=self.ref_q.device, dtype=torch.long)
         self.passive_joint_idx = torch.as_tensor(passive_joint_idx, device=self.ref_q.device, dtype=torch.long)
+        if passive_joint_idx:
+            obs_joint_mask = torch.ones(len(kin.info.joint_names), device=self.ref_q.device, dtype=self.ref_q.dtype)
+            obs_joint_mask[self.passive_joint_idx] = 0.0
+            self.obs_joint_mask: torch.Tensor | None = obs_joint_mask
+        else:
+            self.obs_joint_mask = None
         Rp = m.root_R @ kin.R_off.T
         w_body = _mv(Rp.transpose(-1, -2), m.root_w)
         self.ref_root_qvel = torch.cat((m.root_v, w_body), -1)
         self.ref_root_vel = torch.cat((_mv(Rp.transpose(-1, -2), m.root_v), w_body), -1)
         self.ref_rpos, self.ref_rangles, self.ref_rvel = rel_sites(m.body_p, m.body_R, m.body_v, m.body_w)
+        foot_mask = [1.0 if kin.body_names[i].startswith("calcn_") else 0.0 for i in kin.tracked_idx[1:]]
+        self.rquat_foot_mask = torch.as_tensor(foot_mask, device=self.ref_q.device, dtype=self.ref_q.dtype).view(1, -1, 1)
+        calcn_slots = [slot for slot, i in enumerate(kin.tracked_idx) if kin.body_names[i].startswith("calcn_")]
+        self.calcn_tracked_slots = torch.as_tensor(calcn_slots, device=self.ref_q.device, dtype=torch.long)
+        if calcn_slots:
+            self.ref_calcn_rpos = m.body_p[:, self.calcn_tracked_slots] - m.body_p[:, :1]
+            self.ref_calcn_fwd = m.body_R[:, self.calcn_tracked_slots, :, 0]
+            self.ref_calcn_R: torch.Tensor | None = m.body_R[:, self.calcn_tracked_slots]
+        else:
+            self.ref_calcn_rpos = None
+            self.ref_calcn_fwd = None
+            self.ref_calcn_R = None
+        if m.grf_z_valid is not None:
+            # Un-eroded double-flight mask (0 ms margin) covers full flight arc through pre-TD while excluding stance.
+            uneroded = _flight_mask_from_valid(m.grf_z_valid, m.clip_start, m.clip_len, m.dt, boundary_margin_s=0.0)
+            if m.grf_z_flight is not None:
+                uneroded = (uneroded | m.grf_z_flight) & (~m.grf_z_valid)
+            self.ref_both_flight: torch.Tensor | None = uneroded.all(-1)
+        elif m.grf_z_flight is not None:
+            self.ref_both_flight = m.grf_z_flight.all(-1)
+        else:
+            self.ref_both_flight = None
 
     # ---------------- shared pieces (cached per ctx) ----------------
     def fk(self, ctx: StepCtx):
@@ -164,13 +195,15 @@ class TrackingHeads:
         return torch.cat((ctx.S[0][..., 2:3], mat_to_quat(self.pelvis(ctx)[0])), -1)
 
     def joint_pos(self, ctx: StepCtx) -> torch.Tensor:
-        return self.joints(ctx)[0]
+        q = self.joints(ctx)[0]
+        return q * self.obs_joint_mask if self.obs_joint_mask is not None else q
 
     def root_vel(self, ctx: StepCtx) -> torch.Tensor:
         return self.pelvis(ctx)[1]
 
     def joint_vel(self, ctx: StepCtx) -> torch.Tensor:
-        return self.joints(ctx)[1]
+        qd = self.joints(ctx)[1]
+        return qd * self.obs_joint_mask if self.obs_joint_mask is not None else qd
 
     def muscle_length(self, ctx: StepCtx) -> torch.Tensor:
         return self.muscles(ctx)[0]
@@ -219,7 +252,11 @@ class TrackingHeads:
         for k in range(1, self.lookahead):
             g = torch.minimum(f + k * self.stride, m.clip_end[c])
             parts += [m.root_p[g] - m.root_p[f], self.ref_root_qvel[g] - self.ref_root_qvel[f], self.ref_rpos[g].flatten(-2)]
-        parts.append(((f - m.clip_start[c]).float() / m.clip_len[c].float()).unsqueeze(-1))
+        if self.include_phase:
+            phase = ((f - m.clip_start[c]).float() / m.clip_len[c].float()).unsqueeze(-1)
+        else:
+            phase = torch.zeros(f.shape + (1,), device=f.device, dtype=self.ref_rpos.dtype)
+        parts.append(phase)
         return torch.cat(parts, -1)
 
     def goal_dim(self) -> int:
@@ -246,10 +283,17 @@ class TrackingHeads:
 # MimicReward (use_mean_exp_reward=False): exp(-w_exp * mean squared error) per component
 
 
-def mimic_qpos(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
-    """Root position and every joint (squared errors, averaged) plus the root quaternion's angle."""
+def mimic_qpos(h: TrackingHeads, ctx: StepCtx, w_exp: float, controlled_only: bool = False) -> torch.Tensor:
+    """Root position and joints (squared errors, averaged) plus the root quaternion's angle.
+
+    When ``controlled_only=True``, averages over the independent controlled joints (excluding dependent
+    knee/patella spline coordinates and passive MTP joints) instead of all full-skeleton joints.
+    """
     f = ctx.f
-    error = (h.ref_q[f] - h.joints(ctx)[0])[..., h.tracked_joints]
+    if controlled_only:
+        error = (h.motion.q[f] - ctx.S[4])[..., h.controlled_indep_idx]
+    else:
+        error = (h.ref_q[f] - h.joints(ctx)[0])[..., h.tracked_joints]
     e = torch.cat(((h.motion.root_p[f] - ctx.S[0]) ** 2, error ** 2), -1).mean(-1)
     return torch.exp(-w_exp * (e + rot_angle(h.motion.root_R[f], ctx.S[1])))
 
@@ -269,8 +313,19 @@ def mimic_qvel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     return torch.exp(-w_exp * e)
 
 
-def mimic_root_pos(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
-    return torch.exp(-w_exp * ((h.motion.root_p[ctx.f] - ctx.S[0]) ** 2).mean(-1))
+def mimic_root_pos(
+    h: TrackingHeads, ctx: StepCtx, w_exp: float, z_weight: float = 1.0, flight_z_weight: float = 0.0,
+) -> torch.Tensor:
+    err = h.motion.root_p[ctx.f] - ctx.S[0]
+    if flight_z_weight > 0.0 and (h.ref_both_flight is not None or h.motion.grf_z_flight is not None):
+        both_flight = h.ref_both_flight[ctx.f] if h.ref_both_flight is not None else h.motion.grf_z_flight[ctx.f].all(-1)
+        zw = torch.where(both_flight, flight_z_weight, z_weight)
+        sq = (err[..., 0].square() + err[..., 1].square() + zw * err[..., 2].square()) / 3.0
+    elif z_weight != 1.0:
+        sq = (err[..., 0].square() + err[..., 1].square() + z_weight * err[..., 2].square()) / 3.0
+    else:
+        sq = err.square().mean(-1)
+    return torch.exp(-w_exp * sq)
 
 
 def mimic_root_vel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
@@ -296,12 +351,32 @@ def mimic_forward_speed(h: TrackingHeads, ctx: StepCtx, scale_mps: float = 1.0) 
     return (1.0 + ((forward - speed) / max(scale_mps, 1e-6)).square()).reciprocal()
 
 
-def mimic_rpos(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
-    return torch.exp(-w_exp * ((h.ref_rpos[ctx.f] - h.sites(ctx)[0]) ** 2).mean((-1, -2)))
+def mimic_rpos(h: TrackingHeads, ctx: StepCtx, w_exp: float, calcn_forefoot_offset_m: float = 0.0) -> torch.Tensor:
+    diff = h.ref_rpos[ctx.f] - h.sites(ctx)[0]
+    if calcn_forefoot_offset_m != 0.0 and h.ref_calcn_rpos is not None:
+        P, R, _, _ = h.fk(ctx)
+        slots = h.calcn_tracked_slots
+        sim_ball = (P[..., slots, :] - P[..., :1, :]) + calcn_forefoot_offset_m * R[..., slots, :, 0]
+        ref_ball = h.ref_calcn_rpos[ctx.f] + calcn_forefoot_offset_m * h.ref_calcn_fwd[ctx.f]
+        diff = torch.cat((diff, ref_ball - sim_ball), dim=-2)
+    return torch.exp(-w_exp * (diff ** 2).mean((-1, -2)))
 
 
-def mimic_rquat(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
-    return torch.exp(-w_exp * ((h.ref_rangles[ctx.f] - h.sites(ctx)[1]) ** 2).mean((-1, -2)))
+def mimic_rquat(h: TrackingHeads, ctx: StepCtx, w_exp: float, foot_weight: float = 1.0) -> torch.Tensor:
+    sq = (h.ref_rangles[ctx.f] - h.sites(ctx)[1]) ** 2
+    if foot_weight != 1.0:
+        w = 1.0 + (foot_weight - 1.0) * h.rquat_foot_mask
+        return torch.exp(-w_exp * (sq * w).mean((-1, -2)))
+    return torch.exp(-w_exp * sq.mean((-1, -2)))
+
+
+def mimic_foot_ori(h: TrackingHeads, ctx: StepCtx, w_exp: float = 15.0) -> torch.Tensor:
+    """Undiluted world-frame orientation tracking on tracked calcanei (immune to pelvis tilt)."""
+    if h.ref_calcn_R is None:
+        return torch.ones(ctx.f.shape, device=ctx.f.device, dtype=h.ref_q.dtype)
+    _, R, _, _ = h.fk(ctx)
+    angles = rot_angle(h.ref_calcn_R[ctx.f], R[..., h.calcn_tracked_slots, :, :])
+    return torch.exp(-w_exp * (angles ** 2).mean(-1))
 
 
 def mimic_rvel_rot(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
@@ -419,9 +494,16 @@ def bad_body_pos_dev(h: TrackingHeads, ctx: StepCtx, threshold: float, soft_widt
     return _exceeds(_norm(h.ref_rpos[ctx.f] - h.sites(ctx)[0]).mean(-1), threshold, soft_width)
 
 
-def bad_root_pos_dev(h: TrackingHeads, ctx: StepCtx, threshold: float, soft_width: float | None = None) -> torch.Tensor:
-    """Distance between robot and reference root positions (horizontal drift included)."""
-    return _exceeds(_norm(h.motion.root_p[ctx.f] - ctx.S[0]), threshold, soft_width)
+def bad_root_pos_dev(
+    h: TrackingHeads, ctx: StepCtx, threshold: float, soft_width: float | None = None, z_only: bool = False,
+) -> torch.Tensor:
+    """Distance between robot and reference root positions (horizontal drift included unless ``z_only``)."""
+    diff = h.motion.root_p[ctx.f] - ctx.S[0]
+    if z_only:
+        dist = diff[..., 2].abs() if soft_width is None else diff[..., 2].square().add(1e-12).sqrt()
+    else:
+        dist = _norm(diff)
+    return _exceeds(dist, threshold, soft_width)
 
 
 def bad_root_ori_dev(h: TrackingHeads, ctx: StepCtx, threshold: float, soft_width: float | None = None) -> torch.Tensor:

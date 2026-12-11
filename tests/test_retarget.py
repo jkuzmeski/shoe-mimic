@@ -2,10 +2,16 @@
 retargeted clip is a motion library clip whose feet touch the ground as the source's do."""
 
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from muscle_supermimic.assets.robots import mshuman700
 from muscle_supermimic.assets.robots.model_info import ModelInfo, root_offset
@@ -476,3 +482,763 @@ def test_zero_slip_reference_bridges_stance_segments_smoothly():
     vx = np.diff(fixed["root_pos"][:, 0]) * fps
     dvx = np.abs(np.diff(vx))
     assert dvx.max() < 0.45
+
+
+def test_import_clip_shod_datum_and_pelvis_slouch_invariance(tmp_path, monkeypatch):
+    """Shod projection must preserve leg length (no barefoot-datum squat) and be invariant to static pelvis slouch."""
+    import json
+    from types import SimpleNamespace
+
+    import mujoco
+    from scipy.spatial.transform import Rotation
+
+    from muscle_supermimic.tasks.tracking.scripts import import_visual3d
+
+    m = mshuman700.compiled_model(locomotion=True)
+    d = mujoco.MjData(m)
+    mujoco.mj_kinematics(m, d)
+    n_frames = 8
+    fps = 200.0
+    t = np.arange(n_frames) / fps
+
+    pelvis_pos = d.xpos[m.body("pelvis").id]
+    hip_r, knee_r, ank_r = (d.xpos[m.body(b).id] for b in ("femur_r", "tibia_r", "talus_r"))
+    hip_l, knee_l, ank_l = (d.xpos[m.body(b).id] for b in ("femur_l", "tibia_l", "talus_l"))
+    fem_r, tib_r, cal_r = (d.xpos[m.body(b).id] for b in ("femur_r", "tibia_r", "calcn_r"))
+    fem_l, tib_l, cal_l = (d.xpos[m.body(b).id] for b in ("femur_l", "tibia_l", "calcn_l"))
+
+    clusters = {
+        "LASI": pelvis_pos + [0.10, 0.12, 0.02], "RASI": pelvis_pos + [0.10, -0.12, 0.02],
+        "LPSI": pelvis_pos + [-0.10, 0.08, 0.02], "RPSI": pelvis_pos + [-0.10, -0.08, 0.02],
+        "RTH1": fem_r + [0.05, -0.04, -0.10], "RTH2": fem_r + [-0.05, -0.04, -0.10],
+        "RTH3": fem_r + [0.00, -0.06, -0.22], "RTH4": fem_r + [0.04, -0.03, -0.26],
+        "RSH1": tib_r + [0.04, -0.03, -0.10], "RSH2": tib_r + [-0.04, -0.03, -0.10],
+        "RSH3": tib_r + [0.00, -0.05, -0.22], "RSH4": tib_r + [0.03, -0.02, -0.26],
+        "RCAL1": cal_r + [-0.02, 0.00, 0.03], "RCAL2": cal_r + [-0.01, -0.02, 0.00],
+        "RCAL3": cal_r + [-0.01, 0.02, 0.00], "RMT1H": cal_r + [0.12, 0.02, 0.00],
+        "RMT5H": cal_r + [0.11, -0.03, 0.00],
+        "LTH1": fem_l + [0.05, 0.04, -0.10], "LTH2": fem_l + [-0.05, 0.04, -0.10],
+        "LTH3": fem_l + [0.00, 0.06, -0.22], "LTH4": fem_l + [0.04, 0.03, -0.26],
+        "LSH1": tib_l + [0.04, 0.03, -0.10], "LSH2": tib_l + [-0.04, 0.03, -0.10],
+        "LSH3": tib_l + [0.00, 0.05, -0.22], "LSH4": tib_l + [0.03, 0.02, -0.26],
+        "LCAL1": cal_l + [-0.02, 0.00, 0.03], "LCAL2": cal_l + [-0.01, 0.02, 0.00],
+        "LCAL3": cal_l + [-0.01, -0.02, 0.00], "LMT1H": cal_l + [0.12, -0.02, 0.00],
+        "LMT5H": cal_l + [0.11, 0.03, 0.00],
+    }
+    landmarks = {
+        "RLFC": knee_r + [0.0, -0.05, 0.0], "RMFC": knee_r + [0.0, 0.05, 0.0],
+        "RLMAL": ank_r + [0.0, -0.04, 0.0], "RMMAL": ank_r + [0.0, 0.04, 0.0],
+        "LLFC": knee_l + [0.0, 0.05, 0.0], "LMFC": knee_l + [0.0, -0.05, 0.0],
+        "LLMAL": ank_l + [0.0, 0.04, 0.0], "LMMAL": ank_l + [0.0, -0.04, 0.0],
+    }
+    centers = {"RHIP": hip_r, "RKNEE": knee_r, "RANKLE": ank_r, "LHIP": hip_l, "LKNEE": knee_l, "LANKLE": ank_l}
+
+    def write_v3d(path, spec, rows_xyz):
+        srcs = ["", *["rec"] * (3 * len(spec))]
+        labs = ["", *[lbl for lbl, _, _ in spec for _ in range(3)]]
+        knds = ["", *[knd for _, knd, _ in spec for _ in range(3)]]
+        flds = ["", *[fld for _, _, fld in spec for _ in range(3)]]
+        cmps = ["ITEM", *(("X", "Y", "Z") * len(spec))]
+        lines = ["\t".join(r) for r in (srcs, labs, knds, flds, cmps)]
+        for i, row in enumerate(rows_xyz, 1):
+            lines.append("\t".join([str(i), *(f"{v:.6f}" for v in row.ravel())]))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    shoe_r, shoe_l = tmp_path / "r.json", tmp_path / "l.json"
+    shoe_r.write_text("{}", encoding="utf-8")
+    shoe_l.write_text("{}", encoding="utf-8")
+    # 35 mm thick shoe stack below calcn
+    fake_shoe = SimpleNamespace(column_bed=SimpleNamespace(
+        anchor_bottom_m=np.array([[0.0, 0.0, -0.035], [0.12, 0.0, -0.035]]),
+        rest_length_m=np.array([0.035, 0.035]),
+        top_bonded=np.array([True, True]),
+    ))
+    monkeypatch.setattr(import_visual3d, "load_foot_shoe", lambda path, side: fake_shoe)
+
+    def make_trial(sub, stack_z_m, pelvis_slouch_deg, pelvis_roll_deg):
+        tr = tmp_path / sub
+        tr.mkdir()
+        (tr / "visual3d_manifest.json").write_text(json.dumps({
+            "schema": "visual3d_export_manifest_1", "point_rate_hz": fps, "marker_units": "m",
+            "time_units": "s", "forward_axis": "+X", "up_axis": "+Z", "belt_speed_m_s": 3.0,
+        }), encoding="utf-8")
+        time_lines = ["\trec", "\tTIME", "\tFRAME_NUMBERS", "\tORIGINAL", "ITEM\t0"] + [f"{i+1}\t{ti:.6f}" for i, ti in enumerate(t)]
+        (tr / "motion_time.txt").write_text("\n".join(time_lines) + "\n", encoding="utf-8")
+        dyn_spec = [(k, "TARGET", "PROCESSED") for k in clusters]
+        st_spec = [(k, "TARGET", "ORIGINAL") for k in (*clusters, *landmarks)]
+        mc_spec = [(k, "LINK_MODEL_BASED", "ORIGINAL") for k in centers]
+        dz = np.array([0.0, 0.0, stack_z_m])
+        # Dynamic motion: upright standing shifted up by stack_z_m
+        dyn_rows = np.array([np.array([clusters[k] + dz for k in clusters]) for _ in range(n_frames)])
+        mc_rows = np.array([np.array([centers[k] + dz for k in centers]) for _ in range(n_frames)])
+        # Static: rotate pelvis markers + hip centers about pelvis_pos by (pelvis_slouch_deg, pelvis_roll_deg)
+        r_slouch = Rotation.from_euler("yx", [pelvis_slouch_deg, pelvis_roll_deg], degrees=True).as_matrix()
+        st_clusters = {k: v + dz for k, v in clusters.items()}
+        for pk in import_visual3d.PELVIS:
+            st_clusters[pk] = (pelvis_pos + dz) + r_slouch @ (clusters[pk] - pelvis_pos)
+        st_centers = {k: v + dz for k, v in centers.items()}
+        for hk in ("RHIP", "LHIP"):
+            st_centers[hk] = (pelvis_pos + dz) + r_slouch @ (centers[hk] - pelvis_pos)
+        st_landmarks = {k: v + dz for k, v in landmarks.items()}
+        write_v3d(tr / "motion_processed_targets.txt", dyn_spec, dyn_rows)
+        write_v3d(tr / "static_all_targets.txt", st_spec, np.array([[st_clusters.get(k, st_landmarks.get(k)) for k, _, _ in st_spec]]))
+        write_v3d(tr / "motion_joint_centers.txt", mc_spec, mc_rows)
+        write_v3d(tr / "static_joint_centers.txt", mc_spec, np.array([[st_centers[k] for k in centers]]))
+        return tr
+
+    tr_upright = make_trial("upright", 0.035, 0.0, 0.0)
+    tr_slouch = make_trial("slouch", 0.035, 12.0, -3.0)
+    neutral = import_visual3d.estimate_static_pelvis_tilt_roll_deg(tr_upright)
+    assert neutral == pytest.approx((0.0, 0.0), abs=1e-4)
+
+    import_visual3d.import_clip(tr_upright, tmp_path / "up.npz", 0, n_frames, None, (shoe_r, shoe_l), pelvis_neutral_tilt_roll_deg=neutral)
+    import_visual3d.import_clip(tr_slouch, tmp_path / "sl.npz", 0, n_frames, None, (shoe_r, shoe_l), pelvis_neutral_tilt_roll_deg=neutral)
+
+    du = np.load(tmp_path / "up.npz", allow_pickle=True)
+    ds = np.load(tmp_path / "sl.npz", allow_pickle=True)
+    jnames = [str(n) for n in du["joint_names"]]
+    # 1. No barefoot-datum squat: straight standing legs remain straight (< 2 deg knee flexion).
+    assert np.rad2deg(du["joint_pos"][:, jnames.index("knee_angle_r")]).max() < 2.0
+    assert np.rad2deg(du["joint_pos"][:, jnames.index("knee_angle_l")]).max() < 2.0
+    # 2. Static pelvis slouch (+12 deg pitch, -3 deg roll) leaves dynamic root_quat and joints invariant.
+    q_err = np.rad2deg(Rotation.from_matrix(
+        Rotation.from_quat(du["root_quat"], scalar_first=True).as_matrix().swapaxes(-1, -2)
+        @ Rotation.from_quat(ds["root_quat"], scalar_first=True).as_matrix()
+    ).magnitude())
+    assert q_err.max() < 0.1
+    np.testing.assert_allclose(ds["joint_pos"], du["joint_pos"], atol=1e-2)
+
+
+def test_import_clip_consensus_shod_ground_offset_prevents_ankle_marker_pelvis_leakage(tmp_path, monkeypatch):
+    """Consensus shod_ground_offset_m must prevent per-trial static ankle marker jumps from shifting pelvis Z."""
+    import json
+    from types import SimpleNamespace
+
+    import mujoco
+
+    from muscle_supermimic.tasks.tracking.scripts import import_visual3d
+
+    m = mshuman700.compiled_model(locomotion=True)
+    d = mujoco.MjData(m)
+    mujoco.mj_kinematics(m, d)
+    n_frames = 8
+    fps = 200.0
+    t = np.arange(n_frames) / fps
+
+    pelvis_pos = d.xpos[m.body("pelvis").id]
+    hip_r, knee_r, ank_r = (d.xpos[m.body(b).id] for b in ("femur_r", "tibia_r", "talus_r"))
+    hip_l, knee_l, ank_l = (d.xpos[m.body(b).id] for b in ("femur_l", "tibia_l", "talus_l"))
+    fem_r, tib_r, cal_r = (d.xpos[m.body(b).id] for b in ("femur_r", "tibia_r", "calcn_r"))
+    fem_l, tib_l, cal_l = (d.xpos[m.body(b).id] for b in ("femur_l", "tibia_l", "calcn_l"))
+
+    clusters = {
+        "LASI": pelvis_pos + [0.10, 0.12, 0.02], "RASI": pelvis_pos + [0.10, -0.12, 0.02],
+        "LPSI": pelvis_pos + [-0.10, 0.08, 0.02], "RPSI": pelvis_pos + [-0.10, -0.08, 0.02],
+        "RTH1": fem_r + [0.05, -0.04, -0.10], "RTH2": fem_r + [-0.05, -0.04, -0.10],
+        "RTH3": fem_r + [0.00, -0.06, -0.22], "RTH4": fem_r + [0.04, -0.03, -0.26],
+        "RSH1": tib_r + [0.04, -0.03, -0.10], "RSH2": tib_r + [-0.04, -0.03, -0.10],
+        "RSH3": tib_r + [0.00, -0.05, -0.22], "RSH4": tib_r + [0.03, -0.02, -0.26],
+        "RCAL1": cal_r + [-0.02, 0.00, 0.03], "RCAL2": cal_r + [-0.01, -0.02, 0.00],
+        "RCAL3": cal_r + [-0.01, 0.02, 0.00], "RMT1H": cal_r + [0.12, 0.02, 0.00],
+        "RMT5H": cal_r + [0.11, -0.03, 0.00],
+        "LTH1": fem_l + [0.05, 0.04, -0.10], "LTH2": fem_l + [-0.05, 0.04, -0.10],
+        "LTH3": fem_l + [0.00, 0.06, -0.22], "LTH4": fem_l + [0.04, 0.03, -0.26],
+        "LSH1": tib_l + [0.04, 0.03, -0.10], "LSH2": tib_l + [-0.04, 0.03, -0.10],
+        "LSH3": tib_l + [0.00, 0.05, -0.22], "LSH4": tib_l + [0.03, 0.02, -0.26],
+        "LCAL1": cal_l + [-0.02, 0.00, 0.03], "LCAL2": cal_l + [-0.01, 0.02, 0.00],
+        "LCAL3": cal_l + [-0.01, -0.02, 0.00], "LMT1H": cal_l + [0.12, -0.02, 0.00],
+        "LMT5H": cal_l + [0.11, 0.03, 0.00],
+    }
+    landmarks = {
+        "RLFC": knee_r + [0.0, -0.05, 0.0], "RMFC": knee_r + [0.0, 0.05, 0.0],
+        "RLMAL": ank_r + [0.0, -0.04, 0.0], "RMMAL": ank_r + [0.0, 0.04, 0.0],
+        "LLFC": knee_l + [0.0, 0.05, 0.0], "LMFC": knee_l + [0.0, -0.05, 0.0],
+        "LLMAL": ank_l + [0.0, 0.04, 0.0], "LMMAL": ank_l + [0.0, -0.04, 0.0],
+    }
+    centers = {"RHIP": hip_r, "RKNEE": knee_r, "RANKLE": ank_r, "LHIP": hip_l, "LKNEE": knee_l, "LANKLE": ank_l}
+
+    def write_v3d(path, spec, rows_xyz):
+        srcs = ["", *["rec"] * (3 * len(spec))]
+        labs = ["", *[lbl for lbl, _, _ in spec for _ in range(3)]]
+        knds = ["", *[knd for _, knd, _ in spec for _ in range(3)]]
+        flds = ["", *[fld for _, _, fld in spec for _ in range(3)]]
+        cmps = ["ITEM", *(("X", "Y", "Z") * len(spec))]
+        lines = ["\t".join(r) for r in (srcs, labs, knds, flds, cmps)]
+        for i, row in enumerate(rows_xyz, 1):
+            lines.append("\t".join([str(i), *(f"{v:.6f}" for v in row.ravel())]))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    shoe_r, shoe_l = tmp_path / "r.json", tmp_path / "l.json"
+    shoe_r.write_text("{}", encoding="utf-8")
+    shoe_l.write_text("{}", encoding="utf-8")
+    stack_holder = [0.035]
+    monkeypatch.setattr(
+        import_visual3d,
+        "load_foot_shoe",
+        lambda path, side: SimpleNamespace(column_bed=SimpleNamespace(
+            anchor_bottom_m=np.array([[0.0, 0.0, -stack_holder[0]], [0.12, 0.0, -stack_holder[0]]]),
+            rest_length_m=np.array([stack_holder[0], stack_holder[0]]),
+            top_bonded=np.array([True, True]),
+        )),
+    )
+
+    def make_trial(sub, stack_z_m, static_ankle_bias_m):
+        tr = tmp_path / sub
+        tr.mkdir()
+        (tr / "visual3d_manifest.json").write_text(json.dumps({
+            "schema": "visual3d_export_manifest_1", "point_rate_hz": fps, "marker_units": "m",
+            "time_units": "s", "forward_axis": "+X", "up_axis": "+Z", "belt_speed_m_s": 3.0,
+        }), encoding="utf-8")
+        time_lines = ["\trec", "\tTIME", "\tFRAME_NUMBERS", "\tORIGINAL", "ITEM\t0"] + [f"{i+1}\t{ti:.6f}" for i, ti in enumerate(t)]
+        (tr / "motion_time.txt").write_text("\n".join(time_lines) + "\n", encoding="utf-8")
+        dyn_spec = [(k, "TARGET", "PROCESSED") for k in clusters]
+        st_spec = [(k, "TARGET", "ORIGINAL") for k in (*clusters, *landmarks)]
+        mc_spec = [(k, "LINK_MODEL_BASED", "ORIGINAL") for k in centers]
+        dz = np.array([0.0, 0.0, stack_z_m])
+        dyn_rows = np.array([np.array([clusters[k] + dz for k in clusters]) for _ in range(n_frames)])
+        mc_rows = np.array([np.array([centers[k] + dz for k in centers]) for _ in range(n_frames)])
+        sc = {k: v + dz for k, v in centers.items()}
+        sc["RANKLE"] = sc["RANKLE"] + np.array([0.0, 0.0, static_ankle_bias_m])
+        sc["LANKLE"] = sc["LANKLE"] + np.array([0.0, 0.0, static_ankle_bias_m])
+        st_all = {k: v + dz for k, v in {**clusters, **landmarks}.items()}
+        for mk in ("RLMAL", "RMMAL", "LLMAL", "LMMAL"):
+            st_all[mk] = st_all[mk] + np.array([0.0, 0.0, static_ankle_bias_m])
+        write_v3d(tr / "motion_processed_targets.txt", dyn_spec, dyn_rows)
+        write_v3d(tr / "static_all_targets.txt", st_spec, np.array([[st_all[k] for k, _, _ in st_spec]]))
+        write_v3d(tr / "motion_joint_centers.txt", mc_spec, mc_rows)
+        write_v3d(tr / "static_joint_centers.txt", mc_spec, np.array([[sc[k] for k in centers]]))
+        return tr
+
+    tr_base = make_trial("base", 0.035, 0.0)
+    tr_bias = make_trial("bias_12mm", 0.035, 0.012)
+    soles_base = import_visual3d.estimate_static_shod_ground_offset_m(tr_base, (shoe_r, shoe_l))
+    consensus_sgo = float(np.median(soles_base))
+
+    # Real +10 mm thicker shoe (both body & shoe stack +10 mm) cancels out of sole_z identically.
+    tr_thick = make_trial("thick_45mm", 0.045, 0.0)
+    stack_holder[0] = 0.045
+    soles_thick = import_visual3d.estimate_static_shod_ground_offset_m(tr_thick, (shoe_r, shoe_l))
+    assert np.median(soles_thick) == pytest.approx(consensus_sgo, abs=1e-5)
+    stack_holder[0] = 0.035
+
+    rep_a = import_visual3d.import_clip(
+        tr_base, tmp_path / "base.npz", 0, n_frames, None, (shoe_r, shoe_l), shod_ground_offset_m=consensus_sgo
+    )
+    rep_b = import_visual3d.import_clip(
+        tr_bias, tmp_path / "bias.npz", 0, n_frames, None, (shoe_r, shoe_l), shod_ground_offset_m=consensus_sgo
+    )
+    assert rep_b["shod_projection"]["shod_ground_offset_source"] == "consensus"
+    da = np.load(tmp_path / "base.npz", allow_pickle=False)
+    db = np.load(tmp_path / "bias.npz", allow_pickle=False)
+    # Pelvis Z and leg joint angles remain invariant to the +12 mm static ankle-marker jump.
+    np.testing.assert_allclose(db["root_pos"][:, 2], da["root_pos"][:, 2], atol=5e-4)
+    np.testing.assert_allclose(db["joint_pos"], da["joint_pos"], atol=5e-3)
+
+
+def test_extract_mtp_angles_mirrors_single_side_missing_toe_at_half_stride(tmp_path):
+    """When one side lacks a toe marker (e.g. F08 Dev3 RTOE), mirror the contralateral MTP at half-stride."""
+    from scipy.spatial.transform import Rotation
+
+    from muscle_supermimic.tasks.tracking.scripts.import_visual3d import _extract_mtp_angles_from_toe_markers
+
+    fps = 200.0
+    stride_frames = 140
+    n = 3 * stride_frames
+    half_stride = stride_frames // 2
+    t = np.arange(n)
+
+    # Static foot clusters (CAL1, CAL2, CAL3, MT1H, MT5H) in world (+X fwd, +Y left, +Z up).
+    sf_r = np.array([[-0.02, -0.10, 0.03], [-0.01, -0.12, 0.0], [-0.01, -0.08, 0.0], [0.12, -0.08, 0.0], [0.11, -0.13, 0.0]])
+    sf_l = np.array([[-0.02, 0.10, 0.03], [-0.01, 0.08, 0.0], [-0.01, 0.12, 0.0], [0.12, 0.12, 0.0], [0.11, 0.07, 0.0]])
+    ball_l = 0.5 * (sf_l[3] + sf_l[4])
+    ltoe_s = ball_l + np.array([0.08, 0.0, 0.0])
+
+    # Anti-phase sagittal foot pitching (half-stride = 70 frames).
+    phase = 2.0 * np.pi * t / stride_frames
+    pitch_r = 0.45 * np.sin(phase)
+    pitch_l = 0.45 * np.sin(phase + np.pi)
+    rot_r = Rotation.from_euler("y", pitch_r[:, None]).as_matrix()
+    rot_l = Rotation.from_euler("y", pitch_l[:, None]).as_matrix()
+    dyn_r = np.einsum("tij,mj->tmi", rot_r, sf_r)
+    dyn_l = np.einsum("tij,mj->tmi", rot_l, sf_l)
+
+    # Left toe dorsiflexes with a -8 deg running offset + periodic -6 deg push-off wave (right toe missing).
+    rel_l_true = np.deg2rad(-8.0 - 6.0 * np.sin(phase + np.pi))
+    ax_l = (sf_l[4] - sf_l[3])
+    ax_l = ax_l / np.linalg.norm(ax_l)
+    r_toe_l = Rotation.from_rotvec(rel_l_true[:, None] * ax_l[None, :]).as_matrix()
+    toe_rel_l = np.einsum("tij,j->ti", r_toe_l, ltoe_s - ball_l)
+    ltoe_d = np.einsum("tij,j->ti", rot_l, ball_l) + np.einsum("tij,tj->ti", rot_l, toe_rel_l)
+
+    def write_toe(path, folder, rows_ltoe):
+        srcs = ["", "rec", "rec", "rec"]
+        labs = ["", "LTOE", "LTOE", "LTOE"]
+        knds = ["", "TARGET", "TARGET", "TARGET"]
+        flds = ["", folder, folder, folder]
+        cmps = ["ITEM", "X", "Y", "Z"]
+        lines = ["\t".join(r) for r in (srcs, labs, knds, flds, cmps)]
+        for i, row in enumerate(rows_ltoe, 1):
+            lines.append(f"{i}\t{row[0]:.6f}\t{row[1]:.6f}\t{row[2]:.6f}")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    write_toe(tmp_path / "static_all_targets.txt", "ORIGINAL", [ltoe_s])
+    write_toe(tmp_path / "motion_processed_targets.txt", "PROCESSED", ltoe_d)
+
+    mtp = _extract_mtp_angles_from_toe_markers(
+        tmp_path,
+        slice(0, n),
+        np.eye(3),
+        [sf_r, sf_l],
+        [dyn_r, dyn_l],
+        [np.ones((n, 5)), np.ones((n, 5))],
+        [rot_r, rot_l],
+        (-19.25, -19.25),
+        fps=fps,
+    )
+    assert mtp is not None
+    mtp_deg = np.rad2deg(mtp)
+    # Zero L/R median step (both around -27.25 deg, NOT -19.25 vs -27.25).
+    assert abs(np.median(mtp_deg[:, 0]) - np.median(mtp_deg[:, 1])) < 0.3
+    assert np.median(mtp_deg[:, 0]) == pytest.approx(-27.25, abs=0.5)
+    # Right MTP is half-stride shifted relative to Left MTP (anti-phase, matching right foot pitch).
+    corr_half = float(np.corrcoef(mtp_deg[:-half_stride, 0], mtp_deg[half_stride:, 1])[0, 1])
+    corr_zero = float(np.corrcoef(mtp_deg[:, 0], mtp_deg[:, 1])[0, 1])
+    assert corr_half > 0.98
+    assert corr_zero < -0.90
+
+
+def test_calibrate_horizontal_shear_detects_2x_gain_and_removes_dc_tare():
+    """2x hardware horizontal amplifier gain and steady-state DC tare offset are cleanly calibrated."""
+    from scripts.prepare_grf_reference import _calibrate_horizontal_shear
+
+    hz = 1000.0
+    n = 3000  # 3.0 s, 8 stances (4 R, 4 L)
+    analog = np.arange(n, dtype=np.float64) / hz
+    fz = np.zeros(n, dtype=np.float64)
+    fx_true = np.zeros(n, dtype=np.float64)
+    fy_true = np.zeros(n, dtype=np.float64)
+
+    for k in range(8):
+        i0 = 150 + k * 350
+        dur = 220
+        u = np.linspace(0.0, np.pi, dur)
+        fz[i0 : i0 + dur] = 1500.0 * np.sin(u)
+        # Braking then propulsion: zero-mean AP with R_AP ~ 0.058, peak ~ 210 N.
+        fx_true[i0 : i0 + dur] = -210.0 * np.sin(2.0 * u)
+        # Alternating medial-lateral shear (+60 N on right, -60 N on left).
+        fy_true[i0 : i0 + dur] = (60.0 if k % 2 == 0 else -60.0) * np.sin(u)
+
+    loaded = fz > 50.0
+    horiz_true = np.column_stack((fx_true, fy_true))
+
+    # Case 1: 1x gain with DC tare offset (-12 N AP, +18 N ML) on loaded samples.
+    horiz_1x = np.where(loaded[:, None], horiz_true + np.array([-12.0, 18.0]), 0.0)
+    cal_1x, diag_1x = _calibrate_horizontal_shear(analog, fz, horiz_1x)
+    assert diag_1x["horizontal_gain_divisor"] == 1.0
+    assert diag_1x["horizontal_tare_offset_n_ap_ml"] == pytest.approx([-12.0, 18.0], abs=0.1)
+    np.testing.assert_allclose(cal_1x[loaded], horiz_true[loaded], atol=1e-4)
+    np.testing.assert_allclose(cal_1x[~loaded], 0.0, atol=1e-9)
+
+    # Case 2: 2x hardware amplifier gain + DC tare offset.
+    horiz_2x = np.where(loaded[:, None], 2.0 * (horiz_true + np.array([-12.0, 15.0])), 0.0)
+    cal_2x, diag_2x = _calibrate_horizontal_shear(analog, fz, horiz_2x)
+    assert diag_2x["horizontal_gain_divisor"] == 2.0
+    assert diag_2x["horizontal_tare_offset_n_ap_ml"] == pytest.approx([-12.0, 15.0], abs=0.1)
+    np.testing.assert_allclose(cal_2x[loaded], horiz_true[loaded], atol=1e-4)
+    np.testing.assert_allclose(cal_2x[~loaded], 0.0, atol=1e-9)
+
+
+def test_resolve_canonical_mount_forwards_split_mtp_stiffness():
+    """ingest_subject._resolve_canonical_mount must forward split human + shoe MTP stiffness fields."""
+    from scripts.ingest_subject import _resolve_canonical_mount
+
+    mount = _resolve_canonical_mount({
+        "right_artifact": "data/canonical_shoes/FR3_right.json",
+        "left_artifact": "data/canonical_shoes/FR3_left.json",
+        "right_mtp_stiffness_nm_rad": 21.7,
+        "left_mtp_stiffness_nm_rad": 21.7,
+        "human_mtp_stiffness_nm_rad": 15.0,
+        "right_shoe_bending_stiffness_nm_rad": 6.7,
+        "left_shoe_bending_stiffness_nm_rad": 6.7,
+        "measured_bending_stiffness_nm_rad": 6.7,
+        "outsole_shear_stiffness_pa_per_m": 6.0e7,
+    })
+    assert mount["human_mtp_stiffness_nm_rad"] == 15.0
+    assert mount["right_shoe_bending_stiffness_nm_rad"] == 6.7
+    assert mount["left_shoe_bending_stiffness_nm_rad"] == 6.7
+    assert mount["measured_bending_stiffness_nm_rad"] == 6.7
+    assert mount["outsole_shear_stiffness_pa_per_m"] == 6.0e7
+
+
+def test_prepare_grf_labels_boundary_stances_and_calibrates_2x_shear(tmp_path):
+    """prepare_grf_reference must label in-window portions of boundary stances and correct 2x shear gain."""
+    import json
+    from scripts.prepare_grf_reference import prepare
+
+    fps = 200.0
+    ahz = 1000.0
+    dur_s = 3.0
+    n_pt = int(dur_s * fps)
+    n_an = int(dur_s * ahz)
+    pt = np.arange(n_pt) / fps
+    at = np.arange(n_an) / ahz
+
+    # Build 8 stances in [0.15, 2.82] s; clip window is [0.55, 2.45] s so stances straddle BOTH edges.
+    fz = np.zeros(n_an)
+    fx_true = np.zeros(n_an)
+    fy_true = np.zeros(n_an)
+    cop_x = np.zeros(n_an)
+    cop_y = np.zeros(n_an)
+    r_pos = np.tile([0.0, -0.15, 0.05], (n_pt, 1))
+    l_pos = np.tile([0.0, 0.15, 0.05], (n_pt, 1))
+    for k in range(8):
+        i0 = 150 + k * 350
+        sdur = 220
+        u = np.linspace(0.0, np.pi, sdur)
+        fz[i0 : i0 + sdur] = 1500.0 * np.sin(u)
+        fx_true[i0 : i0 + sdur] = -210.0 * np.sin(2.0 * u)
+        fy_true[i0 : i0 + sdur] = (50.0 if k % 2 == 0 else -50.0) * np.sin(u)
+        cop_y[i0 : i0 + sdur] = -0.15 if k % 2 == 0 else 0.15
+        # Lift swing foot vertically during stance so 3D distance cleanly separates R/L.
+        p0, p1 = int(i0 * fps / ahz), int((i0 + sdur) * fps / ahz)
+        if k % 2 == 0:
+            l_pos[p0:p1, 2] = 0.30
+        else:
+            r_pos[p0:p1, 2] = 0.30
+
+    loaded = fz > 50.0
+    # Inject 2x hardware horizontal gain + DC tare offset (-10 N AP, +12 N ML in true scale).
+    fx_raw = np.where(loaded, 2.0 * (fx_true - 10.0), 0.0)
+    fy_raw = np.where(loaded, 2.0 * (fy_true + 12.0), 0.0)
+
+    trial = tmp_path / "trial"
+    (trial / "FORCE").mkdir(parents=True)
+    (trial / "COFP").mkdir(parents=True)
+    (trial / "visual3d_manifest.json").write_text(json.dumps({
+        "schema": "visual3d_export_manifest_1", "point_rate_hz": fps, "analog_rate_hz": ahz,
+        "marker_units": "m", "force_units": "N", "cop_units": "m", "time_units": "s",
+        "forward_axis": "+X", "up_axis": "+Z", "belt_speed_m_s": 3.0,
+    }), encoding="utf-8")
+
+    def write_1d(path, label, kind, folder, comp, arr):
+        lines = ["\trec", f"\t{label}", f"\t{kind}", f"\t{folder}", f"ITEM\t{comp}"]
+        lines.extend(f"{i}\t{v:.6f}" for i, v in enumerate(arr, 1))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    write_1d(trial / "motion_time.txt", "TIME", "FRAME_NUMBERS", "ORIGINAL", "0", pt)
+    write_1d(trial / "motion_analog_time.txt", "ANALOGTIME", "FRAME_NUMBERS", "ORIGINAL", "0", at)
+    write_1d(trial / "FORCE/motion_FP1_X.txt", "FP1", "FORCE", "ORIGINAL", "X", fx_raw)
+    write_1d(trial / "FORCE/motion_FP1_Y.txt", "FP1", "FORCE", "ORIGINAL", "Y", fy_raw)
+    write_1d(trial / "FORCE/motion_FP1_Z.txt", "FP1", "FORCE", "ORIGINAL", "Z", fz)
+    write_1d(trial / "COFP/motion_FP1_X.txt", "FP1", "COFP", "ORIGINAL", "X", cop_x)
+    write_1d(trial / "COFP/motion_FP1_Y.txt", "FP1", "COFP", "ORIGINAL", "Y", cop_y)
+
+    offsets = np.array([[-0.02, 0.0, 0.03], [-0.01, -0.02, 0.0], [-0.01, 0.02, 0.0], [0.12, 0.02, 0.0], [0.11, -0.03, 0.0]])
+    f_labels = [s + m for s in ("R", "L") for m in ("CAL1", "CAL2", "CAL3", "MT1H", "MT5H")]
+
+    def write_pts(path, labels, kind, folder, arr_xyz):
+        srcs = ["", *["rec"] * (3 * len(labels))]
+        labs = ["", *[lb for lb in labels for _ in range(3)]]
+        knds = ["", *[kind] * (3 * len(labels))]
+        flds = ["", *[folder] * (3 * len(labels))]
+        cmps = ["ITEM", *(("X", "Y", "Z") * len(labels))]
+        lines = ["\t".join(r) for r in (srcs, labs, knds, flds, cmps)]
+        for i, row in enumerate(arr_xyz, 1):
+            lines.append("\t".join([str(i), *(f"{v:.6f}" for v in row.ravel())]))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    dyn_feet = np.concatenate([r_pos[:, None, :] + offsets[None], l_pos[:, None, :] + offsets[None]], axis=1)
+    write_pts(trial / "motion_processed_targets.txt", f_labels, "TARGET", "PROCESSED", dyn_feet)
+    write_pts(trial / "static_all_targets.txt", f_labels, "TARGET", "ORIGINAL", dyn_feet[:1])
+    write_pts(trial / "static_joint_centers.txt", ["RANKLE", "LANKLE"], "LINK_MODEL_BASED", "ORIGINAL",
+              np.array([[[0.0, -0.15, 0.09], [0.0, 0.15, 0.09]]]))
+
+    # Clip window [0.55, 2.45] s: stance k=1 is [0.50, 0.72] (straddles start) and k=6 is [2.25, 2.47] (straddles end).
+    sf = int(0.55 * fps)
+    ef = int(2.45 * fps)
+    n_clip = ef - sf
+    in_clip = tmp_path / "raw_clip.npz"
+    np.savez(in_clip, fps=fps, root_pos=np.zeros((n_clip, 3)), root_quat=np.tile([1, 0, 0, 0], (n_clip, 1)),
+             joint_pos=np.zeros((n_clip, 1)), joint_names=np.array(["ankle_angle_r"]))
+    in_clip.with_suffix(".qc.json").write_text(json.dumps({
+        "source_trial": str(trial), "source_start_frame_zero_based": sf,
+        "source_time_s": [float(pt[sf]), float(pt[ef - 1])],
+        "shod_projection": {"position_anchor_markers": ["CAL2", "CAL3"]},
+    }), encoding="utf-8")
+
+    out_clip = tmp_path / "grf_clip.npz"
+    rep = prepare(in_clip, out_clip, full_contact=True)
+    assert rep["horizontal_gain_divisor"] == 2.0
+    # All 6 stances overlapping [0.55, 2.45] s (k=1..6 -> 3 R, 3 L) are labeled, including both edge stances!
+    assert rep["stances"] == [3, 3]
+    with np.load(out_clip, allow_pickle=False) as d:
+        assert bool(d["grf_z_valid"][0, 1])  # left stance k=1 straddling t=0.55s is labeled at frame 0
+        assert bool(d["grf_z_valid"][-1, 0])  # right stance k=6 straddling t=2.45s is labeled at last frame
+        # Horizontal shear peak should match true 1x (~210 N), NOT 2x (~420 N), and tare offset recovered.
+        assert rep["horizontal_tare_offset_n_ap_ml"] == pytest.approx([-10.0, 12.0], abs=0.2)
+        fx_all = d["grf_xyz_n"][:, :, 0][d["grf_z_valid"]]
+        assert abs(float(fx_all.min())) < 230.0
+        assert abs(float(fx_all.max())) < 230.0
+        # Complete interior stances (excluding truncated edge stances) have zero mean AP shear.
+        interior = slice(int(0.25 * fps), int(1.65 * fps))
+        fx_int = d["grf_xyz_n"][interior, :, 0][d["grf_z_valid"][interior]]
+        assert abs(float(fx_int.mean())) < 0.5
+
+
+def test_select_long_clip_spans_clean_and_dropout_splitting():
+    """Long-clip span planner allocates non-overlapping ~40s train + ~20s eval and splits cleanly around dropouts."""
+    from scripts.ingest_subject import select_long_clip_spans
+
+    fps = 200.0
+    n = int(60.0 * fps)
+
+    # Case 1: spotless 60 s trial -> ~39.3s train + ~19.7s held-out with >= 0.5s guard gap.
+    spans = select_long_clip_spans(np.ones(n, dtype=bool), fps, train_s=40.0, eval_s=20.0)
+    assert [s["split"] for s in spans] == ["train", "held-out"]
+    tr, ev = spans
+    assert 38.0 <= tr["duration_s"] <= 40.0
+    assert 18.5 <= ev["duration_s"] <= 20.0
+    assert (ev["start_frame"] - (tr["start_frame"] + tr["frames"])) >= int(0.5 * fps)
+
+    # Case 2: mid-trial dropout at 40.0..40.2s (like F07 Dev3_2) -> separate clean stretches on each side.
+    mask_drop = np.ones(n, dtype=bool)
+    mask_drop[int(40.0 * fps) : int(40.2 * fps)] = False
+    spans_d = select_long_clip_spans(mask_drop, fps, train_s=40.0, eval_s=20.0)
+    assert [s["split"] for s in spans_d] == ["train", "held-out"]
+    tr_d, ev_d = spans_d
+    assert tr_d["start_frame"] + tr_d["frames"] <= int(39.8 * fps)
+    assert ev_d["start_frame"] >= int(40.4 * fps)
+    assert tr_d["duration_s"] >= 39.0 and ev_d["duration_s"] >= 19.0
+    for s in spans_d:
+        assert mask_drop[s["start_frame"] : s["start_frame"] + s["frames"]].all()
+
+    # Case 3: single 32s clean stretch (dropouts outside [10s, 42s]) -> splits proportionally into train + eval.
+    mask_mid = np.zeros(n, dtype=bool)
+    mask_mid[int(10.0 * fps) : int(42.0 * fps)] = True
+    spans_m = select_long_clip_spans(mask_mid, fps, train_s=40.0, eval_s=20.0, min_train_s=15.0, min_eval_s=8.0)
+    assert [s["split"] for s in spans_m] == ["train", "held-out"]
+    assert spans_m[0]["duration_s"] >= 19.0 and spans_m[1]["duration_s"] >= 9.5
+    assert (spans_m[1]["start_frame"] - (spans_m[0]["start_frame"] + spans_m[0]["frames"])) >= int(0.5 * fps)
+
+
+def test_process_one_clip_long_mode_trims_around_isolated_velocity_spike(tmp_path, monkeypatch):
+    """In long_mode, an isolated single-frame joint velocity spike trims to the longest clean sub-stretch."""
+    import json
+    from scripts import ingest_subject
+
+    fps = 200.0
+    n_total = int(20.0 * fps)
+    spike_idx = int(2.0 * fps)  # 1-frame velocity spike at t=2.0s inside a 20s window
+
+    def fake_import(tdir, output, start, frames, *args, **kwargs):
+        output.parent.mkdir(parents=True, exist_ok=True)
+        rp = np.column_stack((3.0 * np.arange(frames) / fps, np.zeros(frames), np.full(frames, 0.9)))
+        jp = np.zeros((frames, 2), dtype=np.float64)
+        # Inject a 3600 deg/s spike at global frame `spike_idx` if inside [start, start + frames).
+        if start <= spike_idx < start + frames:
+            jp[spike_idx - start :, 0] += np.deg2rad(18.0)
+        np.savez(output, fps=fps, root_pos=rp, joint_pos=jp, joint_names=np.array(["knee_angle_r", "knee_angle_l"]))
+        qc = {
+            "pre_projection_qc": {"segment_median_error_deg": [[2.0, 2.0, 2.0], [2.0, 2.0, 2.0]]},
+            "cluster_median_rms_mm_pelvis_r_thigh_shank_foot_l_thigh_shank_foot": [2.0] * 7,
+        }
+        output.with_suffix(".qc.json").write_text(json.dumps(qc), encoding="utf-8")
+        return qc
+
+    def fake_prepare_grf(raw_clip, grf_clip, *, full_contact=True):
+        grf_clip.parent.mkdir(parents=True, exist_ok=True)
+        with np.load(raw_clip) as d:
+            np.savez(grf_clip, **{k: d[k] for k in d.files})
+        return {}
+
+    monkeypatch.setattr(ingest_subject, "import_clip", fake_import)
+    monkeypatch.setattr(ingest_subject, "prepare_grf", fake_prepare_grf)
+
+    raw_p = tmp_path / "retargeted_long" / "FR3" / "held-out" / "00p0s_20p0s" / "FR3_1.npz"
+    grf_p = tmp_path / "calibrated_long" / "FR3" / "held-out" / "00p0s_20p0s" / "FR3_1.npz"
+    res = ingest_subject._process_one_clip({
+        "idx": 0,
+        "out": str(tmp_path),
+        "tdir": str(tmp_path),
+        "trial_name": "FR3_1",
+        "split": "held-out",
+        "tag": "00p0s_20p0s",
+        "sf": 0,
+        "clip_frames": n_total,
+        "raw_clip": str(raw_p),
+        "grf_clip": str(grf_p),
+        "shoe_right": str(tmp_path / "r.json"),
+        "shoe_left": str(tmp_path / "l.json"),
+        "scale_path": str(tmp_path / "scale.json"),
+        "force_retarget": True,
+        "long_mode": True,
+        "min_long_frames": int(8.0 * fps),
+        "max_seg_err_deg": 30.0,
+        "max_foot_rms_mm": 10.0,
+        "max_root_vel_mps": 12.0,
+        "max_joint_vel_dps": 2500.0,
+    })
+    assert res["status"] == "ok"
+    assert "[LongTrim]" in (res["log"] or "")
+    assert res["qc"]["duration_s"] >= 17.0
+    assert res["qc"]["max_dq"] < 1.0
+    assert Path(res["grf_clip"]).is_file()
+    assert not raw_p.exists()  # rejected pre-trim clip cleaned up
+    assert ingest_subject._foot_cluster_rms_mm(Path(res["grf_clip"])) == pytest.approx(2.0)
+
+
+def test_eval_side_mount_includes_pasternak_rim_support():
+    """_eval_side_mount must include two-surface Pasternak rim coupling and match runtime ColumnBed equilibrium."""
+    from dataclasses import replace
+    import json
+    import mujoco
+    import warp as wp
+    from digital_shoe.column_bed import TOP_FREE, ColumnBed
+    from digital_shoe.runtime import FoundationConfig
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+        load_foot_shoe,
+        mounted_anchors,
+    )
+    from scripts.ingest_subject import (
+        DEFAULT_CANONICAL_MOUNTS,
+        _eval_side_mount,
+        _prepare_side_contact_model,
+        _resolve_canonical_mount,
+    )
+
+    if not DEFAULT_CANONICAL_MOUNTS.is_file():
+        pytest.skip("canonical_mounts.json not present")
+    canonical = json.loads(DEFAULT_CANONICAL_MOUNTS.read_text(encoding="utf-8"))
+    mount = _resolve_canonical_mount(canonical["shoes"]["FR3"])
+    shoe_base = load_foot_shoe(mount["right_artifact"], "r")
+    shoe_past = replace(shoe_base, material=replace(shoe_base.material, shear_layer_fraction=0.1, slider_modulus_pa=0.0))
+
+    model = mshuman700.compiled_model(locomotion=True)
+    neutral = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, neutral)
+    foot_id = model.body("calcn_r").id
+    r0 = neutral.xmat[foot_id].reshape(3, 3)
+    p0 = neutral.xpos[foot_id].copy()
+
+    cm_past = _prepare_side_contact_model(model, neutral, shoe_past, "r", mount["right_plantar_mesh"], mount, "right")
+    cm_nopast = {**cm_past, "has_pasternak": False}
+    assert cm_past["has_pasternak"] is True
+    assert cm_nopast["has_pasternak"] is False
+
+    # Build 4 poses: flight (+10 cm), moderate flat, deep flat (~1.2-1.5 kN), and tilted 25 deg pitch.
+    from scipy.spatial.transform import Rotation
+
+    anc_local = mounted_anchors(shoe_past, "r", (0.0, 0.0, 0.0), model=model)
+    r_tilt = Rotation.from_euler("y", 25.0, degrees=True).as_matrix() @ r0
+    anc_world_z = p0[2] + (r0[2, :] @ anc_local.T)
+    z_touch = -float(anc_world_z.min())
+    z_touch_tilt = -float((p0[2] + (r_tilt[2, :] @ anc_local.T)).min())
+    shifts = np.array([z_touch + 0.10, z_touch - 0.008, z_touch - 0.014, z_touch_tilt - 0.010], dtype=np.float64)
+    pf = np.repeat(p0[None, :], len(shifts), axis=0)
+    pf[:, 2] += shifts
+    rf = np.stack([r0, r0, r0, r_tilt], axis=0)
+
+    fz_p, fn_p = _eval_side_mount(cm_past, pf, rf, 0.0, 0.0, 0.0, 0.0, sweeps=64)
+    fz_0, fn_0 = _eval_side_mount(cm_nopast, pf, rf, 0.0, 0.0, 0.0, 0.0, sweeps=64)
+
+    # Flight must be zero force for both.
+    assert fz_p[0] == 0.0 and fz_0[0] == 0.0
+    # At deep midstance, TOP_FREE rim columns carry significant Pasternak reaction force.
+    is_free = cm_past["conn"] == int(TOP_FREE)
+    assert np.any(is_free)
+    assert float(fn_0[2, is_free].sum()) == 0.0
+    assert float(fn_p[2, is_free].sum()) > 20.0
+    assert fz_p[2] > 1.05 * fz_0[2]
+
+    # Equilibrium Fz must match runtime ColumnBed (dt=1000s, slider=0) within < 1.0 N when CUDA is available.
+    wp.init()
+    if wp.is_cuda_available():
+        from types import SimpleNamespace
+        from scipy.spatial.transform import Rotation
+        from digital_shoe.column_bed import TOP_BONDED
+
+        dev = "cuda:0"
+        bed_src = shoe_past.column_bed
+        anc = mounted_anchors(shoe_past, "r", (0.0, 0.0, 0.0), model=model)
+        with np.load(mount["right_plantar_mesh"], allow_pickle=False) as pm:
+            verts, tris = pm["vertices_m"], pm["triangles"]
+        cb = ColumnBed(
+            anc,
+            bed_src.rest_length_m,
+            bed_src.area_m2,
+            bed_src.neighbors,
+            bed_src.spacing_m,
+            np.where(bed_src.top_bonded, TOP_BONDED, TOP_FREE).astype(np.int32),
+            shoe_past.material,
+            FoundationConfig(ground_height_m=0.0, mu=0.8, normal_damping=0.0),
+            np.array([0], dtype=np.int32),
+            wp.zeros(1, dtype=wp.vec3, device=dev),
+            sweeps=64,
+            device=dev,
+            plantar_surface=(verts, tris),
+            plantar_axis_local=tuple(float(v) for v in cm_past["p_axis_base"]),
+        )
+        cb.bed.connection.assign(wp.array(cm_past["conn"].astype(np.int32), device=dev))
+        cb.bed.top_gap.assign(wp.array(cm_past["gap0"].astype(np.float32), device=dev))
+        cb.set_timesteps(1000.0)
+        for pose_i, r_mat in ((2, r0), (3, r_tilt)):
+            quat_xyzw = Rotation.from_matrix(r_mat).as_quat()
+            st = SimpleNamespace(
+                body_q=wp.array(
+                    [wp.transform(wp.vec3(*pf[pose_i].astype(np.float32)), wp.quat(*quat_xyzw.astype(np.float32)))],
+                    dtype=wp.transform,
+                    device=dev,
+                ),
+                body_qd=wp.zeros(1, dtype=wp.spatial_vector, device=dev),
+                body_f=wp.zeros(1, dtype=wp.spatial_vector, device=dev),
+            )
+            cb.reset()
+            cb.apply(st)
+            fz_runtime = float(cb.bed.normal_force.numpy()[0])
+            assert abs(fz_p[pose_i] - fz_runtime) < 1.0, (
+                f"pose {pose_i}: CPU Pasternak {fz_p[pose_i]:.2f} N vs runtime ColumnBed {fz_runtime:.2f} N"
+            )
+
+
+def test_nudge_start_to_mid_flight_avoids_cold_start_stance_and_short_stub():
+    """_nudge_start_to_mid_flight shifts mid-stance and short-stub starts into mid-flight while fixing end frame."""
+    from scripts.ingest_subject import _nudge_start_to_mid_flight
+
+    fps = 200.0
+    ahz = 1000.0
+    dur_s = 3.0
+    point_t = np.arange(int(dur_s * fps), dtype=np.float64) / fps
+    analog_t = np.arange(int(dur_s * ahz), dtype=np.float64) / ahz
+    force_z = np.zeros_like(analog_t)
+    # Periodic steps every 0.36 s: 0.24 s stance (1500 N peak) + 0.12 s flight (0 N).
+    for k in range(8):
+        t0 = 0.10 + k * 0.36
+        t1 = t0 + 0.24
+        m = (analog_t >= t0) & (analog_t <= t1)
+        force_z[m] = 1500.0 * np.sin(np.pi * (analog_t[m] - t0) / 0.24)
+
+    # Case A: starts at t=0.01s inside [0.00, 0.10] s flight (90 ms runway) -> unchanged.
+    sf_a, fr_a = _nudge_start_to_mid_flight(2, 400, point_t, analog_t, force_z, fps)
+    assert (sf_a, fr_a) == (2, 400)
+
+    # Case B: starts mid-stance at t=0.18s (Fz ~ 1300 N) -> shifts into [0.34, 0.46] s flight, end frame fixed.
+    sf0_b, fr0_b = int(0.18 * fps), 400
+    sf_b, fr_b = _nudge_start_to_mid_flight(sf0_b, fr0_b, point_t, analog_t, force_z, fps)
+    assert sf_b > sf0_b
+    assert sf_b + fr_b == sf0_b + fr0_b
+    fz_b = np.interp(point_t[sf_b : sf_b + int(0.05 * fps)], analog_t, force_z)
+    assert float(fz_b[0]) == 0.0
+    assert np.all(fz_b < 20.0)
+
+    # Case C: starts in a 15 ms flight stub at t=0.085s (touchdown at t=0.10s) -> skips stub to [0.34, 0.46] s flight.
+    sf0_c, fr0_c = int(0.085 * fps), 400
+    sf_c, fr_c = _nudge_start_to_mid_flight(sf0_c, fr0_c, point_t, analog_t, force_z, fps)
+    assert sf_c > int(0.34 * fps)
+    assert sf_c + fr_c == sf0_c + fr0_c
+    fz_c = np.interp(point_t[sf_c : sf_c + int(0.05 * fps)], analog_t, force_z)
+    assert float(fz_c[0]) == 0.0
+    assert np.all(fz_c < 20.0)
+
+
+
+

@@ -109,7 +109,8 @@ class MotionCommand(CommandTerm):
         self.muscle = MuscleActivation(m, env.cfg.decimation, env.physics_dt, dev)
         self.geo = MuscleGeometry(m, dev)
         self.heads = TrackingHeads(
-            self.kin, self.motion, self.geo, cfg.lookahead, cfg.stride, passive_joints=self.passive_joints,
+            self.kin, self.motion, self.geo, cfg.lookahead, cfg.stride,
+            passive_joints=self.passive_joints, include_phase=cfg.include_phase,
         )
         # the shared pieces of each step's terms in one compiled call: observations with muscle geometry (if a term
         # observes muscle length, velocity or force), rewards and terminations without (eager, they launch tens of
@@ -136,6 +137,7 @@ class MotionCommand(CommandTerm):
             if len(profiles) == 1:
                 self.env_shoe_id = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
                 self._shoe_bin_mask = None
+                self._shoe_max_bin = None
             else:
                 if cfg.sampling_mode in ("start", "fixed"):
                     env_shoe = self.clip_shoe_id[torch.arange(self.num_envs, device=dev) % len(self.motion.names)]
@@ -146,14 +148,18 @@ class MotionCommand(CommandTerm):
                     )
                 self.env_shoe_id = env_shoe
                 bin_shoe = self.clip_shoe_id[self.motion.bin_clip]
-                self._shoe_bin_mask = (bin_shoe[None, :] == torch.arange(len(profiles), device=dev)[:, None]).float()
+                shoe_match = bin_shoe[None, :] == torch.arange(len(profiles), device=dev)[:, None]
+                self._shoe_bin_mask = shoe_match.float()
                 if not bool((self._shoe_bin_mask.sum(1) > 0).all()):
                     raise ValueError("Every configured shoe profile must have at least one motion clip bin")
+                bin_ids = torch.arange(self.motion.num_bins, device=dev)[None, :]
+                self._shoe_max_bin = torch.where(shoe_match, bin_ids, -1).amax(dim=1)
             self.shoe_contact = ShoeContact(cfg.shoes, env, self.robot, model=m, env_shoe_id=self.env_shoe_id)
         else:
             self.clip_shoe_id = torch.zeros(len(self.motion.names), dtype=torch.long, device=dev)
             self.env_shoe_id = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
             self._shoe_bin_mask = None
+            self._shoe_max_bin = None
             self.shoe_contact = None
         self._mtp_indep_idx: torch.Tensor | None = None
         self._q_mtp_init: torch.Tensor | None = None
@@ -317,8 +323,9 @@ class MotionCommand(CommandTerm):
         cdf_s = (probs.unsqueeze(0) * self._shoe_bin_mask).cumsum(dim=1)
         shoe_ids = self.env_shoe_id if env_ids is None else self.env_shoe_id[env_ids]
         cdf_env = cdf_s[shoe_ids]
-        u = torch.rand(len(shoe_ids), 1, device=self.device) * cdf_env[:, -1:].clamp(min=1e-12)
-        return torch.searchsorted(cdf_env, u, right=True).squeeze(-1).clamp(max=m.num_bins - 1)
+        u = torch.rand(len(shoe_ids), 1, device=self.device).clamp(max=1.0 - 1e-6) * cdf_env[:, -1:].clamp(min=1e-12)
+        bins = torch.searchsorted(cdf_env, u, right=True).squeeze(-1)
+        return torch.minimum(bins, self._shoe_max_bin[shoe_ids])
 
     def sample_frames(self, n: int, env_ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         m = self.motion
@@ -492,6 +499,8 @@ class MotionCommandCfg(MjlabMotionCommandCfg):
     """Reference frames in the goal (MuscleMimic's n_step_lookahead), the current one included."""
     stride: int = 20
     """Control steps between them (MuscleMimic's n_step_stride: 0.2 s at 100 Hz)."""
+    include_phase: bool = True
+    """Populate the trailing normalized clip-phase scalar in ``TrackingHeads.goal`` (False masks it to 0.0, keeping goal_dim fixed)."""
     touch_sensor_name: str = "foot_touch"
     """Scene contact sensor of the four foot bodies against the terrain (net force per body)."""
     shoes: ShoeContactCfg | None = None

@@ -273,7 +273,9 @@ class SuperMimicRunner:
     NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "wm_structured",
                   "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_shoe_material",
                   "wm_contact_residual", "wm_contact_drift", "impedance_action", "impedance_tau_act",
-                  "impedance_zeta", "impedance_tau_cap_frac", "impedance_act_aware")  # fmt: skip
+                  "impedance_zeta", "impedance_omega_n", "impedance_tau_cap_frac", "impedance_act_aware",
+                  "impedance_metabolic_reg", "impedance_metabolic_reg_clip", "impedance_pgd_iters",
+                  "impedance_reg", "impedance_cocontract_scale")  # fmt: skip
 
     def _shoe_id(self, f: torch.Tensor) -> torch.Tensor:
         return self._clip_shoe_id[self.motion.clip_id[f]]
@@ -291,8 +293,10 @@ class SuperMimicRunner:
             self.impedance = ImpedanceMuscleMapper(
                 self.cmd.info.m, self.cmd.kin, self.cmd.geo, self.motion.q, self.uenv.step_dt, dev,
                 ref_qd=self.motion.qd, muscle=self.muscle if c.impedance_act_aware else None,
-                tau_act=c.impedance_tau_act, zeta=c.impedance_zeta, tau_cap_frac=c.impedance_tau_cap_frac,
-                passive_joints=self.cmd.passive_joints,
+                tau_act=c.impedance_tau_act, omega_n=c.impedance_omega_n, zeta=c.impedance_zeta,
+                tau_cap_frac=c.impedance_tau_cap_frac, reg=c.impedance_reg, pgd_iters=c.impedance_pgd_iters,
+                metabolic_reg=c.impedance_metabolic_reg, metabolic_reg_clip=c.impedance_metabolic_reg_clip,
+                cocontract_scale=c.impedance_cocontract_scale, passive_joints=self.cmd.passive_joints,
             )
             action_dim = 3 * self.impedance.nq
         self.imp_state_dim = action_dim if c.impedance_action and c.impedance_tau_act > 0 else 0
@@ -305,8 +309,7 @@ class SuperMimicRunner:
             foot_idx = tuple(names.index(n) for n in ("calcn_r", "calcn_l"))
             foot_kin = (kin, foot_idx, self.cmd.shoe_contact.sole_probes_by_shoe, all_b)
             if c.wm_shoe_prior:
-                use_mat = bool(c.wm_shoe_material or self.cmd.shoe_contact.num_shoes > 1)
-                shoe_prior = self.cmd.shoe_contact.shoe_prior_data(include_material=use_mat)
+                shoe_prior = self.cmd.shoe_contact.shoe_prior_data(include_material=bool(c.wm_shoe_material))
                 if c.wm_contact_drift:
                     contact_dyn = ShoeImpulseDynamics(self.cmd.info.m, str(dev))
         mtp_idx = tuple(self.cmd.info.indep_names.index(n) for n in self.cmd.passive_joints) if self.cmd.passive_joints else ()
@@ -1136,8 +1139,14 @@ class SuperMimicRunner:
         saved.setdefault("impedance_action", False)  # checkpoints before impedance used direct muscle excitation
         saved.setdefault("impedance_tau_act", 0.0)
         saved.setdefault("impedance_zeta", 0.7)
+        saved.setdefault("impedance_omega_n", 15.0)
         saved.setdefault("impedance_tau_cap_frac", 0.35)
         saved.setdefault("impedance_act_aware", False)
+        saved.setdefault("impedance_metabolic_reg", False)
+        saved.setdefault("impedance_metabolic_reg_clip", (0.2, 6.0))
+        saved.setdefault("impedance_pgd_iters", 8)
+        saved.setdefault("impedance_reg", 1e-2)
+        saved.setdefault("impedance_cocontract_scale", 0.0)
         saved.setdefault("wm_shoe_prior", False)
         saved.setdefault("wm_contact_residual", False)
         saved.setdefault("wm_contact_drift", False)

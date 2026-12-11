@@ -30,6 +30,7 @@ import trimesh
 import warp as wp
 
 from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M, TOP_FREE, TOP_PRESSED, _raycast_plantar
+from digital_shoe.runtime import SHEAR_LAYER_FRACTION
 from muscle_supermimic.assets.robots import mshuman700
 from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import MTP_AXIS_OBLIQUITY_DEG, SubjectScale
 from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
@@ -47,28 +48,37 @@ DEFAULT_REAL_FOOT_SCAN = Path(r"D:\Biomotions\newton\FeetFinder\0002-B.obj")
 DEFAULT_HEEL_ARCH_BLEND = 0.30
 DEFAULT_OUT_DIR = ROOT / "data" / "canonical_shoes"
 
+HUMAN_MTP_STIFFNESS_NM_RAD = 15.0
+OUTSOLE_RUBBER_SHEAR_MODULUS_PA = 365_000.0
+OUTSOLE_SHEAR_STIFFNESS_PA_PER_M = 2.0e7
+DIGITAL_SHOE_OUTPUTS = Path(r"D:\Biomotions\digital-shoe\outputs\catalog\tested")
+
 SHOE_SPECS = {
     "FR3": {
-        "right_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/FR3/shoe/digital_shoe_right.json",
-        "left_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/FR3/shoe/digital_shoe.json",
+        "right_src": DIGITAL_SHOE_OUTPUTS / "puma-fast-r-nitro-elite-3/digital_shoe/digital_shoe_right.json",
+        "left_src": DIGITAL_SHOE_OUTPUTS / "puma-fast-r-nitro-elite-3/digital_shoe/digital_shoe.json",
         "mass_kg": 0.173,
-        "mtp_stiffness_nm_rad": 81.7,
-        "measured_bending_stiffness_nm_rad": 6.7,
+        "human_mtp_stiffness_nm_rad": HUMAN_MTP_STIFFNESS_NM_RAD,
+        "shoe_bending_stiffness_nm_rad": 0.0,
+        "mtp_stiffness_nm_rad": HUMAN_MTP_STIFFNESS_NM_RAD,
+        "measured_bending_stiffness_nm_rad": 0.0,
     },
     "Dev3": {
-        "right_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/Dev3/shoe/digital_shoe_right.json",
-        "left_src": ROOT / "logs/f01-contact-scratch/2026-11-24_09-20-49/Dev3/shoe/digital_shoe.json",
+        "right_src": DIGITAL_SHOE_OUTPUTS / "puma-deviate-nitro-elite-3/digital_shoe/digital_shoe_right.json",
+        "left_src": DIGITAL_SHOE_OUTPUTS / "puma-deviate-nitro-elite-3/digital_shoe/digital_shoe.json",
         "mass_kg": 0.204,
-        "mtp_stiffness_nm_rad": 85.3,
-        "measured_bending_stiffness_nm_rad": 10.3,
+        "human_mtp_stiffness_nm_rad": HUMAN_MTP_STIFFNESS_NM_RAD,
+        "shoe_bending_stiffness_nm_rad": 0.0,
+        "mtp_stiffness_nm_rad": HUMAN_MTP_STIFFNESS_NM_RAD,
+        "measured_bending_stiffness_nm_rad": 0.0,
     },
 }
 
 CONTACT_DEFAULTS = {
     "friction": 0.8,
     "normal_damping": 0.0,
-    "bristle_shear_fraction": 0.15,
-    "bristle_damping_time_s": 0.002,
+    "outsole_shear_stiffness_pa_per_m": OUTSOLE_SHEAR_STIFFNESS_PA_PER_M,
+    "bristle_damping_time_s": 0.001,
 }
 
 
@@ -348,6 +358,7 @@ def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Pat
         | ((v4[:, 0] > x4_min + 0.60 * target_len) & (v4[:, 0] < x4_min + 0.76 * target_len))
     ]
     sole_z_ref = float(np.percentile(hb4[:, 2], 3))
+    foot_target_y = float(d.geom_xpos[heel_g, 1])  # -77.4 mm (exact same Y anchor as mounted_anchors)
     if is_instron_last:
         ball4 = v4[(v4[:, 0] > x4_min + 0.60 * target_len) & (v4[:, 0] < x4_min + 0.78 * target_len)]
         heel4 = v4[v4[:, 0] < x4_min + 0.28 * target_len]
@@ -355,10 +366,8 @@ def build_canonical_foot(model: mujoco.MjModel, d: mujoco.MjData, foot_scan: Pat
             0.5 * (float(heel4[:, 1].min()) + float(heel4[:, 1].max()))
             + 0.5 * (float(ball4[:, 1].min()) + float(ball4[:, 1].max()))
         )
-        foot_target_y = 0.5 * (float(d.geom_xpos[heel_g, 1]) + float(mtp_w_r[1]))  # -81.2 mm (centered in heel & ball)
     else:
         foot_y_ctr = float(np.median(v4[v4[:, 0] < x4_min + 0.28 * target_len, 1]))
-        foot_target_y = float(d.geom_xpos[heel_g, 1])  # -77.4 mm (same Y anchor as mounted_anchors)
 
     v_world_r = v4 + np.array([
         float(d.xpos[cal_id, 0]) - x4_min,
@@ -554,6 +563,73 @@ def warp_raycast_plantar(
     }
 
 
+def _measure_raw_outsole_pitch_deg(anc: np.ndarray) -> float:
+    """Heel-to-ball outsole slope (+deg = nose up) in the raw CAD frame using lowest 15% tread."""
+    xh = (anc[:, 0] >= -0.100) & (anc[:, 0] <= -0.050)
+    xb = (anc[:, 0] >= 0.015) & (anc[:, 0] <= 0.055)
+    ph = anc[xh][anc[xh, 2] <= np.percentile(anc[xh, 2], 15)].mean(axis=0)
+    pb = anc[xb][anc[xb, 2] <= np.percentile(anc[xb, 2], 15)].mean(axis=0)
+    return float(np.rad2deg(np.arctan2(pb[2] - ph[2], pb[0] - ph[0])))
+
+
+def _measure_outline_yaw_deg(anc: np.ndarray) -> float:
+    """Longitudinal outline midline yaw (+deg = ball toward +Y) matching build_canonical_foot."""
+    x0, x1 = float(anc[:, 0].min()), float(anc[:, 0].max())
+    L = x1 - x0
+    h = anc[(anc[:, 0] >= x0 + 0.12 * L) & (anc[:, 0] <= x0 + 0.26 * L)]
+    b = anc[(anc[:, 0] >= x0 + 0.60 * L) & (anc[:, 0] <= x0 + 0.76 * L)]
+    hc = np.array([float(np.median(h[:, 0])), 0.5 * (float(h[:, 1].min()) + float(h[:, 1].max()))])
+    bc = np.array([float(np.median(b[:, 0])), 0.5 * (float(b[:, 1].min()) + float(b[:, 1].max()))])
+    return float(np.rad2deg(np.arctan2(bc[1] - hc[1], bc[0] - hc[0])))
+
+
+def _measure_tread_lobe_roll_deg(anc: np.ndarray, bonded: np.ndarray) -> float:
+    """Mean CoreHeel+FlatBall coronal roll (+deg = medial UP / lateral DOWN) via lowest 15% medial/lateral tread lobes."""
+    s_mm = (anc[:, 0] - float(anc[:, 0].min())) * 1e3
+    rolls = []
+    for s0, s1 in ((45.0, 85.0), (155.0, 200.0)):
+        m = (s_mm >= s0) & (s_mm <= s1)
+        yc = float(np.median(anc[m & bonded, 1]))
+        lat = m & (anc[:, 1] < yc - 0.010)
+        med = m & (anc[:, 1] > yc + 0.010)
+        pl = anc[lat][anc[lat, 2] <= np.percentile(anc[lat, 2], 15)]
+        pm = anc[med][anc[med, 2] <= np.percentile(anc[med, 2], 15)]
+        rolls.append(float(np.rad2deg(np.arctan2(pm[:, 2].mean() - pl[:, 2].mean(), pm[:, 1].mean() - pl[:, 1].mean()))))
+    return 0.5 * (rolls[0] + rolls[1])
+
+
+def _apply_physical_pasternak(raw: dict, slf: float = float(SHEAR_LAYER_FRACTION)) -> None:
+    """Restore physical McCullough/ASICS Pasternak shear_layer_fraction and recompute derived coupling."""
+    cm = raw["constitutive_model"]
+    params = cm["parameters"]
+    derived = cm["derived_quantities"]
+    eq_frac = float(params["equilibrium_fraction"])
+    shear = (
+        float(params["equilibrium_shear_modulus_override_pa"])
+        if float(params.get("equilibrium_shear_modulus_override_pa", 0.0)) > 0.0
+        else float(params["instantaneous_shear_modulus_pa"]) * eq_frac
+        + float(params.get("instantaneous_shear_modulus_2_pa", 0.0)) * eq_frac
+    )
+    rest = np.asarray(raw["column_bed"]["rest_length_m"], dtype=np.float64)
+    nbrs = np.asarray(raw["column_bed"]["neighbors"], dtype=np.int32)
+    layer_shear = float(slf) * shear
+    faces = np.argwhere(nbrs > np.arange(len(rest))[:, None])
+    t_i = rest[faces[:, 0]]
+    t_j = rest[nbrs[faces[:, 0], faces[:, 1]]]
+    face_coupling = layer_shear * 2.0 * t_i * t_j / (t_i + t_j)
+
+    params["shear_layer_fraction"] = float(slf)
+    params["pasternak_n_per_m"] = float(layer_shear * rest.mean())
+    derived["shear_layer_fraction"] = float(slf)
+    derived["pasternak_n_per_m_is_fitted"] = False
+    derived["pasternak_n_per_m_min"] = float(face_coupling.min())
+    derived["pasternak_n_per_m_max"] = float(face_coupling.max())
+    derived["pasternak_rule"] = (
+        f"k_ij = {slf:g} * equilibrium_shear_modulus_pa"
+        " * 2 * rest_length_m[i] * rest_length_m[j] / (rest_length_m[i] + rest_length_m[j])"
+    )
+
+
 def export_canonical_shoe_artifacts(
     out_dir: Path,
     shoe_name: str,
@@ -562,10 +638,13 @@ def export_canonical_shoe_artifacts(
     pitch_r: float,
     roll_r: float,
     yaw_r: float,
+    raw_outsole_pitch_deg: float = 0.0,
+    raw_tread_roll_deg: float = 0.0,
 ) -> tuple[Path, Path]:
-    """Bake the rigid canonical CAD alignment into canonical shoe JSONs so runtime mount = (0,0,0,0,0,0)."""
+    """Bake the rigid canonical CAD alignment and physical Pasternak shear into canonical shoe JSONs."""
     out_dir.mkdir(parents=True, exist_ok=True)
     out_paths = []
+    baked_anchors = []
     for side, src_path, pitch, roll, yaw in (
         ("r", art_r, pitch_r, roll_r, yaw_r),
         ("l", art_l, pitch_r, -roll_r, -yaw_r),
@@ -576,16 +655,38 @@ def export_canonical_shoe_artifacts(
         ctr = anc_orig.mean(axis=0)
         anc_rot = (anc_orig - ctr) @ R_m.T + ctr
         anc_rot[:, 2] -= anc_rot[:, 2].min()
-        raw["column_bed"]["anchor_bottom_m"] = np.round(anc_rot, 7).tolist()
+        anc_rounded = np.round(anc_rot, 7)
+        baked_anchors.append(anc_rounded)
+        raw["column_bed"]["anchor_bottom_m"] = anc_rounded.tolist()
+        src_slf = float(raw["constitutive_model"]["parameters"].get("shear_layer_fraction", -1.0))
+        if abs(src_slf - float(SHEAR_LAYER_FRACTION)) > 1e-6:
+            raise ValueError(
+                f"{shoe_name} ({side}): upstream artifact shear_layer_fraction={src_slf} != "
+                f"SHEAR_LAYER_FRACTION={float(SHEAR_LAYER_FRACTION)}; refit at locked slf instead of overriding"
+            )
+        _apply_physical_pasternak(raw, float(SHEAR_LAYER_FRACTION))
+        src_label = str(src_path.relative_to(ROOT)) if src_path.is_relative_to(ROOT) else str(src_path)
         raw["canonical_alignment"] = {
-            "source_artifact": str(src_path.relative_to(ROOT)),
+            "source_artifact": src_label,
+            "raw_outsole_pitch_deg": round(raw_outsole_pitch_deg, 4),
             "baked_pitch_deg": round(pitch, 4),
+            "outsole_pitch_from_flat_deg": round(raw_outsole_pitch_deg + pitch, 4),
+            "raw_tread_roll_deg": round(raw_tread_roll_deg if side == "r" else -raw_tread_roll_deg, 4),
             "baked_roll_deg": round(roll, 4),
             "baked_yaw_deg": round(yaw, 4),
+            "shear_layer_fraction": float(SHEAR_LAYER_FRACTION),
         }
         out_p = out_dir / f"{shoe_name}_{'right' if side == 'r' else 'left'}.json"
         out_p.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
         out_paths.append(out_p)
+    # Verify exact 0.0000 mm L/R Y-mirror symmetry of exported column anchors.
+    ar, al = baked_anchors[0], baked_anchors[1].copy()
+    al[:, 1] *= -1.0
+    ir = np.lexsort((np.round(ar[:, 1], 5), np.round(ar[:, 0], 5)))
+    il = np.lexsort((np.round(al[:, 1], 5), np.round(al[:, 0], 5)))
+    mirror_err_mm = float(np.max(np.abs(ar[ir] - al[il])) * 1e3)
+    if mirror_err_mm > 1e-4:
+        raise RuntimeError(f"{shoe_name}: L/R canonical mirror error {mirror_err_mm:.6f} mm exceeds 1e-4 mm")
     return out_paths[0], out_paths[1]
 
 
@@ -611,6 +712,7 @@ def fit_canonical_shoe(
 
     dev = "cpu"
     pv, pf = fr["patch_w"], fr["patch_f"]
+    y_foot_mid = 0.5 * (float(pv[:, 1].min()) + float(pv[:, 1].max()))
     heel_v_w, heel_f_w, _ = trimesh.intersections.slice_faces_plane(pv, pf, -mtp_n, mtp_w)
     heel_v32 = np.ascontiguousarray(heel_v_w, dtype=np.float32)
     h_mesh_w = wp.Mesh(
@@ -627,10 +729,15 @@ def fit_canonical_shoe(
 
     anc_orig = np.asarray(shoe_r.column_bed.anchor_bottom_m, dtype=np.float64).copy()
     anc_ctr = anc_orig.mean(axis=0)
+    raw_outsole_pitch = _measure_raw_outsole_pitch_deg(anc_orig)
+    # Straighten each shoe's raw CAD outline midline along +X (matching build_canonical_foot)
+    # so raised medial/lateral forefoot sidewalls align symmetrically around the canonical foot.
+    yaw = -_measure_outline_yaw_deg(anc_orig)
+    roll = 0.0
 
     def _eval_heel(pitch: float):
         # Match export_canonical_shoe_artifacts() + zero-warp runtime mounted_anchors() bit-for-bit.
-        R_m = mount_rotation(pitch, 0.0, 0.0)
+        R_m = mount_rotation(pitch, roll, yaw)
         anc_rot = (anc_orig - anc_ctr) @ R_m.T + anc_ctr
         anc_rot[:, 2] -= anc_rot[:, 2].min()
         shoe_rot = replace(shoe_r, column_bed=replace(shoe_r.column_bed, anchor_bottom_m=anc_rot))
@@ -650,10 +757,12 @@ def fit_canonical_shoe(
         if hit.sum() < 120:
             return 1e5
         gap_mm = hg * 1e3
-        xv = bot_w[:, 0]
-        is_heel = hit & bonded & (xv >= -0.100) & (xv <= -0.045)
-        is_ball = hit & bonded & (xv >= 0.020) & (xv <= 0.072)
-        if is_heel.sum() < 20 or is_ball.sum() < 20:
+        xv, yv = bot_w[:, 0], bot_w[:, 1]
+        # Fit pitch on the central weight-bearing flat tread band (excluding raised sidewall cups
+        # and excluding early forefoot rocker upturn ahead of +55 mm).
+        is_heel = hit & bonded & (xv >= -0.095) & (xv <= -0.045) & (np.abs(yv - y_foot_mid) <= 0.026)
+        is_ball = hit & bonded & (xv >= 0.015) & (xv <= 0.055) & (np.abs(yv - y_foot_mid) <= 0.028)
+        if is_heel.sum() < 15 or is_ball.sum() < 15:
             return 1e5
         heel_med = float(np.median(gap_mm[is_heel]))
         ball_med = float(np.median(gap_mm[is_ball]))
@@ -661,9 +770,25 @@ def fit_canonical_shoe(
         return 6.0 * heel_med**2 + 6.0 * ball_med**2 + buried_pen
 
     res = minimize_scalar(_loss, bounds=(-5.0, 8.0), method="bounded")
-    pitch, roll, yaw = float(res.x), 0.0, 0.0
+    pitch = float(res.x)
+    # Level any arbitrary raw CAD scan coronal roll symmetrically via lowest-15% medial/lateral tread lobes.
+    anc_py = (anc_orig - anc_ctr) @ mount_rotation(pitch, 0.0, yaw).T + anc_ctr
+    raw_tread_roll = _measure_tread_lobe_roll_deg(anc_py, bonded)
+    roll = -raw_tread_roll
+    res = minimize_scalar(_loss, bounds=(-5.0, 8.0), method="bounded")
+    pitch = float(res.x)
 
-    canon_r_path, canon_l_path = export_canonical_shoe_artifacts(out_dir, shoe_name, art_r, art_l, pitch, roll, yaw)
+    canon_r_path, canon_l_path = export_canonical_shoe_artifacts(
+        out_dir,
+        shoe_name,
+        art_r,
+        art_l,
+        pitch,
+        roll,
+        yaw,
+        raw_outsole_pitch_deg=raw_outsole_pitch,
+        raw_tread_roll_deg=raw_tread_roll,
+    )
     shoe_cr = load_foot_shoe(canon_r_path, "r")
     shoe_cl = load_foot_shoe(canon_l_path, "l")
 
@@ -693,10 +818,11 @@ def fit_canonical_shoe(
     hit_r = diag_r["conn"] == int(TOP_PRESSED)
     gap_r = diag_r["gap"] * 1e3
     bot_r = diag_r["bot_w"]
+    eff_r = (bot_r[:, 2] + diag_r["gap"]) * 1e3
     ot_r = diag_r["on_toe"]
     mh = hit_r & (~ot_r) & (bot_r[:, 0] >= -0.100) & (bot_r[:, 0] <= -0.045)
     mm = hit_r & (~ot_r) & (bot_r[:, 0] > -0.045) & (bot_r[:, 0] < 0.020)
-    mb = hit_r & (~ot_r) & (bot_r[:, 0] >= 0.020)
+    mb = hit_r & (~ot_r) & (bot_r[:, 0] >= 0.015) & (bot_r[:, 0] <= 0.055)
     mt = hit_r & ot_r
     hz_out = float(np.percentile(bot_r[mh, 2], 15) * 1e3)
     bz_out = float(np.percentile(bot_r[mb, 2], 15) * 1e3)
@@ -705,11 +831,39 @@ def fit_canonical_shoe(
     lr_hit_diff = abs(int(hit_r.sum()) - int(hit_l.sum()))
     lr_gap_diff = abs(float(np.median(gap_r[hit_r])) - float(np.median(diag_l["gap"][hit_l] * 1e3)))
 
+    mat = shoe_cr.material
+    eq_shear_pa = (
+        float(mat.equilibrium_shear_modulus_override_pa)
+        if float(mat.equilibrium_shear_modulus_override_pa) > 0.0
+        else (float(mat.instantaneous_shear_modulus_pa) + float(mat.instantaneous_shear_modulus_2_pa))
+        * float(mat.equilibrium_fraction)
+    )
+    bristle_shear_fraction = round(float(np.clip(OUTSOLE_RUBBER_SHEAR_MODULUS_PA / eq_shear_pa, 0.1, 1.5)), 6)
+    outsole_rubber_shear_pa = round(bristle_shear_fraction * eq_shear_pa, 1)
+
     print(f"\n=== CANONICAL {shoe_name} (ZERO-WARP RUNTIME MOUNT: offset=[0,0,0], rot=[0,0,0]) ===")
-    print(f"  Baked CAD rot: pitch={pitch:+.2f}°, roll={roll:+.2f}°, yaw={yaw:+.2f}° | toe_rest={best_toe:+.2f}° | mass={mass_kg:.3f} kg")
+    print(
+        f"  CAD rot: raw_outsole_pitch={raw_outsole_pitch:+.2f}°, baked_pitch={pitch:+.2f}° "
+        f"(total_outsole={raw_outsole_pitch + pitch:+.2f}°), roll={roll:+.2f}°, yaw={yaw:+.2f}° | "
+        f"toe_rest={best_toe:+.2f}° | mass={mass_kg:.3f} kg | "
+        f"k_rub={OUTSOLE_SHEAR_STIFFNESS_PA_PER_M/1e6:.1f} MPa/m (tb={CONTACT_DEFAULTS['bristle_damping_time_s']*1e3:.2f}ms, fallback bsf={bristle_shear_fraction:.6f})"
+    )
     print(f"  Warp hits = {hit_r.sum()}/{n_cols} (bonded={(hit_r & bonded).sum()}/{bonded.sum()}, on_toe={mt.sum()}) | L/R diff: hits={lr_hit_diff}, med_gap={lr_gap_diff:.4f}mm")
     print(f"  Gaps (mm): heel_q15={np.percentile(gap_r[mh],15):+.2f} (med={np.median(gap_r[mh]):+.2f}) | arch_med={np.median(gap_r[mm]):+.2f} | ball_q15={np.percentile(gap_r[mb],15):+.2f} (med={np.median(gap_r[mb]):+.2f}) | toe_q20={np.percentile(gap_r[mt],20):+.2f} (med={np.median(gap_r[mt]):+.2f})")
     print(f"  Min gap = {gap_r[hit_r].min():+.2f}mm | <-5mm={(gap_r[hit_r]<-5).sum()} | <-10mm={(gap_r[hit_r]<-10).sum()} | drop={(bz_out-hz_out):+.2f}mm")
+    for rlbl, cond in (
+        ("Heel(<-30)", hit_r & (bot_r[:, 0] < -0.030)),
+        ("CoreHeel(-85..-45)", hit_r & (bot_r[:, 0] >= -0.085) & (bot_r[:, 0] <= -0.045)),
+        ("Mid(-30..40)", hit_r & (bot_r[:, 0] >= -0.030) & (bot_r[:, 0] < 0.040)),
+        ("FlatBall(15..55)", hit_r & (bot_r[:, 0] >= 0.015) & (bot_r[:, 0] <= 0.055)),
+        ("Ball(40..95)", hit_r & (bot_r[:, 0] >= 0.040) & (bot_r[:, 0] <= 0.095)),
+        ("Toe(>95)", hit_r & (bot_r[:, 0] > 0.095)),
+    ):
+        if cond.any():
+            print(
+                f"    {rlbl:18s} (n={cond.sum():3d}): bot_z={np.median(bot_r[cond,2])*1e3:+6.2f}mm, "
+                f"rl={np.median(rl[cond])*1e3:5.2f}mm, gap={np.median(gap_r[cond]):+5.2f}mm, eff_z={np.median(eff_r[cond]):+6.2f}mm"
+            )
 
     return {
         "shoe_name": shoe_name,
@@ -728,8 +882,17 @@ def fit_canonical_shoe(
         "right_toe_rest_deg": round(best_toe, 2),
         "left_toe_rest_deg": round(best_toe, 2),
         **CONTACT_DEFAULTS,
+        "bristle_shear_fraction": bristle_shear_fraction,
+        "outsole_rubber_shear_modulus_pa": outsole_rubber_shear_pa,
         "physical_drop_mm": round(bz_out - hz_out, 2),
-        "baked_cad_fit": {"pitch_deg": round(pitch, 3), "roll_deg": round(roll, 3), "yaw_deg": round(yaw, 3)},
+        "baked_cad_fit": {
+            "raw_outsole_pitch_deg": round(raw_outsole_pitch, 3),
+            "pitch_deg": round(pitch, 3),
+            "outsole_pitch_from_flat_deg": round(raw_outsole_pitch + pitch, 3),
+            "raw_tread_roll_deg": round(raw_tread_roll, 3),
+            "roll_deg": round(roll, 3),
+            "yaw_deg": round(yaw, 3),
+        },
         "diag_r": diag_r,
         "diag_l": diag_l,
     }
@@ -802,7 +965,7 @@ def render_inspection(foot: dict, fits: list[dict], fig_out: Path) -> None:
         is_toe_h = (hull - mtp_w) @ mtp_n > 0
         hull_posed[is_toe_h] = mtp_w + (hull[is_toe_h] - mtp_w) @ R_toe.T
 
-        y_mid = float(np.median(pv[:, 1]))
+        y_mid = 0.5 * (float(pv[:, 1].min()) + float(pv[:, 1].max()))
         ax = axes[row, 0]
         ms_h = np.abs(hull_posed[:, 1] - y_mid) < 0.025
         ax.scatter(hull_posed[ms_h, 0]*1e3, hull_posed[ms_h, 2]*1e3, s=2, c="#cbd5e1", alpha=0.45, label="Foot hull (posed)")
@@ -908,14 +1071,20 @@ def main() -> None:
                 "left_mass_kg": f["left_mass_kg"],
                 "right_toe_rest_deg": f["right_toe_rest_deg"],
                 "left_toe_rest_deg": f["left_toe_rest_deg"],
+                "human_mtp_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["human_mtp_stiffness_nm_rad"],
+                "right_shoe_bending_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["shoe_bending_stiffness_nm_rad"],
+                "left_shoe_bending_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["shoe_bending_stiffness_nm_rad"],
                 "right_mtp_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["mtp_stiffness_nm_rad"],
                 "left_mtp_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["mtp_stiffness_nm_rad"],
                 "measured_bending_stiffness_nm_rad": SHOE_SPECS[f["shoe_name"]]["measured_bending_stiffness_nm_rad"],
                 "friction": f["friction"],
                 "normal_damping": f["normal_damping"],
+                "outsole_shear_stiffness_pa_per_m": f["outsole_shear_stiffness_pa_per_m"],
                 "bristle_shear_fraction": f["bristle_shear_fraction"],
+                "outsole_rubber_shear_modulus_pa": f["outsole_rubber_shear_modulus_pa"],
                 "bristle_damping_time_s": f["bristle_damping_time_s"],
                 "physical_drop_mm": f["physical_drop_mm"],
+                "shear_layer_fraction": float(SHEAR_LAYER_FRACTION),
                 "baked_cad_fit": f["baked_cad_fit"],
             }
             for f in fits

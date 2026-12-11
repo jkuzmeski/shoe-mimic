@@ -30,8 +30,15 @@ from scipy.optimize import minimize
 from muscle_supermimic.assets.robots import mshuman700
 from muscle_supermimic.assets.robots.model_info import ModelInfo
 from muscle_supermimic.tasks.tracking.scripts.import_visual3d import (
+    FOOT,
+    PELVIS,
+    SIDES,
+    _cluster_motion_robust,
+    estimate_static_pelvis_tilt_roll_deg,
+    estimate_static_shod_ground_offset_m,
     estimate_subject_scale,
     import_clip,
+    lab_rotation,
     read_table,
 )
 from scripts.prepare_grf_reference import prepare as prepare_grf
@@ -302,7 +309,11 @@ def export_visual3d_trials(
         required_files: list[Path] = []
         for tr, tdir in todo:
             tdir_s = str(tdir.resolve()) + "\\"
-            required_files.extend(tdir / rel for rel in REQUIRED_EXPORTS)
+            for rel in REQUIRED_EXPORTS:
+                req_path = tdir / rel
+                if force and req_path.is_file():
+                    req_path.unlink()
+                required_files.append(req_path)
             # Dynamic trial exports
             lines.extend([
                 "Select_Active_File",
@@ -504,8 +515,9 @@ def _foot_cluster_rms_mm(clip_path: Path) -> float:
     candidates = [clip_path.with_suffix(".qc.json")]
     parts = list(clip_path.parts)
     for idx in range(len(parts) - 1, -1, -1):
-        if parts[idx] == "calibrated":
-            alt = Path(*parts[:idx], "retargeted", *parts[idx + 1 :]).with_suffix(".qc.json")
+        if parts[idx] in ("calibrated", "calibrated_long"):
+            ret_dir = "retargeted_long" if parts[idx] == "calibrated_long" else "retargeted"
+            alt = Path(*parts[:idx], ret_dir, *parts[idx + 1 :]).with_suffix(".qc.json")
             candidates.append(alt)
             break
     for qc_path in candidates:
@@ -701,6 +713,127 @@ def _compute_live_plantar_gaps(
     return np.where(c_out.numpy() == int(TOP_PRESSED), g_out.numpy(), np.nan).astype(np.float64)
 
 
+_PASTERNAK_CPU_KERNEL = None
+
+
+def _get_pasternak_cpu_kernel():
+    """Lazily compile the exact CPU two-surface Pasternak + Hyperfoam solver matching ColumnBed."""
+    global _PASTERNAK_CPU_KERNEL
+    if _PASTERNAK_CPU_KERNEL is not None:
+        return _PASTERNAK_CPU_KERNEL
+    import warp as wp
+    from digital_shoe.column_bed import _column_forces
+    from digital_shoe.contact import column_balance_pressures, pasternak_coupling
+    from digital_shoe.runtime import FoundationParams, _hyperfoam_pressure, material_shear_modulus
+
+    # `from __future__ import annotations` stringifies annotations; expose types in module globals for Warp's eval_str.
+    globals().update(wp=wp, FoundationParams=FoundationParams)
+
+    @wp.kernel
+    def _solve_pasternak_bed_cpu(
+        n_cols: int,
+        rest_len: wp.array[wp.float32],
+        area: wp.array[wp.float32],
+        neighbors: wp.array2d[wp.int32],
+        order: wp.array[wp.int32],
+        color_split: int,
+        connection: wp.array[wp.int32],
+        top_gap: wp.array[wp.float32],
+        clearance: wp.array2d[wp.float32],
+        w_up: wp.array[wp.float32],
+        tilted: int,
+        params: wp.array[FoundationParams],
+        sweeps: int,
+        max_strain: float,
+        top_buf: wp.array2d[wp.float32],
+        bot_buf: wp.array2d[wp.float32],
+        sup_buf: wp.array2d[wp.int32],
+        out_fz: wp.array[wp.float32],
+        out_fn: wp.array2d[wp.float32],
+    ):
+        f = wp.tid()
+        p = params[0]
+        shear = p.shear_fraction * material_shear_modulus(p)
+        any_landed = int(0)
+        for c in range(n_cols):
+            top_buf[f, c] = 0.0
+            bot_buf[f, c] = 0.0
+            sup_buf[f, c] = 0
+            out_fn[f, c] = 0.0
+            if clearance[f, c] <= 0.0:
+                any_landed = 1
+        if any_landed == 0:
+            out_fz[f] = 0.0
+            return
+
+        for _sweep in range(sweeps):
+            changed = int(0)
+            for half in range(2):
+                start = 0 if half == 0 else color_split
+                end = color_split if half == 0 else n_cols
+                for slot in range(start, end):
+                    col = order[slot]
+                    thickness = rest_len[col]
+                    top = top_buf[f, col]
+                    bot = bot_buf[f, col]
+                    k_sum = float(0.0)
+                    t_pull = float(0.0)
+                    b_pull = float(0.0)
+                    for side_i in range(4):
+                        j = neighbors[col, side_i]
+                        if j >= 0:
+                            k = pasternak_coupling(thickness, rest_len[j], shear)
+                            k_sum += k
+                            t_pull += k * (top - top_buf[f, j])
+                            b_pull += k * (bot - bot_buf[f, j])
+                    clr_c = clearance[f, col]
+                    if tilted != 0:
+                        clr_c = wp.max(clr_c, -top_gap[col] - max_strain * thickness)
+                    comp = top - bot
+                    peq = _hyperfoam_pressure(comp / thickness, p)
+                    peq_a = _hyperfoam_pressure((comp + 1.0e-3 * thickness) / thickness, p)
+                    t_new, b_new, state = column_balance_pressures(
+                        top, bot, connection[col], -top_gap[col], clr_c,
+                        max_strain * thickness, k_sum, t_pull, b_pull, thickness,
+                        0.0, 0.0, area[col], peq, peq_a, 1.0,
+                    )
+                    if wp.abs(t_new - top) > 1.0e-6 * thickness or wp.abs(b_new - bot) > 1.0e-6 * thickness:
+                        changed = 1
+                    top_buf[f, col] = t_new
+                    bot_buf[f, col] = b_new
+                    sup_buf[f, col] = state
+            if changed == 0:
+                break
+
+        fz_sum = float(0.0)
+        scale_t = w_up[f] if tilted != 0 else 1.0
+        for col in range(n_cols):
+            thickness = rest_len[col]
+            top = top_buf[f, col]
+            bot = bot_buf[f, col]
+            support = sup_buf[f, col]
+            comp = wp.max(top - bot, 0.0)
+            peq = _hyperfoam_pressure(comp / thickness, p)
+            on_top = float(0.0)
+            on_bot = float(0.0)
+            for side_i in range(4):
+                j = neighbors[col, side_i]
+                if j >= 0:
+                    k = pasternak_coupling(thickness, rest_len[j], shear)
+                    on_top += k * (top - top_buf[f, j])
+                    on_bot += k * (bot - bot_buf[f, j])
+            axial = wp.max(area[col] * peq, 0.0)
+            _, reaction = _column_forces(axial, on_top, on_bot, comp, 0.0, 0.0, support)
+            if tilted != 0:
+                reaction = wp.max(reaction * scale_t, 0.0)
+            out_fn[f, col] = reaction
+            fz_sum += reaction
+        out_fz[f] = fz_sum
+
+    _PASTERNAK_CPU_KERNEL = _solve_pasternak_bed_cpu
+    return _PASTERNAK_CPU_KERNEL
+
+
 def _prepare_side_contact_model(
     model,
     neutral,
@@ -710,24 +843,17 @@ def _prepare_side_contact_model(
     base_mount: dict,
     prefix: str,
 ) -> dict:
-    """Precompute foot-local anchors, signed plantar gaps (<=15 mm), and Ogden constants matching ColumnBed."""
-    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import mount_rotation
+    """Precompute foot-local anchors, signed plantar gaps (<=15 mm), and two-surface Pasternak/Ogden constants matching ColumnBed."""
+    import warp as wp
+    from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M, TOP_BONDED, TOP_FREE, TOP_PRESSED, column_colors
+    from digital_shoe.runtime import FoundationConfig, FoundationParams, set_material_block
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import mount_rotation, mounted_anchors
 
     bed = shoe.column_bed
     mat = shoe.material
     foot_id = model.body(f"calcn_{side}").id
-    heel_id = model.geom(f"calcn_skin_1_{side}").id
-    toe_id = model.geom(f"toes_skin_2_{side}").id
-    bonded = bed.anchor_bottom_m[bed.top_bonded]
-    heel_rows = bonded[:, 0] <= np.quantile(bonded[:, 0], 0.25)
-    insole_z = float(np.median(bonded[heel_rows, 2] + bed.rest_length_m[bed.top_bonded][heel_rows]))
-    x0 = (neutral.geom_xpos[heel_id, 0] + neutral.geom_xpos[toe_id, 0] - bonded[:, 0].min() - bonded[:, 0].max()) / 2.0
-    y0 = neutral.geom_xpos[heel_id, 1] - float(np.median(bonded[heel_rows, 1]))
-    heel_depth = model.geom_size[heel_id, 0] + model.geom_size[heel_id, 1] * abs(neutral.geom_xmat[heel_id, 8])
-    z0 = neutral.geom_xpos[heel_id, 2] - heel_depth - insole_z
-    trans0 = np.array([x0, y0, z0]) - neutral.xpos[foot_id]
-    base_pts = bed.anchor_bottom_m + trans0
     foot_r0 = neutral.xmat[foot_id].reshape(3, 3)
+    base_pts = mounted_anchors(shoe, side, (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, model=model) @ foot_r0.T
 
     rest = np.asarray(bed.rest_length_m, dtype=np.float64)
     area = np.broadcast_to(np.asarray(bed.area_m2, dtype=np.float64), rest.shape).copy()
@@ -751,15 +877,14 @@ def _prepare_side_contact_model(
                     float(base_mount.get(f"{prefix}_yaw_deg", 0.0)),
                     float(base_mount.get(f"{prefix}_toe_rest_deg", 0.0)),
                 )
-            # Match ColumnBed's PLANTAR_RAY_MAX_GAP_M (0.015 m) and signed top_bound = -top_gap.
-            active = np.isfinite(ng) & (ng >= -0.02) & (ng <= 0.015)
-            gap0 = np.where(active, ng, 0.0)
-            area = np.where(active, area, 0.0)
+            # Match ColumnBed's PLANTAR_RAY_MAX_GAP_M (0.015 m) while retaining TOP_FREE rim columns for Pasternak coupling.
+            pressed = np.isfinite(ng) & (ng <= float(PLANTAR_RAY_MAX_GAP_M))
+            conn = np.where(pressed, int(TOP_PRESSED), int(TOP_FREE)).astype(np.int32)
+            gap0 = np.where(pressed, ng, 0.0)
             tilted = True
     else:
-        area = np.where(bed.top_bonded, area, 0.0)
+        conn = np.where(bed.top_bonded, int(TOP_BONDED), int(TOP_FREE)).astype(np.int32)
 
-    keep = area > 0.0
     g_eq = (
         float(mat.equilibrium_shear_modulus_override_pa)
         if mat.equilibrium_shear_modulus_override_pa > 0.0
@@ -772,12 +897,40 @@ def _prepare_side_contact_model(
         float(base_mount.get(f"{prefix}_roll_deg", 0.0)),
         float(base_mount.get(f"{prefix}_yaw_deg", 0.0)),
     )
+
+    fcfg = FoundationConfig(ground_height_m=0.0, mu=0.8, normal_damping=0.0)
+    params = FoundationParams()
+    set_material_block(params, mat)
+    params.inv_h2 = 1.0 / float(bed.spacing_m) ** 2
+    params.stretch_floor = fcfg.stretch_floor
+    params.normal_damping = 0.0
+    params.mu = 0.8
+    has_pasternak = bool(float(params.shear_fraction) > 0.0 and hasattr(bed, "neighbors") and len(bed.neighbors) == len(rest))
+    wp_cache: dict = {}
+    if has_pasternak:
+        wp.init()
+        dev = "cpu"
+        color = column_colors(bed.neighbors)
+        order = np.argsort(color, kind="stable").astype(np.int32)
+        wp_cache = {
+            "color_split": int(np.count_nonzero(color == 0)),
+            "wp_rest": wp.array(rest.astype(np.float32), device=dev),
+            "wp_area": wp.array(area.astype(np.float32), device=dev),
+            "wp_neighbors": wp.array(np.asarray(bed.neighbors, dtype=np.int32), device=dev),
+            "wp_order": wp.array(order, device=dev),
+            "wp_conn": wp.array(conn, device=dev),
+            "wp_gap": wp.array(gap0.astype(np.float32), device=dev),
+            "wp_params": wp.array([params], dtype=FoundationParams, device=dev),
+            "max_strain": 0.95,
+        }
+
     return {
-        "base_pts": base_pts[keep],
+        "base_pts": base_pts,
         "foot_r0": foot_r0,
-        "rest": rest[keep],
-        "area": area[keep],
-        "gap0": gap0[keep],
+        "rest": rest,
+        "area": area,
+        "gap0": gap0,
+        "conn": conn,
         "p_axis_base": p_axis_base,
         "tilted": tilted,
         "r_base": r_base,
@@ -787,6 +940,8 @@ def _prepare_side_contact_model(
         "alpha2": float(mat.hyperfoam_exponent_2),
         "beta": nu / om2nu,
         "om2nu": om2nu,
+        "has_pasternak": has_pasternak,
+        "wp_cache": wp_cache,
     }
 
 
@@ -800,29 +955,78 @@ def _eval_side_mount(
     pitch: float,
     roll: float = 0.0,
     yaw: float = 0.0,
+    *,
+    sweeps: int = 48,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized equilibrium vertical force [N] for one foot mount matching ColumnBed."""
+    """Equilibrium vertical force [N] for one foot mount matching runtime ColumnBed (with two-surface Pasternak shear)."""
+    from digital_shoe.column_bed import TOP_FREE
     from muscle_supermimic.tasks.tracking.mdp.shoe_contact import mount_rotation
 
     rot = mount_rotation(pitch_deg=pitch, roll_deg=roll, yaw_deg=yaw)
     foot_r0 = cm["foot_r0"]
     anc = (cm["base_pts"] @ rot.T + np.array([dx, dy, dz])) @ foot_r0
+    n_frames = len(pf)
+    if n_frames == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros((0, len(anc)), dtype=np.float64)
+
     if cm["tilted"]:
         r_delta = rot @ cm["r_base"].T
         p_axis = ((cm["p_axis_base"] @ foot_r0.T) @ r_delta.T) @ foot_r0
         p_axis = p_axis / max(float(np.linalg.norm(p_axis)), 1e-12)
         up_z = (rf @ p_axis)[:, 2]
+        can_land = up_z > 0.10
         t_up = np.clip((up_z - 0.10) / 0.35, 0.0, 1.0)
-        w_up = np.where(up_z > 0.10, t_up * t_up * (3.0 - 2.0 * t_up), 0.0)
-        inv_cos = np.where(up_z > 0.10, 1.0 / np.maximum(up_z, 0.45), 0.0)
-        scale_t = w_up * inv_cos
+        w_up = np.where(can_land, t_up * t_up * (3.0 - 2.0 * t_up), 0.0)
     else:
-        inv_cos = np.ones(len(pf), dtype=np.float64)
-        scale_t = np.ones(len(pf), dtype=np.float64)
+        can_land = np.ones(n_frames, dtype=bool)
+        w_up = np.ones(n_frames, dtype=np.float64)
 
     zc = pf[:, 2:3] + rf[:, 2, :] @ anc.T
-    pen = (-zc) * inv_cos[:, None] - cm["gap0"][None, :]
-    active_m = pen > 0.0
+    if cm.get("has_pasternak"):
+        import warp as wp
+
+        kernel = _get_pasternak_cpu_kernel()
+        wc = cm["wp_cache"]
+        n_cols = len(anc)
+        dev = "cpu"
+        clr = np.where(can_land[:, None], zc, 1.0e10).astype(np.float32) if cm["tilted"] else zc.astype(np.float32)
+        top_buf = wp.empty((n_frames, n_cols), dtype=wp.float32, device=dev)
+        bot_buf = wp.empty((n_frames, n_cols), dtype=wp.float32, device=dev)
+        sup_buf = wp.empty((n_frames, n_cols), dtype=wp.int32, device=dev)
+        out_fz = wp.empty(n_frames, dtype=wp.float32, device=dev)
+        out_fn = wp.empty((n_frames, n_cols), dtype=wp.float32, device=dev)
+        wp.launch(
+            kernel,
+            dim=n_frames,
+            inputs=[
+                n_cols,
+                wc["wp_rest"],
+                wc["wp_area"],
+                wc["wp_neighbors"],
+                wc["wp_order"],
+                wc["color_split"],
+                wc["wp_conn"],
+                wc["wp_gap"],
+                wp.array(clr, device=dev),
+                wp.array(w_up.astype(np.float32), device=dev),
+                int(cm["tilted"]),
+                wc["wp_params"],
+                int(sweeps),
+                float(wc["max_strain"]),
+                top_buf,
+                bot_buf,
+                sup_buf,
+                out_fz,
+                out_fn,
+            ],
+            device=dev,
+        )
+        return out_fz.numpy().astype(np.float64), out_fn.numpy().astype(np.float64)
+
+    pen = (-zc) - cm["gap0"][None, :]
+    conn = cm.get("conn")
+    active_col = np.ones(len(anc), dtype=bool) if conn is None else (conn != int(TOP_FREE))
+    active_m = (pen > 0.0) & active_col[None, :]
     fn = np.zeros_like(pen)
     if np.any(active_m):
         s_floor = 0.08
@@ -836,7 +1040,7 @@ def _eval_side_mount(
         if np.any(over):
             p = np.where(over, p + 2.0e7 * (strain - (1.0 - s_floor)), p)
         ar_b = np.broadcast_to(cm["area"][None, :], pen.shape)[active_m]
-        sc_b = np.broadcast_to(scale_t[:, None], pen.shape)[active_m]
+        sc_b = np.broadcast_to(w_up[:, None], pen.shape)[active_m]
         fn[active_m] = p * ar_b * sc_b
     return fn.sum(axis=1), fn
 
@@ -1296,7 +1500,11 @@ def _resolve_canonical_mount(canonical_shoe: dict) -> dict:
             "right_mass_kg", "left_mass_kg",
             "right_toe_rest_deg", "left_toe_rest_deg",
             "right_mtp_stiffness_nm_rad", "left_mtp_stiffness_nm_rad",
+            "human_mtp_stiffness_nm_rad",
+            "right_shoe_bending_stiffness_nm_rad", "left_shoe_bending_stiffness_nm_rad",
+            "measured_bending_stiffness_nm_rad",
             "friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s",
+            "outsole_shear_stiffness_pa_per_m",
         ):
             mount[k] = v
     return mount
@@ -1379,12 +1587,21 @@ def align_canonical_shoe_motion(
                 side_fit_data.append((prefix, cm, pf[fm], rf[fm], ref_fz[fm]))
 
         if side_fit_data:
+            # Subsample evenly to <= 300 midstance frames per side during 1D search (fast with Pasternak sweeps).
+            opt_fit_data = []
+            for prefix, cm, p, r, fz_ref in side_fit_data:
+                if len(p) > 300:
+                    idx = np.linspace(0, len(p) - 1, 300, dtype=int)
+                    opt_fit_data.append((prefix, cm, p[idx], r[idx], fz_ref[idx]))
+                else:
+                    opt_fit_data.append((prefix, cm, p, r, fz_ref))
+
             def _obj_joint(dz_m: float) -> float:
                 errs = []
-                for _, cm, p, r, fz_ref in side_fit_data:
+                for _, cm, p, r, fz_ref in opt_fit_data:
                     ps = p.copy()
                     ps[:, 2] += dz_m
-                    fzp, _ = _eval_side_mount(cm, ps, r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                    fzp, _ = _eval_side_mount(cm, ps, r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, sweeps=32)
                     errs.append((fzp - fz_ref) ** 2)
                 return float(np.sqrt(np.mean(np.concatenate(errs))))
 
@@ -1406,6 +1623,8 @@ def align_canonical_shoe_motion(
 
     root_z_shift_m = float(np.mean(list(trial_shifts.values()))) if trial_shifts else 0.0
     fit_clips = used_fit_clips
+    from digital_shoe.column_bed import TOP_PRESSED
+
     metrics = {}
     for prefix, cm in side_models:
         if not all_ref[prefix]:
@@ -1413,7 +1632,9 @@ def align_canonical_shoe_motion(
         fz_before = np.concatenate(all_before[prefix])
         fz_after = np.concatenate(all_after[prefix])
         fz_ref = np.concatenate(all_ref[prefix])
-        gap_mm = cm["gap0"] * 1e3
+        conn = cm.get("conn")
+        pressed = (conn == int(TOP_PRESSED)) if conn is not None else np.ones(len(cm["gap0"]), dtype=bool)
+        gap_mm = (cm["gap0"][pressed] if np.any(pressed) else cm["gap0"]) * 1e3
         metrics[prefix] = {
             "fz_rmse_before_n": round(float(np.sqrt(np.mean((fz_before - fz_ref) ** 2))), 2),
             "fz_rmse_after_n": round(float(np.sqrt(np.mean((fz_after - fz_ref) ** 2))), 2),
@@ -1519,6 +1740,299 @@ def _prescribed_replay_clip_qc(
     return results
 
 
+def _dilate_bad_mask(clean_mask: np.ndarray, pad: int) -> np.ndarray:
+    """Erode a boolean clean mask by ``pad`` frames around every False (bad) frame and at recording edges."""
+    mask = np.asarray(clean_mask, dtype=bool).copy()
+    n = len(mask)
+    if n == 0 or pad <= 0:
+        return mask
+    bad_idx = np.flatnonzero(~mask)
+    if len(bad_idx):
+        for run in np.split(bad_idx, np.flatnonzero(np.diff(bad_idx) > 1) + 1):
+            lo = max(0, int(run[0]) - pad)
+            hi = min(n, int(run[-1]) + pad + 1)
+            mask[lo:hi] = False
+    if n > 2 * pad:
+        mask[:pad] = False
+        mask[-pad:] = False
+    return mask
+
+
+def _longest_true_interval(mask: np.ndarray) -> tuple[int, int] | None:
+    """Return ``(start, stop)`` of the longest contiguous True run in ``mask``, or None."""
+    if not np.any(mask):
+        return None
+    edges = np.flatnonzero(np.diff(np.r_[False, mask, False].astype(np.int8)))
+    starts, stops = edges[0::2], edges[1::2]
+    best = int(np.argmax(stops - starts))
+    return int(starts[best]), int(stops[best])
+
+
+def select_long_clip_spans(
+    clean_mask: np.ndarray,
+    fps: float,
+    *,
+    train_s: float = 40.0,
+    eval_s: float = 20.0,
+    min_train_s: float = 15.0,
+    min_eval_s: float = 8.0,
+    split_gap_s: float = 0.5,
+    pad_s: float = 0.25,
+) -> list[dict]:
+    """Select one long train span and one non-overlapping held-out eval span from a per-frame clean mask."""
+    if fps <= 0 or train_s <= 0 or eval_s <= 0:
+        raise ValueError("fps, train_s, and eval_s must be positive")
+    pad = max(1, int(round(pad_s * fps))) if pad_s > 0 else 0
+    mask = _dilate_bad_mask(clean_mask, pad)
+    if not np.any(mask):
+        return []
+
+    train_f = int(round(train_s * fps))
+    eval_f = int(round(eval_s * fps))
+    min_train_f = min(train_f, max(2, int(round(min_train_s * fps))))
+    min_eval_f = min(eval_f, max(2, int(round(min_eval_s * fps))))
+    gap_f = max(0, int(round(split_gap_s * fps)))
+
+    edges = np.flatnonzero(np.diff(np.r_[False, mask, False].astype(np.int8)))
+    intervals = [
+        (int(a), int(b))
+        for a, b in zip(edges[0::2], edges[1::2], strict=True)
+        if int(b - a) >= min_eval_f
+    ]
+    if not intervals:
+        return []
+    intervals.sort(key=lambda iv: (-(iv[1] - iv[0]), iv[0]))
+
+    def _split_one(a: int, b: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        avail = (b - a) - gap_f
+        if avail >= train_f + eval_f:
+            t_len, e_len = train_f, eval_f
+        else:
+            e_target = int(round(avail * eval_s / (train_s + eval_s)))
+            e_len = max(min_eval_f, min(eval_f, avail - min_train_f, e_target))
+            t_len = min(train_f, avail - e_len)
+        return (a, a + t_len), (a + t_len + gap_f, a + t_len + gap_f + e_len)
+
+    a0, b0 = intervals[0]
+    len0 = b0 - a0
+    can_split_0 = len0 >= (min_train_f + min_eval_f + gap_f)
+    split_0_cov = min(len0 - gap_f, train_f + eval_f) if can_split_0 else -1
+
+    # Only prefer pairing a second interval over splitting iv0 when iv1 reaches long-eval length
+    # (>= 12 s when eval_s >= 12 s, matching analyze_metabolics' 3 s long-clip startup-trim tier).
+    pair_eval_floor = min(eval_f, max(min_eval_f, int(round(12.0 * fps))))
+    can_pair = (
+        len(intervals) >= 2
+        and len0 >= min_train_f
+        and (intervals[1][1] - intervals[1][0]) >= (pair_eval_floor if can_split_0 else min_eval_f)
+    )
+    pair_cov = (
+        min(len0, train_f) + min(intervals[1][1] - intervals[1][0], eval_f)
+        if can_pair
+        else -1
+    )
+
+    chosen: list[tuple[str, int, int]] = []
+    if pair_cov > split_0_cov and can_pair:
+        t_len = min(len0, train_f)
+        a1, b1 = intervals[1]
+        e_len = min(b1 - a1, eval_f)
+        chosen.append(("train", a0, a0 + t_len))
+        chosen.append(("held-out", a1, a1 + e_len))
+    elif can_split_0:
+        (ta, tb), (ea, eb) = _split_one(a0, b0)
+        chosen.append(("train", ta, tb))
+        chosen.append(("held-out", ea, eb))
+    elif len0 >= 2 * min_eval_f + gap_f:
+        half = (len0 - gap_f) // 2
+        chosen.append(("train", a0, a0 + half))
+        chosen.append(("held-out", a0 + half + gap_f, a0 + 2 * half + gap_f))
+    elif len0 >= min_train_f:
+        chosen.append(("train", a0, a0 + min(len0, train_f)))
+    else:
+        chosen.append(("held-out", a0, a0 + min(len0, eval_f)))
+
+    return [
+        {
+            "split": split,
+            "start_frame": sf,
+            "frames": ef - sf,
+            "start_s": round(sf / fps, 3),
+            "duration_s": round((ef - sf) / fps, 3),
+        }
+        for split, sf, ef in chosen
+    ]
+
+
+def _nudge_start_to_mid_flight(
+    start_frame: int,
+    frames: int,
+    point_t: np.ndarray,
+    analog_t: np.ndarray,
+    force_z: np.ndarray,
+    fps: float,
+    *,
+    max_shift_s: float = 0.40,
+    min_flight_s: float = 0.035,
+    min_runway_s: float = 0.045,
+    flight_thresh_n: float = 20.0,
+) -> tuple[int, int]:
+    """Advance ``start_frame`` (keeping end frame fixed) so the clip starts in mid-flight (Fz ~ 0) before touchdown."""
+    max_shift_f = min(frames // 4, int(round(max_shift_s * fps)))
+    runway_f = max(2, int(round(min_runway_s * fps)))
+    if max_shift_f < runway_f + 2 or start_frame + max_shift_f > len(point_t):
+        return start_frame, frames
+
+    fz_win = np.interp(point_t[start_frame : start_frame + max_shift_f], analog_t, force_z)
+    if np.all(fz_win[:runway_f] < flight_thresh_n):
+        return start_frame, frames
+
+    flight = fz_win < flight_thresh_n
+    edges = np.flatnonzero(np.diff(np.r_[False, flight, False].astype(np.int8)))
+    runs = [(int(a), int(b)) for a, b in zip(edges[0::2], edges[1::2], strict=True)]
+    min_flight_f = max(2, int(round(min_flight_s * fps)))
+
+    # Skip a truncated initial flight stub (r0 == 0 with < runway_f left before touchdown) in favor of the next full flight.
+    full_runs = [(a, b) for a, b in runs if a > 0 and (b - a) >= min_flight_f]
+    if full_runs:
+        r0, r1 = full_runs[0]
+        shift = r0 + int(round(0.25 * (r1 - r0)))
+    elif runs:
+        # Fallback: longest flight run (preferring r0 > 0 if any).
+        cand = [r for r in runs if r[0] > 0] or runs
+        r0, r1 = max(cand, key=lambda r: (r[1] - r[0], -r[0]))
+        shift = r0 + int(round(0.25 * (r1 - r0)))
+    else:
+        shift = int(np.argmin(fz_win))
+
+    shift = max(0, min(shift, max_shift_f - 1))
+    return start_frame + shift, frames - shift
+
+
+def _load_trial_vertical_force(tdir: Path, manifest: dict | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Load ``(point_t, analog_t, force_z_up, fps)`` for a V3D trial if force exports exist."""
+    mpath = tdir / "visual3d_manifest.json"
+    fz_path = tdir / "FORCE" / "motion_FP1_Z.txt"
+    if not (mpath.is_file() and fz_path.is_file()):
+        return None
+    if manifest is None:
+        manifest = json.loads(mpath.read_text(encoding="utf-8-sig"))
+    _, pt = read_table(tdir / manifest.get("marker_time_file", "motion_time.txt"), ("TIME",), ("0",), "FRAME_NUMBERS", "ORIGINAL")
+    _, at = read_table(
+        tdir / manifest.get("analog_time_file", "motion_analog_time.txt"), ("ANALOGTIME",), ("0",), "FRAME_NUMBERS", "ORIGINAL"
+    )
+    _, fz = read_table(fz_path, ("FP1",), ("Z",), "FORCE", "ORIGINAL")
+    force_z = fz[:, 0, 0]
+    if manifest.get("up_axis") == "-Z":
+        force_z = -force_z
+    return pt[:, 0, 0], at[:, 0, 0], force_z, float(manifest["point_rate_hz"])
+
+
+def plan_long_clips_for_trial(
+    tdir: Path,
+    *,
+    train_s: float = 40.0,
+    eval_s: float = 20.0,
+    min_train_s: float = 15.0,
+    min_eval_s: float = 8.0,
+    split_gap_s: float = 0.5,
+    pad_s: float = 0.25,
+    max_cluster_rms_m: float = 0.025,
+    max_distal_jc_vel_mps: float = 12.0,
+) -> tuple[list[dict], dict]:
+    """Scan a full Visual3D trial for clean contiguous stretches and plan long train + held-out clips."""
+    manifest = json.loads((tdir / "visual3d_manifest.json").read_text(encoding="utf-8-sig"))
+    fps = float(manifest["point_rate_hz"])
+    to_world = lab_rotation(manifest["forward_axis"], manifest["up_axis"])
+    _, pt = read_table(tdir / manifest.get("marker_time_file", "motion_time.txt"), ("TIME",), ("0",), "FRAME_NUMBERS", "ORIGINAL")
+    _, at = read_table(
+        tdir / manifest.get("analog_time_file", "motion_analog_time.txt"), ("ANALOGTIME",), ("0",), "FRAME_NUMBERS", "ORIGINAL"
+    )
+    pt = pt[:, 0, 0]
+    at = at[:, 0, 0]
+    n_total = len(pt)
+
+    clusters = (PELVIS,) + tuple(
+        tuple(side + name for name in group)
+        for side in SIDES
+        for group in (("TH1", "TH2", "TH3", "TH4"), ("SH1", "SH2", "SH3", "SH4"), FOOT)
+    )
+    dynamic_names = sum(clusters, ())
+    centers = ("RHIP", "RKNEE", "RANKLE", "LHIP", "LKNEE", "LANKLE")
+    _, dt = read_table(tdir / "motion_processed_targets.txt", dynamic_names, ("X", "Y", "Z"), "TARGET", "PROCESSED", allow_missing=True)
+    _, st = read_table(tdir / "static_all_targets.txt", dynamic_names, ("X", "Y", "Z"), "TARGET", "ORIGINAL", allow_missing=True)
+    _, mc = read_table(tdir / "motion_joint_centers.txt", centers, ("X", "Y", "Z"), "LINK_MODEL_BASED", "ORIGINAL")
+    dt_w = dt @ to_world.T
+    st_w = np.array([
+        np.nanmedian(st[:, i] @ to_world.T, axis=0) if np.isfinite(st[:, i]).any() else np.full(3, np.nan)
+        for i in range(st.shape[1])
+    ])
+
+    clean = (pt >= at[0]) & (pt <= at[-1]) & np.isfinite(mc).all(axis=(1, 2))
+    col = 0
+    bad_counts: dict[str, int] = {}
+    for ci, cl in enumerate(clusters):
+        sl = slice(col, col + len(cl))
+        col += len(cl)
+        ok_cnt = np.isfinite(dt_w[:, sl]).all(axis=-1).sum(axis=-1)
+        too_few = ok_cnt < 3
+        if too_few.any():
+            clean &= ~too_few
+            bad_counts[f"cluster{ci}_lt3"] = int(too_few.sum())
+        valid_frames = ~too_few
+        if np.any(valid_frames):
+            try:
+                _, rms, _ = _cluster_motion_robust(st_w[sl], dt_w[valid_frames, sl])
+                hi = rms > max_cluster_rms_m
+                if hi.any():
+                    hi_full = np.zeros(n_total, dtype=bool)
+                    hi_full[valid_frames] = hi
+                    clean &= ~hi_full
+                    bad_counts[f"cluster{ci}_rms"] = int(hi.sum())
+            except ValueError:
+                clean[:] = False
+                bad_counts[f"cluster{ci}_collinear"] = n_total
+
+    # Check distal joint centers (RKNEE, RANKLE, LKNEE, LANKLE); RHIP/LHIP are rigidly tracked from pelvis in import_clip.
+    distal_mc = mc[:, [1, 2, 4, 5], :]
+    if len(distal_mc) >= 2:
+        distal_v = np.linalg.norm(np.diff(distal_mc, axis=0), axis=-1).max(axis=-1) * fps
+        jc_bad = np.r_[False, distal_v > max_distal_jc_vel_mps]
+        if jc_bad.any():
+            clean &= ~jc_bad
+            bad_counts["distal_jc_spike"] = int(jc_bad.sum())
+
+    spans = select_long_clip_spans(
+        clean,
+        fps,
+        train_s=train_s,
+        eval_s=eval_s,
+        min_train_s=min_train_s,
+        min_eval_s=min_eval_s,
+        split_gap_s=split_gap_s,
+        pad_s=pad_s,
+    )
+    fz_data = _load_trial_vertical_force(tdir, manifest)
+    if fz_data is not None:
+        pt_f, at_f, fz_up, fps_f = fz_data
+        for sp in spans:
+            sf_n, nf_n = _nudge_start_to_mid_flight(sp["start_frame"], sp["frames"], pt_f, at_f, fz_up, fps_f)
+            sp["start_frame"] = sf_n
+            sp["frames"] = nf_n
+            sp["start_s"] = round(sf_n / fps, 3)
+            sp["duration_s"] = round(nf_n / fps, 3)
+    diag = {
+        "trial": tdir.name,
+        "total_frames": n_total,
+        "fps": fps,
+        "duration_s": round(float(pt[-1] - pt[0]), 2),
+        "bad_frames": int((~clean).sum()),
+        "bad_counts": bad_counts,
+        "spans": spans,
+    }
+    return spans, diag
+
+
 def _init_clip_worker() -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -1539,19 +2053,28 @@ def _process_one_clip(task: dict) -> dict:
             if p.exists():
                 p.unlink()
 
+    def _run_import(target_raw: Path, sf: int, n_frames: int) -> dict:
+        return import_clip(
+            tdir,
+            target_raw,
+            start=sf,
+            frames=n_frames,
+            speed=None,
+            shoe_artifacts=(Path(task["shoe_right"]), Path(task["shoe_left"])),
+            zero_slip=True,
+            subject_scale=task["scale_path"],
+            shoe_toe_rest_deg=tuple(task["shoe_toe_rest_deg"]) if task.get("shoe_toe_rest_deg") is not None else None,
+            pelvis_neutral_tilt_roll_deg=(
+                tuple(task["pelvis_neutral_tilt_roll_deg"])
+                if task.get("pelvis_neutral_tilt_roll_deg") is not None
+                else None
+            ),
+            shod_ground_offset_m=task.get("shod_ground_offset_m"),
+        )
+
     if not raw_clip.is_file():
         try:
-            rep = import_clip(
-                tdir,
-                raw_clip,
-                start=task["sf"],
-                frames=task["clip_frames"],
-                speed=None,
-                shoe_artifacts=(Path(task["shoe_right"]), Path(task["shoe_left"])),
-                zero_slip=True,
-                subject_scale=task["scale_path"],
-                shoe_toe_rest_deg=tuple(task["shoe_toe_rest_deg"]) if task.get("shoe_toe_rest_deg") is not None else None,
-            )
+            rep = _run_import(raw_clip, task["sf"], task["clip_frames"])
         except ValueError as exc:
             return {
                 "idx": task["idx"],
@@ -1583,10 +2106,65 @@ def _process_one_clip(task: dict) -> dict:
             "log": f"[QC REJECT] {tag_desc}: foot_med_rms={foot_rms_mm:.1f} mm > {task['max_foot_rms_mm']}",
         }
 
+    trim_log: str | None = None
     with np.load(raw_clip, allow_pickle=True) as clip_data:
         clip_fps = float(clip_data["fps"])
-        max_rv = float((np.linalg.norm(np.diff(clip_data["root_pos"], axis=0), axis=1) * clip_fps).max())
-        max_dq = float(np.rad2deg(np.abs(np.diff(clip_data["joint_pos"], axis=0)) * clip_fps).max())
+        n_clip_frames = int(len(clip_data["root_pos"]))
+        rv_per_step = np.linalg.norm(np.diff(clip_data["root_pos"], axis=0), axis=1) * clip_fps
+        dq_per_step = np.rad2deg(np.abs(np.diff(clip_data["joint_pos"], axis=0)) * clip_fps).max(axis=1)
+        max_rv = float(rv_per_step.max())
+        max_dq = float(dq_per_step.max())
+
+    if (max_rv > task["max_root_vel_mps"] or max_dq > task["max_joint_vel_dps"]) and task.get("long_mode"):
+        bad_step = (rv_per_step > task["max_root_vel_mps"]) | (dq_per_step > task["max_joint_vel_dps"])
+        clean_f = np.ones(n_clip_frames, dtype=bool)
+        clean_f[:-1] &= ~bad_step
+        clean_f[1:] &= ~bad_step
+        pad = max(1, int(round(0.25 * clip_fps)))
+        best_iv = _longest_true_interval(_dilate_bad_mask(clean_f, pad))
+        min_long_f = int(task.get("min_long_frames", int(round(8.0 * clip_fps))))
+        if best_iv is not None and (best_iv[1] - best_iv[0]) >= min_long_f:
+            sf_new = task["sf"] + best_iv[0]
+            frames_new = best_iv[1] - best_iv[0]
+            fz_data = _load_trial_vertical_force(tdir)
+            if fz_data is not None:
+                pt_f, at_f, fz_up, fps_f = fz_data
+                sf_nudged, nf_nudged = _nudge_start_to_mid_flight(sf_new, frames_new, pt_f, at_f, fz_up, fps_f)
+                if nf_nudged >= min_long_f:
+                    sf_new, frames_new = sf_nudged, nf_nudged
+            new_tag = f"{_fmt_sec(sf_new / clip_fps)}_{_fmt_sec(frames_new / clip_fps)}"
+            for p in (raw_clip, raw_clip.with_suffix(".qc.json"), grf_clip, grf_clip.with_suffix(".grf.json")):
+                if p.exists():
+                    p.unlink()
+            raw_clip = raw_clip.parent.parent / new_tag / raw_clip.name
+            grf_clip = grf_clip.parent.parent / new_tag / grf_clip.name
+            for p in (raw_clip, raw_clip.with_suffix(".qc.json"), grf_clip, grf_clip.with_suffix(".grf.json")):
+                if p.exists():
+                    p.unlink()
+            rel = str(grf_clip.relative_to(out))
+            try:
+                rep = _run_import(raw_clip, sf_new, frames_new)
+            except ValueError as exc:
+                return {
+                    "idx": task["idx"],
+                    "status": "rejected",
+                    "reject": {"clip": rel, "reason": str(exc)},
+                    "log": f"[SKIP WINDOW] {tag_desc} (trimmed): {exc}",
+                }
+            seg_err = rep.get("pre_projection_qc", {}).get("segment_median_error_deg")
+            jc_err = rep.get("pre_projection_qc", {}).get("joint_center_p95_error_mm_hip_knee_ankle_right_then_left")
+            max_seg = float(np.max(seg_err)) if seg_err is not None else 0.0
+            rms = rep.get("cluster_median_rms_mm_pelvis_r_thigh_shank_foot_l_thigh_shank_foot")
+            foot_rms_mm = float(max(rms[3], rms[6])) if rms and len(rms) >= 7 else 0.0
+            with np.load(raw_clip, allow_pickle=True) as clip_data:
+                n_clip_frames = int(len(clip_data["root_pos"]))
+                max_rv = float((np.linalg.norm(np.diff(clip_data["root_pos"], axis=0), axis=1) * clip_fps).max())
+                max_dq = float(np.rad2deg(np.abs(np.diff(clip_data["joint_pos"], axis=0)) * clip_fps).max())
+            trim_log = (
+                f"[LongTrim] {tag_desc}: trimmed around {int(bad_step.sum())} velocity spike(s) -> "
+                f"{sf_new / clip_fps:.1f}s ({frames_new / clip_fps:.1f}s, max_dq={max_dq:.0f} deg/s)"
+            )
+
     if max_rv > task["max_root_vel_mps"] or max_dq > task["max_joint_vel_dps"]:
         return {
             "idx": task["idx"],
@@ -1614,13 +2192,14 @@ def _process_one_clip(task: dict) -> dict:
         "grf_clip": str(grf_clip),
         "qc": {
             "clip": rel,
+            "duration_s": round(n_clip_frames / clip_fps, 2),
             "max_seg_deg": round(max_seg, 2),
             "foot_rms_mm": round(foot_rms_mm, 2),
             "max_rv": round(max_rv, 2),
             "max_dq": round(max_dq, 1),
             "jc_mm": jc_err,
         },
-        "log": None,
+        "log": trim_log,
     }
 
 
@@ -1643,6 +2222,22 @@ def main() -> None:
     parser.add_argument("--fr3-calibration", type=Path, default=DEFAULT_FR3_CAL)
     parser.add_argument("--dev3-calibration", type=Path, default=DEFAULT_DEV3_CAL)
     parser.add_argument("--trials", type=int, nargs="+", default=[1, 2], help="Trial numbers to ingest (default: 1 2)")
+    parser.add_argument(
+        "--clip-mode",
+        choices=("short", "long"),
+        default="short",
+        help="Clip windowing mode: 'short' (legacy 6s windows) or 'long' (~40s train + ~20s held-out in separate *_long dirs)",
+    )
+    parser.add_argument("--train-seconds", type=float, default=40.0, help="Target train clip duration [s] for --clip-mode long")
+    parser.add_argument("--eval-seconds", type=float, default=20.0, help="Target held-out eval clip duration [s] for --clip-mode long")
+    parser.add_argument("--min-long-train-seconds", type=float, default=15.0, help="Minimum clean train clip duration [s] for --clip-mode long")
+    parser.add_argument("--min-long-eval-seconds", type=float, default=8.0, help="Minimum clean held-out clip duration [s] for --clip-mode long")
+    parser.add_argument(
+        "--static-override",
+        action="append",
+        default=[],
+        help="Override static C3D for a trial, e.g. FR3_1=FR3_static2.c3d (repeatable)",
+    )
     parser.add_argument("--workers", type=int, default=default_workers, help="Parallel worker processes for clip retargeting")
     parser.add_argument("--max-seg-err-deg", type=float, default=30.0, help="Reject clips with median segment error above this (catches marker swaps)")
     parser.add_argument("--max-foot-rms-mm", type=float, default=10.0, help="Reject clips with foot cluster median RMS above this [mm]")
@@ -1655,6 +2250,14 @@ def main() -> None:
     parser.add_argument("--force-calibrate", action="store_true", help="Re-run motion datum alignment / shoe calibration")
     parser.add_argument("--skip-calibrate", action="store_true", help="Skip motion datum alignment / shoe calibration")
     args = parser.parse_args()
+    is_long = args.clip_mode == "long"
+    retarget_root_name = "retargeted_long" if is_long else "retargeted"
+    calibrated_root_name = "calibrated_long" if is_long else "calibrated"
+    cal_dir_name = "shoe_calibrations_long" if is_long else "shoe_calibrations"
+    train_list_name = "multi-train-long.txt" if is_long else "multi-train.txt"
+    held_list_name = "multi-held-out-long.txt" if is_long else "multi-held-out.txt"
+    manifest_name = "dataset_manifest_long.json" if is_long else "dataset_manifest.json"
+
     use_canonical = not args.legacy_warp_mounts
     max_fz_rmse_n = float(args.max_fz_rmse_n) if args.max_fz_rmse_n is not None else (900.0 if use_canonical else 350.0)
     max_peak_fz_bw = float(args.max_peak_fz_bw) if args.max_peak_fz_bw is not None else (6.5 if use_canonical else 4.5)
@@ -1668,7 +2271,9 @@ def main() -> None:
     datasheet = args.puma_root / "Metadata" / "PUMA_fatigue_datasheet.xlsx"
     meta = parse_subject_metadata(datasheet, subject)
     exp_metab = extract_experimental_metabolics(args.parvo_zip, meta)
-    (out / "experimental_metabolics.json").write_text(json.dumps(exp_metab, indent=2) + "\n", encoding="utf-8")
+    exp_metab_path = out / "experimental_metabolics.json"
+    if not (is_long and exp_metab_path.is_file()):
+        exp_metab_path.write_text(json.dumps(exp_metab, indent=2) + "\n", encoding="utf-8")
     pre_sum = exp_metab.get("sessions", {}).get("PRE", {}).get("summary", {}).get("power_peronnet_w_kg", {})
     print(
         f"[Meta] {subject}: mass={meta['mass_pre_kg']} kg, speed={meta['belt_speed_m_s']} m/s | "
@@ -1678,6 +2283,16 @@ def main() -> None:
 
     # 2. Discover C3Ds + Visual3D headless export
     cmz_path, trials = discover_subject_trials(args.puma_root, subject, tuple(args.trials))
+    if args.static_override:
+        data_dir = args.puma_root / "Data" / subject
+        overrides = dict(item.split("=", 1) for item in args.static_override)
+        for tr in trials:
+            if tr["name"] in overrides:
+                ov_path = data_dir / overrides[tr["name"]]
+                if not ov_path.is_file():
+                    raise FileNotFoundError(f"Static override not found: {ov_path}")
+                print(f"[Override] {tr['name']}: static {tr['static'].name} -> {ov_path.name}", flush=True)
+                tr["static"] = ov_path
     trial_dirs = export_visual3d_trials(
         args.v3d_app, cmz_path, trials, out / "v3d_exports", meta, force=args.force_export
     )
@@ -1705,11 +2320,22 @@ def main() -> None:
         raise RuntimeError(f"{subject}: need at least one complete FR3 and Dev3 trial after V3D QC")
     trials, trial_dirs = valid_trials, valid_dirs
 
-    # 3. Consensus SubjectScale
+    # 3. Consensus SubjectScale and subject-level anatomical neutral pelvis tilt/roll
     scale_dict = compute_consensus_scale(trial_dirs, meta["mass_pre_kg"])
     scale_path = out / "subject_scale.json"
-    scale_path.write_text(json.dumps(scale_dict, indent=2) + "\n", encoding="utf-8")
+    if not (is_long and scale_path.is_file()):
+        scale_path.write_text(json.dumps(scale_dict, indent=2) + "\n", encoding="utf-8")
     print(f"[Scale] {scale_dict}", flush=True)
+    pelvis_tr = np.array([estimate_static_pelvis_tilt_roll_deg(td) for td in trial_dirs], dtype=np.float64)
+    pelvis_neutral_tilt_roll = (
+        round(float(np.median(pelvis_tr[:, 0])), 3),
+        round(float(np.median(pelvis_tr[:, 1])), 3),
+    )
+    print(
+        f"[PelvisNeutral] tilt={pelvis_neutral_tilt_roll[0]:+.2f} deg, roll={pelvis_neutral_tilt_roll[1]:+.2f} deg "
+        f"(median of {len(trial_dirs)} static trials)",
+        flush=True,
+    )
 
     # 4. Shod retargeting + full-contact GRF attachment (parallelized across clips)
     if use_canonical:
@@ -1733,46 +2359,89 @@ def main() -> None:
             "Dev3": _shoe_artifacts_from_cal(args.dev3_calibration),
         }
         shoe_toe_rests = {"FR3": None, "Dev3": None}
+    sole_zs = [
+        z
+        for tr, tdir in zip(trials, trial_dirs)
+        for z in estimate_static_shod_ground_offset_m(tdir, shoe_artifacts[tr["shoe"]], scale_path)
+    ]
+    consensus_shod_ground_offset_m = round(float(np.median(sole_zs)), 6)
+    print(
+        f"[GroundDatum] consensus shod_ground_offset={consensus_shod_ground_offset_m*1e3:+.2f} mm "
+        f"(median of {len(sole_zs)} static feet; range [{min(sole_zs)*1e3:+.2f}, {max(sole_zs)*1e3:+.2f}] mm)",
+        flush=True,
+    )
     clip_tasks: list[dict] = []
+    long_clip_plan: list[dict] = []
     for tr, tdir in zip(trials, trial_dirs):
         manifest = json.loads((tdir / "visual3d_manifest.json").read_text(encoding="utf-8"))
         point_hz = float(manifest["point_rate_hz"])
-        _, pt = read_table(tdir / "motion_time.txt", ("TIME",), ("0",), "FRAME_NUMBERS", "ORIGINAL")
-        n_total = len(pt)
-        clip_frames = int(round(CLIP_DURATION_S * point_hz))
         shoe_r, shoe_l = shoe_artifacts[tr["shoe"]]
 
-        for split, starts in (("train", TRAIN_STARTS_S), ("held-out", HELDOUT_STARTS_S)):
-            for start_s in starts:
-                sf = int(round(start_s * point_hz))
-                if sf + clip_frames > n_total:
-                    continue
-                tag = _fmt_sec(start_s)
-                raw_clip = out / "retargeted" / tr["shoe"] / split / tag / f"{tr['name']}.npz"
-                grf_clip = out / "calibrated" / tr["shoe"] / split / tag / f"{tr['name']}.npz"
-                clip_tasks.append(
-                    {
-                        "idx": len(clip_tasks),
-                        "out": str(out),
-                        "tdir": str(tdir),
-                        "trial_name": tr["name"],
-                        "split": split,
-                        "tag": tag,
-                        "sf": sf,
-                        "clip_frames": clip_frames,
-                        "raw_clip": str(raw_clip),
-                        "grf_clip": str(grf_clip),
-                        "shoe_right": str(shoe_r),
-                        "shoe_left": str(shoe_l),
-                        "shoe_toe_rest_deg": shoe_toe_rests[tr["shoe"]],
-                        "scale_path": str(scale_path),
-                        "force_retarget": bool(args.force_retarget),
-                        "max_seg_err_deg": float(args.max_seg_err_deg),
-                        "max_foot_rms_mm": float(args.max_foot_rms_mm),
-                        "max_root_vel_mps": float(args.max_root_vel_mps),
-                        "max_joint_vel_dps": float(args.max_joint_vel_dps),
-                    }
+        if is_long:
+            spans, plan_diag = plan_long_clips_for_trial(
+                tdir,
+                train_s=float(args.train_seconds),
+                eval_s=float(args.eval_seconds),
+                min_train_s=float(args.min_long_train_seconds),
+                min_eval_s=float(args.min_long_eval_seconds),
+            )
+            long_clip_plan.append(plan_diag)
+            span_summary = ", ".join(f"{s['split']}:{s['start_s']:.1f}s+{s['duration_s']:.1f}s" for s in spans)
+            print(
+                f"[LongPlan] {tr['name']}: bad_frames={plan_diag['bad_frames']} {plan_diag['bad_counts']} -> {span_summary}",
+                flush=True,
+            )
+            windows = [
+                (
+                    s["split"],
+                    s["start_frame"],
+                    s["frames"],
+                    f"{_fmt_sec(s['start_s'])}_{_fmt_sec(s['duration_s'])}",
+                    int(round((args.min_long_train_seconds if s["split"] == "train" else args.min_long_eval_seconds) * point_hz)),
                 )
+                for s in spans
+            ]
+        else:
+            _, pt = read_table(tdir / "motion_time.txt", ("TIME",), ("0",), "FRAME_NUMBERS", "ORIGINAL")
+            n_total = len(pt)
+            clip_frames = int(round(CLIP_DURATION_S * point_hz))
+            windows = []
+            for split, starts in (("train", TRAIN_STARTS_S), ("held-out", HELDOUT_STARTS_S)):
+                for start_s in starts:
+                    sf = int(round(start_s * point_hz))
+                    if sf + clip_frames <= n_total:
+                        windows.append((split, sf, clip_frames, _fmt_sec(start_s), 0))
+
+        for split, sf, clip_frames, tag, min_long_frames in windows:
+            raw_clip = out / retarget_root_name / tr["shoe"] / split / tag / f"{tr['name']}.npz"
+            grf_clip = out / calibrated_root_name / tr["shoe"] / split / tag / f"{tr['name']}.npz"
+            clip_tasks.append(
+                {
+                    "idx": len(clip_tasks),
+                    "out": str(out),
+                    "tdir": str(tdir),
+                    "trial_name": tr["name"],
+                    "split": split,
+                    "tag": tag,
+                    "sf": sf,
+                    "clip_frames": clip_frames,
+                    "raw_clip": str(raw_clip),
+                    "grf_clip": str(grf_clip),
+                    "shoe_right": str(shoe_r),
+                    "shoe_left": str(shoe_l),
+                    "shoe_toe_rest_deg": shoe_toe_rests[tr["shoe"]],
+                    "pelvis_neutral_tilt_roll_deg": pelvis_neutral_tilt_roll,
+                    "shod_ground_offset_m": consensus_shod_ground_offset_m,
+                    "scale_path": str(scale_path),
+                    "force_retarget": bool(args.force_retarget),
+                    "long_mode": is_long,
+                    "min_long_frames": min_long_frames,
+                    "max_seg_err_deg": float(args.max_seg_err_deg),
+                    "max_foot_rms_mm": float(args.max_foot_rms_mm),
+                    "max_root_vel_mps": float(args.max_root_vel_mps),
+                    "max_joint_vel_dps": float(args.max_joint_vel_dps),
+                }
+            )
 
     t_clips = time.perf_counter()
     needs_work = sum(
@@ -1810,7 +2479,7 @@ def main() -> None:
     shoe_cal_metrics: dict[str, dict] = {}
     qc_by_rel = {row["clip"]: row for row in qc_summary}
     if not args.skip_calibrate:
-        cal_dir = out / "shoe_calibrations"
+        cal_dir = out / cal_dir_name
         for shoe_name, base_cal in (("FR3", args.fr3_calibration), ("Dev3", args.dev3_calibration)):
             shoe_tag = f"/{shoe_name.lower()}/"
             shoe_train = [p for p in train_clips if shoe_tag in str(p).replace("\\", "/").lower()]
@@ -1901,29 +2570,40 @@ def main() -> None:
             shoe_cal_paths[shoe_name] = str(cal_out.resolve())
             shoe_cal_metrics[shoe_name] = cal_summary.get("prescribed_replay_metrics", {})
 
-    (out / "multi-train.txt").write_text("\n".join(str(p.resolve()) for p in train_clips) + "\n", encoding="utf-8")
-    (out / "multi-held-out.txt").write_text("\n".join(str(p.resolve()) for p in held_clips) + "\n", encoding="utf-8")
+    (out / train_list_name).write_text("\n".join(str(p.resolve()) for p in train_clips) + "\n", encoding="utf-8")
+    (out / held_list_name).write_text("\n".join(str(p.resolve()) for p in held_clips) + "\n", encoding="utf-8")
 
     dataset_manifest = {
         "subject": subject,
+        "clip_mode": args.clip_mode,
         "cmz": str(cmz_path),
         "metadata": meta,
         "subject_scale": scale_dict,
+        "pelvis_neutral_tilt_roll_deg": list(pelvis_neutral_tilt_roll),
+        "consensus_shod_ground_offset_m": consensus_shod_ground_offset_m,
         "n_train_clips": len(train_clips),
         "n_held_out_clips": len(held_clips),
         "n_rejected_clips": len(rejected_clips),
-        "train_list": str((out / "multi-train.txt").resolve()),
-        "held_out_list": str((out / "multi-held-out.txt").resolve()),
+        "train_list": str((out / train_list_name).resolve()),
+        "held_out_list": str((out / held_list_name).resolve()),
         "experimental_metabolics": str((out / "experimental_metabolics.json").resolve()),
         "shoe_calibrations": shoe_cal_paths,
         "shoe_calibration_metrics": shoe_cal_metrics,
         "retarget_qc": qc_summary,
         "rejected_clips": rejected_clips,
     }
-    (out / "dataset_manifest.json").write_text(json.dumps(dataset_manifest, indent=2) + "\n", encoding="utf-8")
+    if is_long:
+        dataset_manifest["long_clip_config"] = {
+            "train_seconds": float(args.train_seconds),
+            "eval_seconds": float(args.eval_seconds),
+            "min_long_train_seconds": float(args.min_long_train_seconds),
+            "min_long_eval_seconds": float(args.min_long_eval_seconds),
+        }
+        dataset_manifest["long_clip_plan"] = long_clip_plan
+    (out / manifest_name).write_text(json.dumps(dataset_manifest, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[Done] {subject}: {len(train_clips)} train clips, {len(held_clips)} held-out clips "
-        f"({len(rejected_clips)} rejected by QC) -> {out}",
+        f"[Done] {subject} ({args.clip_mode}): {len(train_clips)} train clips, {len(held_clips)} held-out clips "
+        f"({len(rejected_clips)} rejected by QC) -> {out / manifest_name}",
         flush=True,
     )
 

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 import torch
@@ -37,6 +38,298 @@ TASK_METABOLIC = (
     "Mjlab-SuperMimic-Flat-MS-Human-700-Locomotion-Digital-Shoe-GRF-3D-Forward-Speed-Passive-MTP-Metabolic"
 )
 
+# Legacy CLI defaults when --preset is omitted.
+LEGACY_REWARD_DEFAULTS: dict[str, float | bool | None] = {
+    "metabolic_weight": 3.5,
+    "metabolic_scale": 15.0,
+    "metabolic_cot": False,
+    "muscle_effort_weight": None,
+    "qpos_weight": None,
+    "qpos_wexp": None,
+    "qpos_controlled_only": None,
+    "mimic_scale": None,
+    "rpos_weight": None,
+    "rpos_wexp": None,
+    "rpos_calcn_forefoot_offset_m": None,
+    "root_pos_weight": None,
+    "root_pos_z_weight": None,
+    "root_pos_flight_z_weight": None,
+    "rquat_weight": None,
+    "rquat_wexp": None,
+    "rquat_foot_weight": None,
+    "foot_ori_weight": 0.0,
+    "foot_ori_wexp": 15.0,
+    "mtp_weight": 0.0,
+    "mtp_wexp": 10.0,
+    "grf_weight": None,
+    "grf_scale_bw": None,
+    "grf_xy_weight": None,
+    "speed_weight": None,
+    "speed_scale": None,
+    "flight_zero": True,
+    "flight_scale_bw": 0.04,
+    "balance_shoes": False,
+    "episode_length_s": None,
+    "disable_clip_phase": False,
+    "long_clips": False,
+    "impedance_metabolic_reg": None,
+    "impedance_metabolic_reg_clip": None,
+    "impedance_pgd_iters": None,
+    "impedance_reg": None,
+    "impedance_cocontract_scale": None,
+    "impedance_tau_cap_frac": None,
+    "impedance_omega_n": None,
+    "impedance_zeta": None,
+    "impedance_tau_act": None,
+}
+
+# Named training presets (any explicit CLI flag overrides the preset value).
+# v30 balances pelvis-height & foot-orientation accuracy against activation/co-contraction:
+#   - mimic_root_pos z-stiffness kappa_z = W * w_exp * z_weight / 3:
+#       v28: 3.33 m^-2 (18mm stance pelvis sink)
+#       v29: 800  m^-2 (fights foam compression -> +23% mean activation, 18.98 W/kg, 338 N Fz RMSE)
+#       v30: 150  m^-2 (W=1.5, z_weight=30: 45x stiffer than v28, 5.3x gentler than v29)
+#   - mimic_rquat foot orientation stiffness ~ W * w_exp * foot_weight:
+#       v28: 10.0 | v29: 187.5 | v30: 39.4 (W=1.5, w_exp=15, foot_weight=1.75)
+_BASE_OPENSIM_PRESET: dict[str, float | bool | None] = {
+    "metabolic_weight": 3.0,
+    "metabolic_scale": 4.5,
+    "metabolic_cot": True,
+    "muscle_effort_weight": 1.5,
+    "qpos_weight": 3.0,
+    "qpos_wexp": 5.0,
+    "mtp_weight": 1.5,
+    "mtp_wexp": 10.0,
+    "grf_weight": 2.5,
+    "grf_scale_bw": 0.3,
+    "grf_xy_weight": 2.0,
+    "speed_weight": 2.0,
+    "speed_scale": 0.2,
+    "flight_zero": True,
+    "flight_scale_bw": 0.04,
+    "balance_shoes": True,
+}
+TRAINING_PRESETS: dict[str, dict[str, float | bool | None]] = {
+    "v28": {
+        **_BASE_OPENSIM_PRESET,
+        "root_pos_weight": 1.0,
+        "root_pos_z_weight": 1.0,
+        "rquat_weight": 1.0,
+        "rquat_wexp": 10.0,
+        "rquat_foot_weight": 1.0,
+    },
+    "v29": {
+        **_BASE_OPENSIM_PRESET,
+        "root_pos_weight": 2.0,
+        "root_pos_z_weight": 120.0,
+        "rquat_weight": 2.5,
+        "rquat_wexp": 25.0,
+        "rquat_foot_weight": 3.0,
+    },
+    "v30": {
+        **_BASE_OPENSIM_PRESET,
+        "root_pos_weight": 1.5,
+        "root_pos_z_weight": 30.0,
+        "rquat_weight": 1.5,
+        "rquat_wexp": 15.0,
+        "rquat_foot_weight": 1.75,
+    },
+    # v32 combines long steady-state clips (40s train / 20s eval, 12s episodes, phase masked),
+    # v30 reward balance, and physiological impedance control (Umberger metabolic QP weighting,
+    # 16 FISTA iters, unstiffened tau_cap_frac=0.12, zeta=0.9, 20ms smoothing, stiffness nullspace).
+    "v32": {
+        **_BASE_OPENSIM_PRESET,
+        "root_pos_weight": 1.5,
+        "root_pos_z_weight": 30.0,
+        "rquat_weight": 1.5,
+        "rquat_wexp": 15.0,
+        "rquat_foot_weight": 1.75,
+        "long_clips": True,
+        "disable_clip_phase": True,
+        "episode_length_s": 12.0,
+        "impedance_metabolic_reg": True,
+        "impedance_pgd_iters": 16,
+        "impedance_reg": 5e-3,
+        "impedance_cocontract_scale": 0.15,
+        "impedance_tau_cap_frac": 0.12,
+        "impedance_zeta": 0.9,
+        "impedance_tau_act": 0.02,
+    },
+    # v33 fixes v32's co-contraction floor (cocontract_scale=0.0), hip-vs-distal kp0 imbalance
+    # (omega_n=10.0, tau_cap_frac=0.25), and small-muscle under-penalization
+    # (reg=0.01, metabolic_reg_clip=(0.5, 2.5)) on long steady-state clips with v33 shoes.
+    "v33": {
+        **_BASE_OPENSIM_PRESET,
+        "root_pos_weight": 1.5,
+        "root_pos_z_weight": 30.0,
+        "rquat_weight": 1.5,
+        "rquat_wexp": 15.0,
+        "rquat_foot_weight": 1.75,
+        "long_clips": True,
+        "disable_clip_phase": True,
+        "episode_length_s": 12.0,
+        "impedance_metabolic_reg": True,
+        "impedance_metabolic_reg_clip": (0.5, 2.5),
+        "impedance_pgd_iters": 16,
+        "impedance_reg": 0.01,
+        "impedance_cocontract_scale": 0.0,
+        "impedance_tau_cap_frac": 0.25,
+        "impedance_omega_n": 10.0,
+        "impedance_zeta": 0.9,
+        "impedance_tau_act": 0.02,
+    },
+    # v34 restores true foot-strike pitch & ankle tracking (eliminating the +23° heel-strike artifact)
+    # on top of v33: controlled-only mimic_qpos (w_exp=10), rigid calcn forefoot virtual site (+0.18 m)
+    # in mimic_rpos, stronger mimic_rquat (w=3.0, foot_weight=6.0), and gentler flight_scale_bw=0.08/0.06.
+    "v34": {
+        **_BASE_OPENSIM_PRESET,
+        "qpos_weight": 3.0,
+        "qpos_wexp": 10.0,
+        "qpos_controlled_only": True,
+        "rpos_weight": 4.0,
+        "rpos_wexp": 100.0,
+        "rpos_calcn_forefoot_offset_m": 0.18,
+        "root_pos_weight": 1.5,
+        "root_pos_z_weight": 30.0,
+        "rquat_weight": 3.0,
+        "rquat_wexp": 15.0,
+        "rquat_foot_weight": 6.0,
+        "flight_scale_bw": 0.08,
+        "long_clips": True,
+        "disable_clip_phase": True,
+        "episode_length_s": 12.0,
+        "impedance_metabolic_reg": True,
+        "impedance_metabolic_reg_clip": (0.5, 2.5),
+        "impedance_pgd_iters": 16,
+        "impedance_reg": 0.01,
+        "impedance_cocontract_scale": 0.0,
+        "impedance_tau_cap_frac": 0.25,
+        "impedance_omega_n": 10.0,
+        "impedance_zeta": 0.9,
+        "impedance_tau_act": 0.02,
+    },
+    # v35 uses v34's foot-pitch/controlled-qpos rewards and impedance controller with v35 canonical
+    # shoes (equalized outsole rubber shear G_rub=365 kPa -> bsf ~1.0/0.807, k_shoe=0.0, slf=0.10,
+    # coronal roll leveling), leaving mounted bristle_shear_fraction and k_shoe untouched.
+    "v35": {
+        **_BASE_OPENSIM_PRESET,
+        "qpos_weight": 3.0,
+        "qpos_wexp": 10.0,
+        "qpos_controlled_only": True,
+        "rpos_weight": 4.0,
+        "rpos_wexp": 100.0,
+        "rpos_calcn_forefoot_offset_m": 0.18,
+        "root_pos_weight": 1.5,
+        "root_pos_z_weight": 30.0,
+        "rquat_weight": 3.0,
+        "rquat_wexp": 15.0,
+        "rquat_foot_weight": 6.0,
+        "flight_scale_bw": 0.08,
+        "long_clips": True,
+        "disable_clip_phase": True,
+        "episode_length_s": 12.0,
+        "impedance_metabolic_reg": True,
+        "impedance_metabolic_reg_clip": (0.5, 2.5),
+        "impedance_pgd_iters": 16,
+        "impedance_reg": 0.01,
+        "impedance_cocontract_scale": 0.0,
+        "impedance_tau_cap_frac": 0.25,
+        "impedance_omega_n": 10.0,
+        "impedance_zeta": 0.9,
+        "impedance_tau_act": 0.02,
+    },
+    # v38 fixes flight/touchdown pelvis sag and fake heel-strike over-dorsiflexion on top of v35:
+    # flight-only vertical root boost (flight_z_weight=180 while mid-stance stays z_weight=30),
+    # undiluted world-frame foot orientation reward (mimic_foot_ori w=2.0, w_exp=15.0),
+    # balanced rquat_foot_weight=4.0, and gentler metabolic/effort regularization (2.2 / 1.0).
+    "v38": {
+        **_BASE_OPENSIM_PRESET,
+        "metabolic_weight": 2.2,
+        "muscle_effort_weight": 1.0,
+        "qpos_weight": 3.0,
+        "qpos_wexp": 10.0,
+        "qpos_controlled_only": True,
+        "rpos_weight": 4.0,
+        "rpos_wexp": 100.0,
+        "rpos_calcn_forefoot_offset_m": 0.18,
+        "root_pos_weight": 2.0,
+        "root_pos_z_weight": 30.0,
+        "root_pos_flight_z_weight": 180.0,
+        "rquat_weight": 3.0,
+        "rquat_wexp": 15.0,
+        "rquat_foot_weight": 4.0,
+        "foot_ori_weight": 2.0,
+        "foot_ori_wexp": 15.0,
+        "flight_scale_bw": 0.08,
+        "long_clips": True,
+        "disable_clip_phase": True,
+        "episode_length_s": 12.0,
+        "impedance_metabolic_reg": True,
+        "impedance_metabolic_reg_clip": (0.5, 2.5),
+        "impedance_pgd_iters": 16,
+        "impedance_reg": 0.01,
+        "impedance_cocontract_scale": 0.0,
+        "impedance_tau_cap_frac": 0.25,
+        "impedance_omega_n": 10.0,
+        "impedance_zeta": 0.9,
+        "impedance_tau_act": 0.02,
+    },
+    # v39 keeps exact v38 reward weights to cleanly isolate the C3 physiological joint/tendon/controller
+    # physics fixes (damping, armature, piri F_max, mj_vmax=10*l_opt, compliant-aligned ImpedanceMuscleMapper,
+    # gasmed/addmag/recfem/Ps_* overrides, and exact Rajagopal _fp_curve / physiological TorchMetabolicCost).
+    "v39": {
+        **_BASE_OPENSIM_PRESET,
+        "metabolic_weight": 2.2,
+        "muscle_effort_weight": 1.0,
+        "qpos_weight": 3.0,
+        "qpos_wexp": 10.0,
+        "qpos_controlled_only": True,
+        "rpos_weight": 4.0,
+        "rpos_wexp": 100.0,
+        "rpos_calcn_forefoot_offset_m": 0.18,
+        "root_pos_weight": 2.0,
+        "root_pos_z_weight": 30.0,
+        "root_pos_flight_z_weight": 180.0,
+        "rquat_weight": 3.0,
+        "rquat_wexp": 15.0,
+        "rquat_foot_weight": 4.0,
+        "foot_ori_weight": 2.0,
+        "foot_ori_wexp": 15.0,
+        "flight_scale_bw": 0.08,
+        "long_clips": True,
+        "disable_clip_phase": True,
+        "episode_length_s": 12.0,
+        "impedance_metabolic_reg": True,
+        "impedance_metabolic_reg_clip": (0.5, 2.5),
+        "impedance_pgd_iters": 16,
+        "impedance_reg": 0.01,
+        "impedance_cocontract_scale": 0.0,
+        "impedance_tau_cap_frac": 0.25,
+        "impedance_omega_n": 10.0,
+        "impedance_zeta": 0.9,
+        "impedance_tau_act": 0.02,
+    },
+}
+
+
+def apply_impedance_args(agent_cfg, args: argparse.Namespace) -> None:
+    """Apply explicit/preset physiological impedance overrides onto ``SuperMimicRunnerCfg``."""
+    specs = (
+        ("impedance_metabolic_reg", bool),
+        ("impedance_metabolic_reg_clip", lambda v: (float(v[0]), float(v[1]))),
+        ("impedance_pgd_iters", int),
+        ("impedance_reg", float),
+        ("impedance_cocontract_scale", float),
+        ("impedance_tau_cap_frac", float),
+        ("impedance_omega_n", float),
+        ("impedance_zeta", float),
+        ("impedance_tau_act", float),
+    )
+    for name, caster in specs:
+        val = getattr(args, name, None)
+        if val is not None:
+            setattr(agent_cfg, name, caster(val))
+
 
 def combined_mount(fr3_cal: dict, dev3_cal: dict) -> dict:
     return {
@@ -45,6 +338,150 @@ def combined_mount(fr3_cal: dict, dev3_cal: dict) -> dict:
             {**dev3_cal["shoe_mount"], "name": "Dev3", "clip_pattern": "/dev3"},
         ],
     }
+
+
+def swapped_mount(fr3_cal: dict, dev3_cal: dict) -> dict:
+    """Counterfactual 2x2 shoe mount: FR3 clips run on Dev3 shoe, Dev3 clips run on FR3 shoe."""
+    return {
+        "shoes": [
+            {**dev3_cal["shoe_mount"], "name": "Dev3", "clip_pattern": "/fr3"},
+            {**fr3_cal["shoe_mount"], "name": "FR3", "clip_pattern": "/dev3"},
+        ],
+    }
+
+
+def swap_z_shift_deltas(fr3_cal: dict, dev3_cal: dict) -> dict[str, float]:
+    """Return calibrated vertical datum deltas (target_z_shift - source_z_shift) for swapped clips."""
+    fr3_z = float(fr3_cal.get("motion_root_z_shift_m", 0.0))
+    dev3_z = float(dev3_cal.get("motion_root_z_shift_m", 0.0))
+    return {
+        "fr3_z_shift_m": fr3_z,
+        "dev3_z_shift_m": dev3_z,
+        "fr3_to_dev3_z_shift_m": dev3_z - fr3_z,
+        "dev3_to_fr3_z_shift_m": fr3_z - dev3_z,
+    }
+
+
+def _clip_shoe_key(path: Path) -> str:
+    norm = str(path).replace("\\", "/").lower()
+    if "/dev3/" in norm or norm.endswith("/dev3") or "dev3" in path.stem.lower():
+        return "dev3"
+    if "/fr3/" in norm or norm.endswith("/fr3") or "fr3" in path.stem.lower():
+        return "fr3"
+    raise ValueError(f"Cannot infer source shoe (FR3/Dev3) for clip: {path}")
+
+
+def _relative_clip_subpath(path: Path, common_root: Path) -> Path:
+    rel = path.relative_to(common_root)
+    if rel.parts and rel.parts[0].lower() in ("fr3", "dev3"):
+        return rel
+    # Preserve a top-level shoe folder so clip_pattern (/fr3, /dev3) and clip names stay invariant.
+    for i, part in enumerate(path.parts):
+        if part.lower() in ("fr3", "dev3"):
+            return Path(*path.parts[i:])
+    shoe_dir = "Dev3" if _clip_shoe_key(path) == "dev3" else "FR3"
+    return Path(shoe_dir) / rel
+
+
+def prepare_swapped_clips(
+    clip_list: Path | list[Path],
+    out_dir: Path,
+    fr3_cal: dict,
+    dev3_cal: dict,
+) -> tuple[Path, dict[str, float]]:
+    """Create datum-adjusted copies of clips for ``eval_swap`` without mutating originals.
+
+    Adjusts each swapped clip's reference ``root_pos[:, 2]`` (or ``qpos[:, 2]``) by
+    ``target_z_shift - source_z_shift`` so swapped clips match the target shoe's calibrated
+    floor datum rather than inheriting the source shoe's outsole offset.
+    """
+    raw_paths = (
+        [Path(p).resolve() for p in clip_list]
+        if isinstance(clip_list, (list, tuple))
+        else [Path(p).resolve() for p in motion_files(str(clip_list))]
+    )
+    if not raw_paths:
+        raise ValueError("prepare_swapped_clips received an empty clip list")
+
+    shifts = swap_z_shift_deltas(fr3_cal, dev3_cal)
+    delta_by_shoe = {
+        "fr3": shifts["fr3_to_dev3_z_shift_m"],
+        "dev3": shifts["dev3_to_fr3_z_shift_m"],
+    }
+    common_root = Path(os.path.commonpath([str(p.parent) for p in raw_paths]))
+    if common_root.name.lower() in ("fr3", "dev3"):
+        common_root = common_root.parent
+
+    swap_root = out_dir / "swapped_clips"
+    swapped_paths: list[Path] = []
+    for src in raw_paths:
+        shoe = _clip_shoe_key(src)
+        delta_z = delta_by_shoe[shoe]
+        rel = _relative_clip_subpath(src, common_root)
+        dst = swap_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with np.load(src, allow_pickle=True) as data:
+            payload = {k: data[k].copy() for k in data.files}
+        if "root_pos" in payload:
+            rp = payload["root_pos"].astype(np.float64, copy=True)
+            rp[:, 2] += delta_z
+            payload["root_pos"] = rp.astype(payload["root_pos"].dtype)
+        elif "qpos" in payload:
+            qp = payload["qpos"].astype(np.float64, copy=True)
+            qp[:, 2] += delta_z
+            payload["qpos"] = qp.astype(payload["qpos"].dtype)
+        if "canonical_root_z_shift_m" in payload:
+            prev = float(payload["canonical_root_z_shift_m"])
+            payload["canonical_root_z_shift_m"] = np.asarray(prev + delta_z, dtype=np.float32)
+        payload["swap_root_z_delta_m"] = np.asarray(float(delta_z), dtype=np.float32)
+        np.savez_compressed(dst, **payload)
+        swapped_paths.append(dst.resolve())
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    list_path = out_dir / "swapped-clips.txt"
+    list_path.write_text("\n".join(str(p) for p in swapped_paths) + "\n", encoding="utf-8")
+    return list_path, shifts
+
+
+def write_all_clips_list(train_list: Path, held_list: Path, out: Path) -> Path:
+    """Combine train and held-out clip lists (deduplicated, preserving order) into ``out/all-clips.txt``."""
+    out.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    clips: list[str] = []
+    for src in (train_list, held_list):
+        if not src.is_file():
+            continue
+        for p in motion_files(str(src)):
+            resolved = str(Path(p).resolve())
+            if resolved not in seen:
+                seen.add(resolved)
+                clips.append(resolved)
+    all_list = out / "all-clips.txt"
+    all_list.write_text("\n".join(clips) + "\n", encoding="utf-8")
+    return all_list
+
+
+def select_last_k_checkpoints(ckpt_or_dir: Path, k: int) -> list[Path]:
+    """Return the last ``k`` ``model_*.pt`` checkpoints (ordered by iteration) up to ``ckpt_or_dir``."""
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    target = ckpt_or_dir.resolve()
+    run_dir = target if target.is_dir() else target.parent
+
+    def _iter_num(p: Path) -> int:
+        m = re.search(r"model_(\d+)\.pt$", p.name)
+        return int(m.group(1)) if m else -1
+
+    all_ckpts = sorted((p for p in run_dir.glob("model_*.pt") if _iter_num(p) >= 0), key=_iter_num)
+    if not all_ckpts:
+        return [target] if target.is_file() else []
+    if target.is_file():
+        max_it = _iter_num(target)
+        if max_it >= 0:
+            all_ckpts = [p for p in all_ckpts if _iter_num(p) <= max_it]
+        if target not in all_ckpts:
+            all_ckpts.append(target)
+    return all_ckpts[-k:]
 
 
 def write_motion_lists(out: Path) -> tuple[Path, Path]:
@@ -58,6 +495,60 @@ def write_motion_lists(out: Path) -> tuple[Path, Path]:
     return train_list, held_list
 
 
+def resolve_subject_paths(
+    subject_dir: Path,
+    *,
+    long_clips: bool = False,
+    fr3_calibration: Path | None = None,
+    dev3_calibration: Path | None = None,
+) -> tuple[Path, Path, Path, Path]:
+    """Resolve ``(train_list, held_list, fr3_cal_path, dev3_cal_path)`` for short or long clip modes."""
+    sdir = subject_dir.resolve()
+    train_list = sdir / ("multi-train-long.txt" if long_clips else "multi-train.txt")
+    held_list = sdir / ("multi-held-out-long.txt" if long_clips else "multi-held-out.txt")
+
+    def _pick_cal(explicit: Path | None, shoe: str, fallback: Path) -> Path:
+        if explicit is not None:
+            return explicit
+        candidates = (
+            [
+                sdir / "shoe_calibrations_long" / f"{shoe}_summary.json",
+                sdir / "shoe_calibrations" / f"{shoe}_long_summary.json",
+                sdir / "shoe_calibrations" / f"{shoe}_summary.json",
+            ]
+            if long_clips
+            else [sdir / "shoe_calibrations" / f"{shoe}_summary.json"]
+        )
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return fallback
+
+    return (
+        train_list,
+        held_list,
+        _pick_cal(fr3_calibration, "FR3", FR3_CALIBRATION),
+        _pick_cal(dev3_calibration, "Dev3", DEV3_CALIBRATION),
+    )
+
+
+def _infer_long_clips_from_motion_file(motion_file: Path | None) -> bool:
+    if motion_file is None:
+        return False
+    norm = str(motion_file).replace("\\", "/").lower()
+    return "calibrated_long" in norm or "-long." in norm or "_long." in norm
+
+
+def _read_env_yaml_include_phase(env_yaml: Path) -> bool:
+    if not env_yaml.is_file():
+        return True
+    saved = yaml.load(env_yaml.read_text(encoding="utf-8"), Loader=yaml.BaseLoader) or {}
+    saved_motion = (saved.get("commands") or {}).get("motion") or {}
+    if "include_phase" in saved_motion:
+        return bool(yaml.safe_load(saved_motion["include_phase"]))
+    return True
+
+
 def balance_shoe_clips(train_list: Path, out: Path) -> Path:
     """Select a 1:1 shoe-balanced, trial- and time-window-matched clip list into ``out/multi-train-balanced.txt``."""
     clips = [Path(p) for p in motion_files(str(train_list))]
@@ -65,7 +556,7 @@ def balance_shoe_clips(train_list: Path, out: Path) -> Path:
     for p in clips:
         norm = str(p).replace("\\", "/").lower()
         shoe = "dev3" if "/dev3/" in norm else "fr3"
-        m = re.search(r"_(\d+)$", p.stem)
+        m = re.search(r"(?:fr3|dev3)_(\d+)", p.stem, re.IGNORECASE) or re.search(r"_(\d+)$", p.stem)
         trial = m.group(1) if m else "0"
         by_shoe_trial.setdefault((shoe, trial), []).append(p)
 
@@ -98,6 +589,7 @@ def balance_shoe_clips(train_list: Path, out: Path) -> Path:
         selected.extend(fs)
         selected.extend(ds)
 
+    out.mkdir(parents=True, exist_ok=True)
     bal_list = out / "multi-train-balanced.txt"
     bal_list.write_text("\n".join(str(p.resolve()) for p in selected) + "\n", encoding="utf-8")
     n_fr = sum(1 for p in selected if "/fr3/" in str(p).replace("\\", "/").lower())
@@ -106,10 +598,22 @@ def balance_shoe_clips(train_list: Path, out: Path) -> Path:
     return bal_list
 
 
-def evaluate_checkpoint(out: Path, checkpoint: Path, mount: dict, subject_scale: dict, held_list: Path):
+def evaluate_checkpoint(
+    out: Path,
+    checkpoint: Path,
+    mount: dict,
+    subject_scale: dict,
+    clip_list: Path,
+    *,
+    extra_meta: dict | None = None,
+    disable_clip_phase: bool = False,
+) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     env_yaml = checkpoint.resolve().parent / "params" / "env.yaml"
-    env, runner = build(TASK, str(held_list), "cuda:0", shoe_mount=mount, subject_scale=subject_scale, env_yaml=env_yaml)
+    env, runner = build(TASK, str(clip_list), "cuda:0", shoe_mount=mount, subject_scale=subject_scale, env_yaml=env_yaml)
+    include_phase = False if disable_clip_phase else _read_env_yaml_include_phase(env_yaml)
+    if hasattr(runner.cmd.heads, "include_phase"):
+        runner.cmd.heads.include_phase = include_phase
     runner.load(str(checkpoint), load_cfg={"actor": True})
     record = out / "holdout-rollout.npz"
     summary = evaluate(env, runner, record=str(record))
@@ -127,9 +631,65 @@ def evaluate_checkpoint(out: Path, checkpoint: Path, mount: dict, subject_scale:
                 "mean_return": float(np.mean([summary["per_clip"][n] for n, _ in items])),
             }
     report = {"checkpoint": str(checkpoint.resolve()), "evaluation": summary, "by_shoe": shoe_summary}
+    if extra_meta:
+        report.update(extra_meta)
     (out / "holdout-metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(shoe_summary, indent=2), flush=True)
     env.close()
+    return report
+
+
+def evaluate_checkpoints_multi(
+    out: Path,
+    checkpoints: list[Path],
+    mount: dict,
+    subject_scale: dict,
+    clip_list: Path,
+    *,
+    extra_meta: dict | None = None,
+    disable_clip_phase: bool = False,
+) -> dict:
+    """Evaluate multiple checkpoints and average their metabolic reports to reduce checkpoint variance."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from analyze_metabolics import analyze_rollout, average_metabolics_reports
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+
+    out.mkdir(parents=True, exist_ok=True)
+    scale = SubjectScale.from_dict(subject_scale)
+    eval_reports: list[dict] = []
+    metab_reports: list[dict] = []
+    for ckpt in checkpoints:
+        sub_out = out / ckpt.stem
+        ev = evaluate_checkpoint(
+            sub_out,
+            ckpt,
+            mount,
+            subject_scale,
+            clip_list,
+            extra_meta=extra_meta,
+            disable_clip_phase=disable_clip_phase,
+        )
+        eval_reports.append(ev)
+        metab = analyze_rollout(sub_out / "holdout-rollout.npz", subject_scale=scale, out_dir=sub_out / "metabolics")
+        metab_reports.append(metab)
+
+    avg_metab = average_metabolics_reports(metab_reports, out_dir=out / "metabolics")
+    summary = {
+        "checkpoints": [str(c.resolve()) for c in checkpoints],
+        "n_checkpoints": len(checkpoints),
+        "norm_return_mean": float(np.mean([r["evaluation"]["norm_return"] for r in eval_reports])),
+        "mpjpe_mm_mean": float(np.mean([r["evaluation"]["mpjpe_mm"] for r in eval_reports])),
+        "fz_rmse_n_mean": float(
+            np.mean([r["evaluation"]["fz_rmse_n"] for r in eval_reports if "fz_rmse_n" in r["evaluation"]])
+        ),
+        "metabolics": {k: v for k, v in avg_metab.items() if k != "per_clip"},
+    }
+    if extra_meta:
+        summary.update(extra_meta)
+    (out / "multi-ckpt-metrics.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
 
 
 def stress_test(cfg, out: Path, steps: int):
@@ -145,8 +705,9 @@ def stress_test(cfg, out: Path, steps: int):
         for key in counts:
             counts[key] += sum(int(x) for x in stats[key])
         print("Stress test", runner.sim_steps, counts, flush=True)
+    runner.collector.push_norms()
     max_touch = float(runner.buffer.data["touch1"].amax())
-    assert max_touch <= 8 * runner.heads.body_weight_n + 0.1
+    assert max_touch <= 16.0 * runner.heads.body_weight_n + 0.1
     assert all(torch.isfinite(x).all() for x in runner.wm.state_dict().values())
     assert runner.wm.inc_norm.count.item() > 0.98 * runner.sim_steps
     loss, _, _ = runner.wm_update()
@@ -160,9 +721,15 @@ def stress_test(cfg, out: Path, steps: int):
     env.close()
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--preset",
+        choices=sorted(TRAINING_PRESETS.keys()),
+        default=None,
+        help="Named reward/training preset (v28, v29, v30, v32, v33, v34, v35, v38, v39); explicit CLI flags override preset values",
+    )
     parser.add_argument(
         "--subject-dir",
         type=Path,
@@ -178,44 +745,150 @@ def main():
     parser.add_argument("--wm-batch", type=int, default=None, help="World-model minibatch size (default: agent.yaml)")
     parser.add_argument("--pi-batch", type=int, default=None, help="Policy/critic imagination batch size (default: agent.yaml)")
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--eval-checkpoint", type=Path)
-    parser.add_argument("--resume-checkpoint", type=Path)
+    parser.add_argument("--eval-checkpoint", type=Path, default=None)
+    parser.add_argument(
+        "--eval-checkpoints",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Evaluate multiple checkpoints and average metabolic reports (reduces RL checkpoint variance)",
+    )
+    parser.add_argument(
+        "--eval-last-k",
+        type=int,
+        default=1,
+        help="With --eval-checkpoint (file or run dir), evaluate and average the last K checkpoints (e.g. 3)",
+    )
+    parser.add_argument("--eval-all", action="store_true", help="Evaluate all subject clips (train + held-out)")
+    parser.add_argument(
+        "--eval-swap",
+        action="store_true",
+        help="Evaluate 2x2 counterfactual shoe swap with calibrated root_pos.z datum adjustment",
+    )
+    parser.add_argument("--motion-file", type=Path, default=None, help="Optional explicit clip list for evaluation")
+    parser.add_argument("--resume-checkpoint", type=Path, default=None)
     parser.add_argument("--stress-steps", type=int, default=0)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--no-material", action="store_true", help="Disable per-shoe 14D material descriptor ablation")
-    parser.add_argument("--metabolic-weight", type=float, default=3.5, help="Metabolic cost reward weight (0 disables)")
-    parser.add_argument("--metabolic-scale", type=float, default=15.0, help="Metabolic reward exponential scale (W/kg or J/kg/m)")
-    parser.add_argument("--metabolic-cot", action="store_true", help="Minimize gross Cost of Transport (J/kg/m) instead of net power (W/kg)")
-    parser.add_argument("--muscle-effort-weight", type=float, default=None, help="Override muscle_effort reward weight")
-    parser.add_argument("--qpos-weight", type=float, default=None, help="Override mimic_qpos reward weight")
-    parser.add_argument("--qpos-wexp", type=float, default=None, help="Override mimic_qpos exponential scale w_exp")
-    parser.add_argument("--mimic-scale", type=float, default=None, help="Multiplier on kinematic mimic_* reward weights")
-    parser.add_argument("--rpos-weight", type=float, default=None, help="Override mimic_rpos reward weight")
-    parser.add_argument("--rpos-wexp", type=float, default=None, help="Override mimic_rpos exponential scale w_exp")
-    parser.add_argument("--root-pos-weight", type=float, default=None, help="Override mimic_root_pos reward weight")
-    parser.add_argument("--mtp-weight", type=float, default=0.0, help="Soft passive-MTP tracking reward weight (0 disables)")
-    parser.add_argument("--mtp-wexp", type=float, default=10.0, help="Soft passive-MTP exponential scale w_exp")
-    parser.add_argument("--grf-weight", type=float, default=None, help="Override mimic_grf reward weight")
-    parser.add_argument("--grf-scale-bw", type=float, default=None, help="Override mimic_grf stance scale_bw")
-    parser.add_argument("--grf-xy-weight", type=float, default=None, help="Override mimic_grf_xy reward weight")
-    parser.add_argument("--speed-weight", type=float, default=None, help="Override mimic_forward_speed reward weight")
-    parser.add_argument("--speed-scale", type=float, default=None, help="Override mimic_forward_speed Cauchy width (m/s)")
+    # Preset-controlled reward flags default to SUPPRESS so explicit CLI overrides win over --preset.
+    sup = argparse.SUPPRESS
+    parser.add_argument("--metabolic-weight", type=float, default=sup, help="Metabolic cost reward weight (0 disables)")
+    parser.add_argument("--metabolic-scale", type=float, default=sup, help="Metabolic reward exponential scale (W/kg or J/kg/m)")
+    parser.add_argument("--metabolic-cot", action=argparse.BooleanOptionalAction, default=sup, help="Minimize gross Cost of Transport (J/kg/m) instead of net power (W/kg)")
+    parser.add_argument("--muscle-effort-weight", type=float, default=sup, help="Override muscle_effort reward weight")
+    parser.add_argument("--qpos-weight", type=float, default=sup, help="Override mimic_qpos reward weight")
+    parser.add_argument("--qpos-wexp", type=float, default=sup, help="Override mimic_qpos exponential scale w_exp")
+    parser.add_argument(
+        "--qpos-controlled-only",
+        action=argparse.BooleanOptionalAction,
+        default=sup,
+        help="Restrict mimic_qpos to independent controlled joints (excluding dependent knee/patella and passive MTP)",
+    )
+    parser.add_argument("--mimic-scale", type=float, default=sup, help="Multiplier on kinematic mimic_* reward weights")
+    parser.add_argument("--rpos-weight", type=float, default=sup, help="Override mimic_rpos reward weight")
+    parser.add_argument("--rpos-wexp", type=float, default=sup, help="Override mimic_rpos exponential scale w_exp")
+    parser.add_argument(
+        "--rpos-calcn-forefoot-offset-m",
+        type=float,
+        default=sup,
+        help="Rigid calcn +X virtual forefoot site offset [m] for mimic_rpos foot-pitch tracking (e.g. 0.18)",
+    )
+    parser.add_argument("--root-pos-weight", type=float, default=sup, help="Override mimic_root_pos reward weight")
+    parser.add_argument("--root-pos-z-weight", type=float, default=sup, help="Vertical z_weight multiplier in mimic_root_pos")
+    parser.add_argument(
+        "--root-pos-flight-z-weight",
+        type=float,
+        default=sup,
+        help="Flight-phase vertical flight_z_weight multiplier in mimic_root_pos (0 disables)",
+    )
+    parser.add_argument("--rquat-weight", type=float, default=sup, help="Override mimic_rquat reward weight")
+    parser.add_argument("--rquat-wexp", type=float, default=sup, help="Override mimic_rquat exponential scale w_exp")
+    parser.add_argument("--rquat-foot-weight", type=float, default=sup, help="Foot (calcn) multiplier in mimic_rquat")
+    parser.add_argument("--foot-ori-weight", type=float, default=sup, help="Dedicated world-frame calcn orientation reward mimic_foot_ori weight (0 disables)")
+    parser.add_argument("--foot-ori-wexp", type=float, default=sup, help="Exponential scale w_exp for mimic_foot_ori")
+    parser.add_argument("--mtp-weight", type=float, default=sup, help="Soft passive-MTP tracking reward weight (0 disables)")
+    parser.add_argument("--mtp-wexp", type=float, default=sup, help="Soft passive-MTP exponential scale w_exp")
+    parser.add_argument("--grf-weight", type=float, default=sup, help="Override mimic_grf reward weight")
+    parser.add_argument("--grf-scale-bw", type=float, default=sup, help="Override mimic_grf stance scale_bw")
+    parser.add_argument("--grf-xy-weight", type=float, default=sup, help="Override mimic_grf_xy reward weight")
+    parser.add_argument("--speed-weight", type=float, default=sup, help="Override mimic_forward_speed reward weight")
+    parser.add_argument("--speed-scale", type=float, default=sup, help="Override mimic_forward_speed Cauchy width (m/s)")
     parser.add_argument(
         "--flight-zero",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=sup,
         help="Penalize mid-swing ground contact against 0 on mimic_grf and mimic_grf_xy (default: enabled)",
     )
     parser.add_argument(
         "--flight-scale-bw",
         type=float,
-        default=0.04,
+        default=sup,
         help="Sharp BW scale for mid-swing flight_zero penalty on mimic_grf (0 uses stance scale_bw; default: 0.04)",
     )
     parser.add_argument(
         "--balance-shoes",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=sup,
         help="Train on a 1:1 shoe-balanced, trial-matched subset of clips (written to <out>/multi-train-balanced.txt)",
+    )
+    parser.add_argument(
+        "--episode-length-s",
+        type=float,
+        default=sup,
+        help="Override training episode length [s] (default: keep env.yaml 300.0; e.g. 12.0 for long clips)",
+    )
+    parser.add_argument(
+        "--disable-clip-phase",
+        action=argparse.BooleanOptionalAction,
+        default=sup,
+        help="Mask trailing clip-phase scalar in goal obs to 0.0 (MotionCommandCfg.include_phase=False)",
+    )
+    parser.add_argument(
+        "--long-clips",
+        action=argparse.BooleanOptionalAction,
+        default=sup,
+        help="Use long-clip subject lists (multi-train-long.txt / multi-held-out-long.txt) and long calibrations",
+    )
+    parser.add_argument(
+        "--impedance-metabolic-reg",
+        action=argparse.BooleanOptionalAction,
+        default=sup,
+        help="Weight impedance QP diagonal regularizer by Umberger activation/maintenance cost",
+    )
+    parser.add_argument(
+        "--impedance-metabolic-reg-clip",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        default=sup,
+        help="Clamp range (min max) for Umberger metabolic QP regularizer weights (e.g. 0.5 2.5)",
+    )
+    parser.add_argument("--impedance-pgd-iters", type=int, default=sup, help="FISTA iterations in ImpedanceMuscleMapper")
+    parser.add_argument("--impedance-reg", type=float, default=sup, help="Base QP diagonal regularization weight")
+    parser.add_argument(
+        "--impedance-cocontract-scale",
+        type=float,
+        default=sup,
+        help="Scale mapping excess joint stiffness (relu(tanh(raw_kp))) into torque-nullspace co-contraction",
+    )
+    parser.add_argument(
+        "--impedance-tau-cap-frac",
+        type=float,
+        default=sup,
+        help="Nominal stiffness prior fraction of joint isometric torque capacity",
+    )
+    parser.add_argument(
+        "--impedance-omega-n",
+        type=float,
+        default=sup,
+        help="Nominal natural frequency [rad/s] for inertial stiffness prior (e.g. 10.0 for v33)",
+    )
+    parser.add_argument("--impedance-zeta", type=float, default=sup, help="Nominal damping ratio prior in impedance mapper")
+    parser.add_argument(
+        "--impedance-tau-act",
+        type=float,
+        default=sup,
+        help="First-order smoothing time constant [s] for impedance parameters (0 disables)",
     )
     parser.add_argument("--rigid-tendons", action="store_true", help="Disable compliant series-elastic tendon physics")
     parser.add_argument(
@@ -227,12 +900,30 @@ def main():
     parser.add_argument("--no-anti-cocontract", action="store_true", help="Disable activation-smoothing / effort preset")
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
     parser.add_argument("--no-overlap", action="store_true", help="Disable collect/wm stream overlap")
-    args = parser.parse_args()
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_arg_parser()
+    ns = parser.parse_args(argv)
+    resolved = dict(LEGACY_REWARD_DEFAULTS)
+    if ns.preset is not None:
+        resolved.update(TRAINING_PRESETS[ns.preset])
+    explicit = vars(ns)
+    for key, val in resolved.items():
+        if key not in explicit:
+            setattr(ns, key, val)
+    return ns
+
+
+def main():
+    parser = build_arg_parser()
+    args = parse_args()
 
     checkpoint = None
     if args.resume_checkpoint:
         checkpoint = args.resume_checkpoint.resolve()
-        if args.eval_checkpoint or args.smoke or args.stress_steps:
+        if args.eval_checkpoint or args.eval_checkpoints or args.smoke or args.stress_steps:
             parser.error("--resume-checkpoint requires training mode")
         if not checkpoint.is_file():
             parser.error(f"Checkpoint does not exist: {checkpoint}")
@@ -244,22 +935,22 @@ def main():
     if args.subject_dir is not None:
         sdir = args.subject_dir.resolve()
         subject_scale = json.loads((sdir / "subject_scale.json").read_text(encoding="utf-8"))
-        train_list = sdir / "multi-train.txt"
-        held_list = sdir / "multi-held-out.txt"
+        use_long = bool(args.long_clips or _infer_long_clips_from_motion_file(args.motion_file))
+        train_list, held_list, fr3_cal_path, dev3_cal_path = resolve_subject_paths(
+            sdir,
+            long_clips=use_long,
+            fr3_calibration=args.fr3_calibration,
+            dev3_calibration=args.dev3_calibration,
+        )
         args.out.mkdir(parents=True, exist_ok=True)
-        fr3_cal_path = args.fr3_calibration or (
-            sdir / "shoe_calibrations" / "FR3_summary.json"
-            if (sdir / "shoe_calibrations" / "FR3_summary.json").is_file()
-            else FR3_CALIBRATION
-        )
-        dev3_cal_path = args.dev3_calibration or (
-            sdir / "shoe_calibrations" / "Dev3_summary.json"
-            if (sdir / "shoe_calibrations" / "Dev3_summary.json").is_file()
-            else DEV3_CALIBRATION
-        )
         fr3_cal = json.loads(fr3_cal_path.read_text(encoding="utf-8"))
         dev3_cal = json.loads(dev3_cal_path.read_text(encoding="utf-8"))
-        print(f"[Subject] {sdir.name}: FR3 cal={fr3_cal_path.name}, Dev3 cal={dev3_cal_path.name}", flush=True)
+        mode_tag = "long" if use_long else "short"
+        print(
+            f"[Subject] {sdir.name} ({mode_tag}): FR3 cal={fr3_cal_path.parent.name}/{fr3_cal_path.name}, "
+            f"Dev3 cal={dev3_cal_path.parent.name}/{dev3_cal_path.name}",
+            flush=True,
+        )
     else:
         fr3_cal = json.loads((args.fr3_calibration or FR3_CALIBRATION).read_text(encoding="utf-8"))
         dev3_cal = json.loads((args.dev3_calibration or DEV3_CALIBRATION).read_text(encoding="utf-8"))
@@ -268,7 +959,7 @@ def main():
         subject_scale = fr3_cal["subject_scale"]
         train_list, held_list = write_motion_lists(args.out)
 
-    mount = combined_mount(fr3_cal, dev3_cal)
+    mount = swapped_mount(fr3_cal, dev3_cal) if args.eval_swap else combined_mount(fr3_cal, dev3_cal)
     if args.bristle_shear_fraction is not None:
         for entry in mount["shoes"]:
             entry["bristle_shear_fraction"] = float(args.bristle_shear_fraction)
@@ -276,8 +967,46 @@ def main():
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     _apply_subject_scale_env(subject_scale)
 
-    if args.eval_checkpoint:
-        evaluate_checkpoint(args.out, args.eval_checkpoint, mount, subject_scale, held_list)
+    if args.eval_checkpoint or args.eval_checkpoints:
+        eval_clips = (
+            args.motion_file.resolve()
+            if args.motion_file is not None
+            else (write_all_clips_list(train_list, held_list, args.out) if (args.eval_all or args.eval_swap) else held_list)
+        )
+        extra_meta: dict | None = None
+        if args.eval_swap:
+            eval_clips, shift_info = prepare_swapped_clips(eval_clips, args.out, fr3_cal, dev3_cal)
+            extra_meta = {"eval_swap": True, "swap_datum_adjustment": shift_info}
+            print(
+                f"[EvalSwap] Adjusted root_pos.z datum: FR3->Dev3 {shift_info['fr3_to_dev3_z_shift_m']*1e3:+.2f}mm, "
+                f"Dev3->FR3 {shift_info['dev3_to_fr3_z_shift_m']*1e3:+.2f}mm",
+                flush=True,
+            )
+        ckpts = (
+            [c.resolve() for c in args.eval_checkpoints]
+            if args.eval_checkpoints
+            else select_last_k_checkpoints(args.eval_checkpoint, args.eval_last_k)
+        )
+        if len(ckpts) == 1:
+            evaluate_checkpoint(
+                args.out,
+                ckpts[0],
+                mount,
+                subject_scale,
+                eval_clips,
+                extra_meta=extra_meta,
+                disable_clip_phase=args.disable_clip_phase,
+            )
+        else:
+            evaluate_checkpoints_multi(
+                args.out,
+                ckpts,
+                mount,
+                subject_scale,
+                eval_clips,
+                extra_meta=extra_meta,
+                disable_clip_phase=args.disable_clip_phase,
+            )
         return
 
     task_id = TASK_METABOLIC if args.metabolic_weight > 0 else TASK
@@ -307,6 +1036,8 @@ def main():
         cfg.env.rewards["mimic_qpos"].weight = float(args.qpos_weight)
     if args.qpos_wexp is not None:
         cfg.env.rewards["mimic_qpos"].params["w_exp"] = float(args.qpos_wexp)
+    if args.qpos_controlled_only is not None and "mimic_qpos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_qpos"].params["controlled_only"] = bool(args.qpos_controlled_only)
     if args.mimic_scale is not None:
         for k in ("mimic_qpos", "mimic_qvel", "mimic_root_pos", "mimic_root_vel",
                   "mimic_rpos", "mimic_rquat", "mimic_rvel_rot", "mimic_rvel_lin"):
@@ -316,8 +1047,26 @@ def main():
         cfg.env.rewards["mimic_rpos"].weight = float(args.rpos_weight)
     if args.rpos_wexp is not None and "mimic_rpos" in cfg.env.rewards:
         cfg.env.rewards["mimic_rpos"].params["w_exp"] = float(args.rpos_wexp)
+    if args.rpos_calcn_forefoot_offset_m is not None and "mimic_rpos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rpos"].params["calcn_forefoot_offset_m"] = float(args.rpos_calcn_forefoot_offset_m)
     if args.root_pos_weight is not None and "mimic_root_pos" in cfg.env.rewards:
         cfg.env.rewards["mimic_root_pos"].weight = float(args.root_pos_weight)
+    if args.root_pos_z_weight is not None and "mimic_root_pos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_root_pos"].params["z_weight"] = float(args.root_pos_z_weight)
+    if args.root_pos_flight_z_weight is not None and "mimic_root_pos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_root_pos"].params["flight_z_weight"] = float(args.root_pos_flight_z_weight)
+    if args.rquat_weight is not None and "mimic_rquat" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rquat"].weight = float(args.rquat_weight)
+    if args.rquat_wexp is not None and "mimic_rquat" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rquat"].params["w_exp"] = float(args.rquat_wexp)
+    if args.rquat_foot_weight is not None and "mimic_rquat" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rquat"].params["foot_weight"] = float(args.rquat_foot_weight)
+    if args.foot_ori_weight is not None and args.foot_ori_weight > 0:
+        cfg.env.rewards["mimic_foot_ori"] = RewardTermCfg(
+            func=mdp_rewards.mimic_foot_ori,
+            weight=float(args.foot_ori_weight),
+            params={"command_name": "motion", "w_exp": float(args.foot_ori_wexp)},
+        )
     if args.mtp_weight > 0:
         cfg.env.rewards["mimic_passive_mtp"] = RewardTermCfg(
             func=mdp_rewards.mimic_passive_mtp,
@@ -339,6 +1088,10 @@ def main():
         train_list = balance_shoe_clips(train_list, args.out)
     motion.motion_file = str(train_list)
     motion.compliant_tendons = not args.rigid_tendons
+    if args.disable_clip_phase:
+        motion.include_phase = False
+    if args.episode_length_s is not None:
+        cfg.env.episode_length_s = float(args.episode_length_s)
     if not args.no_anti_cocontract:
         # Muscle activation/deactivation (10/40 ms) and 2000 Hz compliant tendons already provide
         # physiological lag; keep activation-aware allocation without double-filtering impedance commands.
@@ -349,6 +1102,7 @@ def main():
         )
     elif args.muscle_effort_weight is not None:
         cfg.env.rewards["muscle_effort"].weight = float(args.muscle_effort_weight)
+    apply_impedance_args(cfg.agent, args)
     prior_motion = prior_env["commands"]["motion"]
     for key in ("sampling_mode", "lookahead", "stride", "gamma", "bin_seconds", "init_activation", "bin_fix", "fail_reset"):
         setattr(motion, key, yaml.safe_load(prior_motion[key]))

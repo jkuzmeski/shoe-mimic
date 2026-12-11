@@ -84,10 +84,22 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     """First-order lag time constant [s] smoothing impedance parameters across steps (ImpedanceMimic: 50 ms; 0: off)."""
     impedance_zeta: float = 0.9
     """Nominal damping ratio prior in ``ImpedanceMuscleMapper``."""
+    impedance_omega_n: float = 15.0
+    """Nominal natural frequency prior [rad/s] for the inertial stiffness term ``omega_n^2 * I_diag``."""
     impedance_tau_cap_frac: float = 0.12
     """Minimum stiffness prior as a fraction of joint isometric torque capacity."""
     impedance_act_aware: bool = True
     """Solve impedance muscle allocation in step-mean activation bounds ``[a_min, a_max]`` instead of raw excitations."""
+    impedance_metabolic_reg: bool = False
+    """Weight the impedance QP diagonal regularizer by normalized Umberger activation/maintenance heat cost."""
+    impedance_metabolic_reg_clip: tuple[float, float] = (0.2, 6.0)
+    """Min/max clip bounds on normalized Umberger muscle regularizer weights before mean-1 renormalization."""
+    impedance_pgd_iters: int = 8
+    """Number of FISTA iterations inside ``ImpedanceMuscleMapper`` (12-16 recommended with metabolic_reg / cocontract)."""
+    impedance_reg: float = 1e-2
+    """Base diagonal QP regularization weight in ``ImpedanceMuscleMapper``."""
+    impedance_cocontract_scale: float = 0.0
+    """Map excess positive joint stiffness (``raw_kp > 0``) into torque-nullspace agonist+antagonist co-contraction (0: off)."""
     grf_warmup_iters: int = 0
     """Hold ``mimic_grf*`` weights at ``grf_init_scale`` for this many iterations before annealing up."""
     grf_curriculum_iters: int = 0

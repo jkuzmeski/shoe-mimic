@@ -2,14 +2,15 @@
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.metrics_manager import MetricsTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
 from muscle_supermimic.assets.robots import get_mshuman700_cfg
-from muscle_supermimic.tasks.tracking.mdp import MotionCommandCfg
+from muscle_supermimic.tasks.tracking.mdp import MotionCommandCfg, mimic_foot_ori
 from muscle_supermimic.tasks.tracking.mdp.shoe_contact import ShoeContactCfg, passive_mtp_stop
 from muscle_supermimic.tasks.tracking.mdp.terminations import bad_passive_shoe_state
-from muscle_supermimic.tasks.tracking.tracking_env_cfg import make_tracking_env_cfg
+from muscle_supermimic.tasks.tracking.tracking_env_cfg import CMD, make_tracking_env_cfg
 
 # MuscleMimic's 17 mimic sites (pelvis first: the main site) as body frames, whose origins sit at the joints the sites
 # mark: hips, knees, ankles, toes, the trunk above the lumbar/thoracic joints, head, shoulders, elbows, wrists.
@@ -36,6 +37,7 @@ def mshuman700_flat_tracking_env_cfg(
       digital_shoes: weld the toes and use the two Digital Shoe artifacts for foot contact.
     """
     cfg = make_tracking_env_cfg(muscle_obs=muscle_obs)
+    cfg.rewards["mimic_foot_ori"] = RewardTermCfg(func=mimic_foot_ori, weight=0.0, params={**CMD, "w_exp": 15.0})
     cfg.scene.entities = {
         "robot": get_mshuman700_cfg(
             lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes, passive_mtp=passive_mtp,

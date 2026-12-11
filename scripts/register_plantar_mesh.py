@@ -11,14 +11,14 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
-from scipy.optimize import least_squares, minimize
+from scipy.optimize import minimize
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 import trimesh
 
 from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M
 from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec
-from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mount_rotation, mounted_anchors
+from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mounted_anchors
 
 
 PLANTAR_NORMAL_Z = -0.10
@@ -42,96 +42,6 @@ def plantar_height(vertices: np.ndarray, xy: np.ndarray) -> np.ndarray:
     )
     z[outside] = np.nan
     return z
-
-
-def fit_plantar_surface(vertices, triangles, anchors, rest, bonded, spacing, heel_center_z, foot_x_bounds, lower_mm=6.0):
-    """Register footprint, then seat the sole using its heel and forefoot heights."""
-    vertices = vertices - vertices.mean(axis=0)
-    directions = np.linspace(0, 2 * np.pi, 72, endpoint=False)
-    directions = np.column_stack((np.cos(directions), np.sin(directions)))
-    target = anchors[bonded, :2]
-    target_support = (target @ directions.T).max(axis=0) + spacing * 0.5
-
-    def planar_error(fit):
-        x, y, yaw, scale = fit
-        xy = vertices[:, :2] @ mount_rotation(yaw_deg=yaw)[:2, :2].T
-        return scale * (xy @ directions.T).max(axis=0) + directions @ (x, y) - target_support
-
-    x0, y0 = (target.min(axis=0) + target.max(axis=0)) * 0.5
-    fit = least_squares(
-        planar_error, [x0, y0, 0, 1], bounds=([-np.inf, -np.inf, -40, 0.65], [np.inf, np.inf, 40, 1.35]),
-        x_scale=[0.06, 0.06, 10, 0.20],
-    )
-    x, y, yaw, scale = fit.x
-    oriented = scale * vertices @ mount_rotation(yaw_deg=yaw).T
-    oriented[:, :2] += (x, y)
-    # The old bond mask spans the loaded area, not the full foot length.
-    # Preserve the fitted width and heel curvature while matching MS-Human length.
-    length_factor = np.ptp(foot_x_bounds) / np.ptp(oriented[:, 0])
-    oriented[:, 0] = foot_x_bounds[0] + (oriented[:, 0] - oriented[:, 0].min()) * length_factor
-
-    top_z = anchors[:, 2] + rest
-    gap = plantar_height(oriented, anchors[:, :2]) - top_z
-    x_anchors = anchors[:, 0]
-    heel, forefoot = np.quantile(x_anchors[bonded], [0.30, 0.67])
-    heel_cells = (x_anchors < heel) & bonded & np.isfinite(gap)
-    fore_cells = (x_anchors > forefoot) & bonded & np.isfinite(gap)
-    if min(heel_cells.sum(), fore_cells.sum()) < 10:
-        raise ValueError("The scan does not cover enough of the heel and forefoot to register it")
-    slope = (np.quantile(gap[fore_cells], 0.10) - np.quantile(gap[heel_cells], 0.10)) / (
-        np.median(x_anchors[fore_cells]) - np.median(x_anchors[heel_cells])
-    )
-    pitch = float(np.degrees(-np.arctan(slope)))
-    center = oriented.mean(axis=0)
-    oriented = (oriented - center) @ mount_rotation(pitch_deg=pitch).T + center
-
-    gap = plantar_height(oriented, anchors[:, :2]) - top_z
-    y_anchors = anchors[:, 1]
-    lo_y, hi_y = np.quantile(y_anchors[bonded], [0.25, 0.75])
-    neg_cells = (y_anchors < lo_y) & bonded & np.isfinite(gap)
-    pos_cells = (y_anchors > hi_y) & bonded & np.isfinite(gap)
-    roll = 0.0
-    if min(neg_cells.sum(), pos_cells.sum()) >= 10:
-        roll_slope = (np.quantile(gap[pos_cells], 0.10) - np.quantile(gap[neg_cells], 0.10)) / (
-            np.median(y_anchors[pos_cells]) - np.median(y_anchors[neg_cells])
-        )
-        roll = float(np.degrees(-np.arctan(roll_slope)))
-        center = oriented.mean(axis=0)
-        oriented = (oriented - center) @ mount_rotation(roll_deg=roll).T + center
-
-    outsole_lo, outsole_hi = anchors[:, :2].min(axis=0), anchors[:, :2].max(axis=0)
-    foot_lo, foot_hi = oriented[:, :2].min(axis=0), oriented[:, :2].max(axis=0)
-    center_shift = (outsole_lo + outsole_hi - foot_lo - foot_hi) * 0.5
-    oriented[:, :2] += center_shift
-    gap = plantar_height(oriented, anchors[:, :2]) - top_z
-    shift = -np.nanmin(gap) - float(lower_mm) / 1000.0
-    oriented[:, 2] += shift
-    gap += shift
-
-    faces = oriented[triangles]
-    normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
-    plantar = normals[:, 2] < PLANTAR_NORMAL_Z * np.linalg.norm(normals, axis=1)
-    # The convex hull includes the lower leg. Cut the downward-facing patch at
-    # the model heel capsule center so rays cannot press on the ankle.
-    patch_vertices, patch_faces, _ = trimesh.intersections.slice_faces_plane(
-        oriented, triangles[plantar], [0, 0, -1], [0, 0, heel_center_z],
-    )
-    gap[(top_z + gap > heel_center_z) | (gap > PLANTAR_RAY_MAX_GAP_M)] = np.nan
-    return oriented, patch_vertices, patch_faces, gap, {
-        "base_scale": float(scale), "longitudinal_stretch": float(length_factor),
-        "yaw_deg": float(yaw), "seating_pitch_deg": pitch, "seating_roll_deg": roll,
-        "lower_from_first_touch_mm": float(lower_mm),
-        "reference_foot_length_mm": float(np.ptp(foot_x_bounds) * 1000),
-        "fitted_length_mm": float(np.ptp(oriented[:, 0]) * 1000),
-        "fitted_width_mm": float(np.ptp(oriented[:, 1]) * 1000),
-        "outsole_center_shift_xy_mm": (center_shift * 1000).tolist(),
-        "symmetric_outsole_margin_xy_mm": ((outsole_hi - outsole_lo - (foot_hi - foot_lo)) * 500).tolist(),
-        "initial_footprint_support_rmse_mm": float(np.sqrt(np.mean(fit.fun**2)) * 1000),
-        "plantar_ray_max_gap_mm": float(PLANTAR_RAY_MAX_GAP_M * 1000),
-        "plantar_cutoff_at_heel_center_mm": float(heel_center_z * 1000),
-        "ray_hits": int(np.isfinite(gap).sum()),
-        "neutral_gap_mm_quantiles": (np.nanpercentile(gap, [0, 10, 25, 50, 75, 90, 100]) * 1000).tolist(),
-    }
 
 
 def transform_mesh(
@@ -796,37 +706,25 @@ def main():
     results = {}
     for name in ("right", "left"):
         sd = sides[name]
-        if args.auto_plantar:
-            pos, eul, scl = fit_plantar_auto(
-                sd["base_centered"], sd["faces"], sd["anchors"], sd["rest"], sd["bonded"],
-                sd["spacing"], sd["heel_center_z"], sd["foot_x_bounds"], lower_mm=args.lower_mm,
-            )
-            fitted = transform_mesh(sd["base_centered"], pos, eul, scl)
-            pv, pf, gap = extract_plantar_patch(fitted, sd["faces"], sd["anchors"], sd["top_z"], sd["heel_center_z"])
-            st = _registration_stats(gap, sd["anchors"], sd["area"], sd["side"])
-            info = {
-                "pose_pos_m": pos.tolist(), "pose_euler_xyz_deg": eul.tolist(), "pose_scales": scl.tolist(),
-                "lower_from_first_touch_mm": float(args.lower_mm),
-                "fitted_length_mm": float(np.ptp(fitted[:, 0]) * 1000.0),
-                "fitted_width_mm": float(np.ptp(fitted[:, 1]) * 1000.0),
-                "ray_hits": st["hits"], "area_within_5mm_cm2": st["area5"],
-                "area_by_region_cm2": {"heel": st["heel5"], "midfoot": st["mid5"], "forefoot": st["fore5"]},
-                "medial_free_cols": st["med_free"], "lateral_free_cols": st["lat_free"],
-            }
-        else:
-            verts = sd["base_centered"] + np.asarray(source.vertices).mean(axis=0) * np.array([1.0, 1.0 if sd["side"] == args.source_side else -1.0, 1.0])
-            fitted, pv, pf, gap, info = fit_plantar_surface(
-                verts, sd["faces"], sd["anchors"], sd["rest"], sd["bonded"], sd["spacing"],
-                sd["heel_center_z"], sd["foot_x_bounds"], lower_mm=args.lower_mm,
-            )
+        pos, eul, scl = fit_plantar_auto(
+            sd["base_centered"], sd["faces"], sd["anchors"], sd["rest"], sd["bonded"],
+            sd["spacing"], sd["heel_center_z"], sd["foot_x_bounds"], lower_mm=args.lower_mm,
+        )
+        fitted = transform_mesh(sd["base_centered"], pos, eul, scl)
+        pv, pf, gap = extract_plantar_patch(fitted, sd["faces"], sd["anchors"], sd["top_z"], sd["heel_center_z"])
+        st = _registration_stats(gap, sd["anchors"], sd["area"], sd["side"])
+        info = {
+            "pose_pos_m": pos.tolist(), "pose_euler_xyz_deg": eul.tolist(), "pose_scales": scl.tolist(),
+            "lower_from_first_touch_mm": float(args.lower_mm),
+            "fitted_length_mm": float(np.ptp(fitted[:, 0]) * 1000.0),
+            "fitted_width_mm": float(np.ptp(fitted[:, 1]) * 1000.0),
+            "ray_hits": st["hits"], "area_within_5mm_cm2": st["area5"],
+            "area_by_region_cm2": {"heel": st["heel5"], "midfoot": st["mid5"], "forefoot": st["fore5"]},
+            "medial_free_cols": st["med_free"], "lateral_free_cols": st["lat_free"],
+        }
         results[name] = (fitted, pv, pf, gap, info)
 
-    method = (
-        "Plantar-only auto-fit + bounded local polish around sole footprint."
-        if args.auto_plantar else
-        "Convex footprint fit, MS-Human length, recentered outsole bounds, unloaded heel/forefoot seating, "
-        "and a plantar cut at the heel capsule center."
-    )
+    method = "Plantar-only auto-fit + bounded local polish around sole footprint."
     output = _export_registration(args.out, cfg, args.mesh, args.source_side, args.shoe_calibration, sides, results, method)
     print(json.dumps(json.loads(output.read_text(encoding="utf-8"))["plantar_registration"], indent=2))
     print(f"Saved {output}")
