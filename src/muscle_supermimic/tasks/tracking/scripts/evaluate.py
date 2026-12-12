@@ -75,23 +75,101 @@ def _clips_have_force_targets(motion_path: str) -> tuple[bool, bool]:
     return True, has_xy
 
 
+def _parse_reward_func_tags(yaml_text: str) -> dict[str, str]:
+    """Extract ``!!python/name:...`` tags for ``rewards.<name>.func`` without executing arbitrary YAML."""
+    tags: dict[str, str] = {}
+    root = yaml.compose(yaml_text)
+    if not isinstance(root, yaml.MappingNode):
+        return tags
+    for k_node, v_node in root.value:
+        if k_node.value == "rewards" and isinstance(v_node, yaml.MappingNode):
+            for r_key, r_val in v_node.value:
+                if not isinstance(r_val, yaml.MappingNode):
+                    continue
+                for f_key, f_val in r_val.value:
+                    if f_key.value == "func" and isinstance(f_val.tag, str) and "python/name:" in f_val.tag:
+                        tags[str(r_key.value)] = f_val.tag.split("python/name:", 1)[1]
+    return tags
+
+
+def _resolve_reward_func(name: str, func_path: str | None):
+    """Safely resolve a reward function from ``muscle_supermimic.tasks.tracking.mdp.rewards``."""
+    from muscle_supermimic.tasks.tracking.mdp import rewards as mdp_rewards
+
+    if func_path:
+        prefix = "muscle_supermimic.tasks.tracking.mdp.rewards."
+        if not func_path.startswith(prefix):
+            raise ValueError(f"Unsupported reward function path for {name!r}: {func_path!r}")
+        attr = func_path[len(prefix) :]
+        fn = getattr(mdp_rewards, attr, None)
+        if fn is None:
+            raise ValueError(f"Reward function {func_path!r} for term {name!r} not found")
+        return fn
+    fn = getattr(mdp_rewards, name, None)
+    if fn is None:
+        raise ValueError(f"Cannot resolve reward function for saved term {name!r}")
+    return fn
+
+
 def _apply_env_yaml_rewards(cfg, env_yaml: str | Path | None) -> None:
-    """Apply saved training reward weights and params from a run's ``params/env.yaml``."""
+    """Restore full saved training reward specification from ``params/env.yaml`` and assert parity."""
     if env_yaml is None:
         return
     path = Path(env_yaml)
     if not path.is_file():
         return
-    saved = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader) or {}
+    from mjlab.managers.reward_manager import RewardTermCfg
+
+    text = path.read_text(encoding="utf-8")
+    saved = yaml.load(text, Loader=yaml.BaseLoader) or {}
     saved_rewards = saved.get("rewards") or {}
-    for name, reward in cfg.rewards.items():
-        if name not in saved_rewards:
+    func_tags = _parse_reward_func_tags(text)
+    is_full_spec = bool(saved_rewards) and all(isinstance(s, dict) and "func" in s for s in saved_rewards.values())
+
+    if is_full_spec:
+        for extra in [k for k in list(cfg.rewards) if k not in saved_rewards]:
+            cfg.rewards.pop(extra)
+
+    expected: dict[str, tuple[float | None, dict | None]] = {}
+    for name, spec in saved_rewards.items():
+        if not isinstance(spec, dict):
             continue
-        spec = saved_rewards[name]
-        if "weight" in spec:
-            reward.weight = float(spec["weight"])
-        if isinstance(spec.get("params"), dict):
-            reward.params = {key: yaml.safe_load(value) for key, value in spec["params"].items()}
+        w = float(spec["weight"]) if "weight" in spec else None
+        params = (
+            {key: yaml.safe_load(value) for key, value in spec["params"].items()}
+            if isinstance(spec.get("params"), dict)
+            else None
+        )
+        expected[name] = (w, params)
+        if name in cfg.rewards:
+            reward = cfg.rewards[name]
+            if w is not None:
+                reward.weight = w
+            if params is not None:
+                reward.params = params
+        else:
+            fn = _resolve_reward_func(name, func_tags.get(name))
+            cfg.rewards[name] = RewardTermCfg(
+                func=fn,
+                weight=0.0 if w is None else w,
+                params={} if params is None else params,
+            )
+
+    if is_full_spec:
+        assert set(cfg.rewards) == set(saved_rewards), (
+            f"Eval reward terms mismatch saved env.yaml: {sorted(cfg.rewards)} vs {sorted(saved_rewards)}"
+        )
+    for name, (w, params) in expected.items():
+        assert name in cfg.rewards, f"Missing restored reward term {name!r}"
+        if w is not None:
+            assert math.isclose(float(cfg.rewards[name].weight), w, rel_tol=1e-6, abs_tol=1e-9), (
+                f"Reward weight parity failed for {name!r}: {cfg.rewards[name].weight} != {w}"
+            )
+        if params is not None:
+            assert cfg.rewards[name].params == params, (
+                f"Reward params parity failed for {name!r}: {cfg.rewards[name].params} != {params}"
+            )
+
     saved_motion = (saved.get("commands") or {}).get("motion") or {}
     if "motion" in cfg.commands:
         for key in ("compliant_tendons", "include_phase"):
@@ -291,6 +369,45 @@ def _grf_metrics(grf_acc: dict | None, names) -> dict:
     return {**out, "_grf_per_clip": per}
 
 
+def _reward_component_bucket(name: str) -> str:
+    if name.startswith("mimic_grf"):
+        return "grf"
+    if "metabolic" in name:
+        return "metabolism"
+    if "effort" in name:
+        return "effort"
+    if name.startswith("mimic_"):
+        return "motion"
+    return "other"
+
+
+def _reward_component_summary(
+    term_ret: torch.Tensor,
+    reward_names: list[str],
+    eff_steps: torch.Tensor,
+    max_step_reward: float,
+) -> dict:
+    """Summarize per-term and grouped (motion, grf, effort, metabolism) undiscounted & normalized return sums."""
+    denom = (eff_steps.float() * max_step_reward).unsqueeze(-1)
+    norm_terms = (term_ret / denom).mean(0).double().cpu().tolist()
+    raw_terms = term_ret.mean(0).double().cpu().tolist()
+    term_norm_map = {n: round(float(v), 6) for n, v in zip(reward_names, norm_terms, strict=True)}
+    term_raw_map = {n: round(float(v), 6) for n, v in zip(reward_names, raw_terms, strict=True)}
+    comp_norm = {"motion": 0.0, "grf": 0.0, "effort": 0.0, "metabolism": 0.0}
+    comp_raw = {"motion": 0.0, "grf": 0.0, "effort": 0.0, "metabolism": 0.0}
+    for n, vn, vr in zip(reward_names, norm_terms, raw_terms, strict=True):
+        b = _reward_component_bucket(n)
+        comp_norm[b] = comp_norm.get(b, 0.0) + float(vn)
+        comp_raw[b] = comp_raw.get(b, 0.0) + float(vr)
+    return {
+        "max_step_reward": round(float(max_step_reward), 6),
+        "reward_components": {k: round(v, 6) for k, v in comp_norm.items()},
+        "reward_component_sums": {k: round(v, 6) for k, v in comp_raw.items()},
+        "reward_terms": term_norm_map,
+        "reward_term_sums": term_raw_map,
+    }
+
+
 def _metrics(acc: dict, n: torch.Tensor, names, grf_acc: dict | None = None) -> dict:
     """``METRICS`` pooled over the counted states, per clip first (``_clip``), and each clip's (``per_clip_err``)."""
     acc, n = {k: v.double().cpu() for k, v in acc.items()}, n.double().cpu()
@@ -369,6 +486,7 @@ class _GraphedEvalStepper:
         self.start_frames = cmd.motion.clip_start[self.env_clip_id].clone()
         self.start_bins = torch.zeros(N, dtype=torch.long, device=u.device)
         self.ret = torch.zeros(N, device=u.device)
+        self.term_ret = torch.zeros((N, len(r.reward_terms)), device=u.device)
         self.done_eval = torch.zeros(N, dtype=torch.bool, device=u.device)
         self.failed = torch.zeros(N, dtype=torch.bool, device=u.device)
         self.n_ok = torch.zeros(N, device=u.device)
@@ -476,6 +594,7 @@ class _GraphedEvalStepper:
         cmd.f.add_(1)
 
         self.ret.add_(torch.where(alive, rew, 0.0))
+        self.term_ret.add_(torch.where(alive[:, None], terms, 0.0))
         ok = (alive & ~done).float()
         f_post = torch.minimum(cmd.f, m.clip_end[self.env_clip_id])
         S_post = cmd.read_state(fresh_touch=True)
@@ -599,15 +718,19 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
                 break
         cmd._obs_ctx, cmd._ctx_step = None, -1
         cmd.touch_sensor._invalidate_cache()
-        ret, failed, acc, n_ok, grf_acc = stepper.ret, stepper.failed, stepper.acc, stepper.n_ok, stepper.grf_acc
+        ret, term_ret, failed, acc, n_ok, grf_acc = (
+            stepper.ret, stepper.term_ret, stepper.failed, stepper.acc, stepper.n_ok, stepper.grf_acc,
+        )
         norm = ret / (eff_steps.float() * cmd.max_step_reward)
         errs = _metrics(acc, n_ok, m.names, grf_acc)
+        comp = _reward_component_summary(term_ret, runner.reward_names, eff_steps, cmd.max_step_reward)
         res = {
             "norm_return": norm.mean().item(),
             "norm_return_framew": (ret.sum() / (eff_steps.sum() * cmd.max_step_reward)).item(),
             "n_failed": int(failed.sum().item()),
             "failed": [m.names[i] for i in failed.nonzero().flatten().tolist()],
             "per_clip": {m.names[i]: round(norm[i].item(), 4) for i in range(C)},
+            **comp,
             **errs,
         }
         if record and bufs is not None:
@@ -625,6 +748,7 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
     policy = runner.get_inference_policy()
     gen = torch.Generator(device=u.device).manual_seed(seed)
     ret = torch.zeros(C, device=u.device)
+    term_ret = torch.zeros((C, len(runner.reward_names)), device=u.device)
     done_eval = torch.zeros(C, dtype=torch.bool, device=u.device)
     failed = torch.zeros_like(done_eval)
     traj = {"qpos": [], "f": [], "alive": [], "act": []}
@@ -654,6 +778,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
             a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
         obs, rew, dones, _ = env.step(a)
         ret += torch.where(alive, rew, 0.0)
+        step_terms = u.reward_manager._step_reward * runner.reward_scale
+        term_ret += torch.where(alive[:, None], step_terms, 0.0)
         ok = (alive & ~dones.bool()).float()  # states reached without a termination (the error metrics' frames)
         acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
         failed |= u.reset_terminated & alive
@@ -663,12 +789,14 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
             obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[C])
     norm = ret / (eff_steps.float() * cmd.max_step_reward)
     errs = _metrics(acc, n_ok, m.names, grf_acc)
+    comp = _reward_component_summary(term_ret, runner.reward_names, eff_steps, cmd.max_step_reward)
     res = {
         "norm_return": norm.mean().item(),
         "norm_return_framew": (ret.sum() / (eff_steps.sum() * cmd.max_step_reward)).item(),
         "n_failed": int(failed.sum().item()),
         "failed": [m.names[i] for i in failed.nonzero().flatten().tolist()],
         "per_clip": {m.names[i]: round(norm[i].item(), 4) for i in range(C)},
+        **comp,
         **errs,
     }
     if record:
@@ -705,10 +833,13 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
                 break
         cmd._obs_ctx, cmd._ctx_step = None, -1
         cmd.touch_sensor._invalidate_cache()
-        ret, failed, acc, n_ok, grf_acc = stepper.ret, stepper.failed, stepper.acc, stepper.n_ok, stepper.grf_acc
+        ret, term_ret, failed, acc, n_ok, grf_acc = (
+            stepper.ret, stepper.term_ret, stepper.failed, stepper.acc, stepper.n_ok, stepper.grf_acc,
+        )
     else:
         gen = torch.Generator(device=u.device).manual_seed(seed)
         ret = torch.zeros(N, device=u.device)
+        term_ret = torch.zeros((N, len(runner.reward_names)), device=u.device)
         done_eval = torch.zeros(N, dtype=torch.bool, device=u.device)
         failed = torch.zeros_like(done_eval)
         acc, n_ok, grf_acc = None, torch.zeros(N, device=u.device), None
@@ -734,6 +865,8 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
                 a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
             obs, rew, dones, _ = env.step(a)
             ret += torch.where(alive, rew, 0.0)
+            step_terms = u.reward_manager._step_reward * runner.reward_scale
+            term_ret += torch.where(alive[:, None], step_terms, 0.0)
             ok = (alive & ~dones.bool()).float()
             acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
             failed |= u.reset_terminated & alive
@@ -748,8 +881,10 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
     out = []
     for k in range(len(policies)):
         rk, fk = ret[k * C:(k + 1) * C], failed[k * C:(k + 1) * C]
+        trk = term_ret[k * C:(k + 1) * C]
         gk = {key: val[k * C:(k + 1) * C] for key, val in grf_acc.items()} if grf_acc is not None else None
         errs = _metrics({key: a_[k * C:(k + 1) * C] for key, a_ in acc.items()}, n_ok[k * C:(k + 1) * C], m.names, gk)
+        comp = _reward_component_summary(trk, runner.reward_names, eff_steps, cmd.max_step_reward)
         norm = rk / (eff_steps.float() * cmd.max_step_reward)
         out.append({
             "norm_return": norm.mean().item(),
@@ -757,6 +892,7 @@ def evaluate_many(env, runner, policies: list, action_noise: float = 0.0, seed: 
             "n_failed": int(fk.sum().item()),
             "failed": [m.names[i] for i in fk.nonzero().flatten().tolist()],
             "per_clip": {m.names[i]: round(norm[i].item(), 4) for i in range(C)},
+            **comp,
             **errs,
         })  # fmt: skip
     return out

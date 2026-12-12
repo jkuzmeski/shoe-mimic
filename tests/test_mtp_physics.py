@@ -1528,6 +1528,218 @@ def test_critic_shoe_info_distinct_mirror_compat_and_grad(tmp_path):
         env.close()
 
 
+def test_evaluate_restores_all_15_training_rewards_and_logs_component_sums(tmp_path):
+    """Bug A regression: _apply_env_yaml_rewards restores all 15 training reward terms (0.292 max) and logs component sums."""
+    from pathlib import Path
+
+    from muscle_supermimic.tasks.tracking.config.mshuman700.env_cfgs import mshuman700_flat_tracking_env_cfg
+    from muscle_supermimic.tasks.tracking.scripts.evaluate import (
+        _apply_env_yaml_rewards,
+        _reward_component_summary,
+    )
+
+    full_yaml = tmp_path / "env_full_15.yaml"
+    full_yaml.write_text(
+        "rewards:\n"
+        "  mimic_qpos:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_qpos ''\n"
+        "    params: {command_name: motion, w_exp: 10.0, controlled_only: true}\n"
+        "    weight: 3.0\n"
+        "  mimic_qvel:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_qvel ''\n"
+        "    params: {command_name: motion, w_exp: 0.1}\n"
+        "    weight: 1.0\n"
+        "  mimic_root_pos:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_root_pos ''\n"
+        "    params: {command_name: motion, w_exp: 50.0, z_weight: 2.0, flight_z_weight: 10.0}\n"
+        "    weight: 2.0\n"
+        "  mimic_root_vel:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_root_vel ''\n"
+        "    params: {command_name: motion, w_exp: 1.0}\n"
+        "    weight: 1.0\n"
+        "  mimic_rpos:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_rpos ''\n"
+        "    params: {command_name: motion, w_exp: 100.0, calcn_forefoot_offset_m: 0.18}\n"
+        "    weight: 4.0\n"
+        "  mimic_rquat:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_rquat ''\n"
+        "    params: {command_name: motion, w_exp: 15.0, foot_weight: 4.0}\n"
+        "    weight: 3.0\n"
+        "  mimic_rvel_rot:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_rvel_rot ''\n"
+        "    params: {command_name: motion, w_exp: 0.1}\n"
+        "    weight: 1.0\n"
+        "  mimic_rvel_lin:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_rvel_lin ''\n"
+        "    params: {command_name: motion, w_exp: 0.1}\n"
+        "    weight: 1.0\n"
+        "  mimic_foot_ori:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_foot_ori ''\n"
+        "    params: {command_name: motion, w_exp: 15.0}\n"
+        "    weight: 2.0\n"
+        "  mimic_grf:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_grf ''\n"
+        "    params: {command_name: motion, scale_bw: 0.3, wide_bw: 1.0, step_avg: true, flight_zero: true, flight_scale_bw: 0.08}\n"
+        "    weight: 2.5\n"
+        "  mimic_forward_speed:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_forward_speed ''\n"
+        "    params: {command_name: motion, scale_mps: 0.2}\n"
+        "    weight: 2.0\n"
+        "  mimic_grf_xy:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_grf_xy ''\n"
+        "    params: {command_name: motion, scale_bw: 0.2, wide_bw: 0.75, flight_zero: true, flight_scale_bw: 0.06}\n"
+        "    weight: 2.0\n"
+        "  muscle_effort:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.muscle_effort ''\n"
+        "    params: {command_name: motion, w_exp: 3.0}\n"
+        "    weight: 1.0\n"
+        "  metabolic_cost:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.metabolic_cost ''\n"
+        "    params: {command_name: motion, w_exp: 1.0, scale_w_kg: 4.5, compliant_tendons: true, use_uchida_recruitment: true, use_cot: true}\n"
+        "    weight: 2.2\n"
+        "  mimic_passive_mtp:\n"
+        "    func: !!python/name:muscle_supermimic.tasks.tracking.mdp.rewards.mimic_passive_mtp ''\n"
+        "    params: {command_name: motion, w_exp: 10.0}\n"
+        "    weight: 1.5\n",
+        encoding="utf-8",
+    )
+
+    cfg = mshuman700_flat_tracking_env_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, muscle_obs=False)
+    assert len(cfg.rewards) < 15 and "metabolic_cost" not in cfg.rewards and "mimic_passive_mtp" not in cfg.rewards
+    _apply_env_yaml_rewards(cfg, full_yaml)
+    assert len(cfg.rewards) == 15
+    assert "metabolic_cost" in cfg.rewards and "mimic_passive_mtp" in cfg.rewards
+    assert cfg.rewards["metabolic_cost"].weight == pytest.approx(2.2)
+    assert cfg.rewards["metabolic_cost"].params["use_cot"] is True
+    assert cfg.rewards["metabolic_cost"].params["scale_w_kg"] == pytest.approx(4.5)
+    assert cfg.rewards["mimic_passive_mtp"].weight == pytest.approx(1.5)
+    assert sum(r.weight for r in cfg.rewards.values()) * 0.01 == pytest.approx(0.292)
+
+    # Also verify against a real saved v42 params/env.yaml if present on disk.
+    v42_yaml = Path(__file__).resolve().parents[1] / "logs" / "subjects" / "F06" / "v42-anat-dynz-tfc-8k" / "params" / "env.yaml"
+    if v42_yaml.is_file():
+        cfg_v42 = mshuman700_flat_tracking_env_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, muscle_obs=False)
+        _apply_env_yaml_rewards(cfg_v42, v42_yaml)
+        assert len(cfg_v42.rewards) == 15
+        assert sum(r.weight for r in cfg_v42.rewards.values()) * 0.01 == pytest.approx(0.292)
+
+    # Verify component bucket summary sums exactly to normalized return across motion/grf/effort/metabolism.
+    names = list(cfg.rewards)
+    term_ret = torch.tensor([[0.10 * (i + 1) for i in range(len(names))]])
+    eff_steps = torch.tensor([100])
+    max_sr = 0.292
+    summary = _reward_component_summary(term_ret, names, eff_steps, max_sr)
+    expected_norm = float(term_ret.sum() / (100 * max_sr))
+    assert set(summary["reward_components"]) == {"motion", "grf", "effort", "metabolism"}
+    assert sum(summary["reward_components"].values()) == pytest.approx(expected_norm, abs=1e-5)
+    assert sum(summary["reward_terms"].values()) == pytest.approx(expected_norm, abs=1e-5)
+    assert summary["reward_components"]["metabolism"] > 0.0
+    assert summary["reward_components"]["effort"] > 0.0
+    assert summary["reward_components"]["grf"] > 0.0
+    assert summary["reward_components"]["motion"] > 0.0
+
+
+def test_ingest_dynamic_timing_window_flags_and_no_heldout_fallback(tmp_path):
+    """Bug B regression: 20-substep reference window gives 0.00 ms ramp timing error, in-loop flags, and no held-out fallback."""
+    from pathlib import Path
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import ingest_subject as ing
+
+    # 1. Identical synthetic trapezoidal GRF ramp at 200 Hz (stride=2 -> 100 Hz ctrl, n_sub=20 -> 2 kHz):
+    #    comparing 20-substep mean sim_fz against _window_mean_reference_fz must give 0.00 ms TD & TO error!
+    fps_raw, stride, n_sub = 200.0, 2, 20
+    fps_ctrl = fps_raw / stride
+    T_ctrl = 200
+    n_raw = T_ctrl * stride
+    t_raw = np.arange(n_raw, dtype=np.float64) / fps_raw
+
+    def _ramp(t_s: np.ndarray) -> np.ndarray:
+        # Stance from 0.750 s to 1.090 s with 100 ms linear ramps (100 N crossings at 0.765 s & 1.075 s,
+        # >15 ms inside the linear region so old instantaneous sampling exhibits exact -4.75 ms bias).
+        rise = np.clip((t_s - 0.750) / 0.10, 0.0, 1.0)
+        fall = np.clip((1.090 - t_s) / 0.10, 0.0, 1.0)
+        return 800.0 * np.minimum(rise, fall)
+
+    ref_raw = _ramp(t_raw)
+    ref_v_raw = np.ones(n_raw, dtype=bool)
+
+    # Simulate exact 20-substep evaluation on alpha = sub / n_sub (matching _precompute_clip_2khz + _replay_fz).
+    t_idx = np.arange(T_ctrl, dtype=np.float64)
+    sub_frac = np.arange(n_sub, dtype=np.float64) / float(n_sub)
+    step_span = np.where(t_idx < T_ctrl - 1, 1.0, 0.0)
+    t_sub = (t_idx[:, None] + step_span[:, None] * sub_frac[None, :]) / fps_ctrl
+    sim_fz = _ramp(t_sub).mean(axis=1)
+
+    # Old instantaneous sampling had the -4.75 ms bias; new _window_mean_reference_fz eliminates it completely.
+    td_old, to_old, _, _, n_old = ing._detect_100n_timing_errors(sim_fz, ref_raw[::stride], fps_ctrl, warmup_s=0.2)
+    assert n_old == 1 and abs(td_old - (-4.75)) < 0.05 and abs(to_old - (-4.75)) < 0.05
+
+    ref_win, ref_v_win = ing._window_mean_reference_fz(ref_raw, ref_v_raw, 0, T_ctrl, stride, n_sub)
+    assert bool(ref_v_win.all())
+    td_new, to_new, ct_s, ct_m, n_new = ing._detect_100n_timing_errors(sim_fz, ref_win, fps_ctrl, warmup_s=0.2)
+    assert n_new == 1
+    assert abs(td_new) < 1e-6, f"Expected 0.00 ms TD error, got {td_new}"
+    assert abs(to_new) < 1e-6, f"Expected 0.00 ms TO error, got {to_new}"
+    assert abs(ct_s - ct_m) < 1e-6
+
+    # 2. In-loop force_invalid / force_limited accumulation via _store_fz_dyn (mid-rollout flags preserved).
+    if torch.cuda.is_available():
+        import warp as wp
+
+        wp.init()
+        wp_dev = wp.get_device("cuda:0")
+        N_sub = 5
+        out_fn = wp.empty(N_sub, dtype=wp.float32, device=wp_dev)
+        out_inv = wp.empty(N_sub, dtype=wp.int32, device=wp_dev)
+        out_lim = wp.empty(N_sub, dtype=wp.int32, device=wp_dev)
+        for k, (fn_v, inv_v, lim_v) in enumerate(
+            [(100.0, False, False), (5000.0, True, True), (3000.0, False, True), (200.0, False, False), (0.0, False, False)]
+        ):
+            wp.launch(
+                ing._store_fz_dyn,
+                1,
+                inputs=[
+                    k,
+                    wp.array([fn_v], dtype=wp.float32, device=wp_dev),
+                    wp.array([inv_v], dtype=wp.bool, device=wp_dev),
+                    wp.array([lim_v], dtype=wp.bool, device=wp_dev),
+                    out_fn,
+                    out_inv,
+                    out_lim,
+                ],
+                device=wp_dev,
+            )
+        assert int(out_inv.numpy().sum()) == 1
+        assert int(out_lim.numpy().sum()) == 2
+        np.testing.assert_allclose(out_fn.numpy(), [100.0, 5000.0, 3000.0, 200.0, 0.0], atol=1e-5)
+
+    # 3. No silent fallback to held-out clips when train_clips is missing a trial.
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+
+    scale_dict = SubjectScale().to_dict()
+    cal_path = Path(__file__).resolve().parents[1] / "data" / "subjects" / "F06" / "shoe_calibrations_v42" / "FR3_summary.json"
+    if cal_path.is_file():
+        import json
+
+        mount = json.loads(cal_path.read_text(encoding="utf-8"))["shoe_mount"]
+        fake_ho = tmp_path / "held_out_trial.npz"
+        fake_ho.write_bytes(b"")
+        with pytest.raises(ValueError, match="refusing silent fallback to held-out clips"):
+            ing.align_canonical_shoe_motion(
+                scale_dict, mount, "FR3", [], [fake_ho], tmp_path / "summary.json", dynamic_column_bed=False
+            )
+        if torch.cuda.is_available():
+            with pytest.raises(ValueError, match="refusing silent fallback to held-out clips"):
+                ing.align_canonical_shoe_motion(
+                    scale_dict, mount, "FR3", [], [fake_ho], tmp_path / "summary.json", dynamic_column_bed=True
+                )
+
+
+
 
 
 

@@ -1609,8 +1609,54 @@ def _load_step_dyn(
 
 
 @wp.kernel
-def _store_fz_dyn(k: int, in_fn: wp.array[float], out_fn: wp.array[float]):
+def _store_fz_dyn(
+    k: int,
+    in_fn: wp.array[float],
+    in_inv: wp.array[wp.bool],
+    in_lim: wp.array[wp.bool],
+    out_fn: wp.array[float],
+    out_inv: wp.array[int],
+    out_lim: wp.array[int],
+):
     out_fn[k] = in_fn[0]
+    out_inv[k] = 1 if in_inv[0] else 0
+    out_lim[k] = 1 if in_lim[0] else 0
+
+
+def _window_mean_reference_fz(
+    ref_fz_raw: np.ndarray,
+    ref_fzv_raw: np.ndarray,
+    start_i: int,
+    T: int,
+    stride: int,
+    n_sub: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average measured GRF over the exact ``n_sub`` substep timestamps ``(t + sub/n_sub) * dt_ctrl``.
+
+    Matches the 2 kHz simulation substep grid ``alpha = sub / n_sub`` (clamped at the last frame ``T - 1``)
+    so an identical synthetic ramp produces exactly ``0.00 ms`` touchdown and toe-off timing error.
+    """
+    fz_raw = np.asarray(ref_fz_raw, dtype=np.float64)
+    fzv_raw = np.asarray(ref_fzv_raw, dtype=bool)
+    n_raw = len(fz_raw)
+    t_idx = np.arange(T, dtype=np.float64)
+    sub_frac = np.arange(n_sub, dtype=np.float64) / float(n_sub)
+    # Match q1 = qpos_seq[t + 1] if t + 1 < T else qpos_seq[t]: last frame holds constant at t = T - 1.
+    step_span = np.where(t_idx < T - 1, 1.0, 0.0)
+    raw_pos = (start_i + t_idx[:, None] + step_span[:, None] * sub_frac[None, :]) * float(stride)
+    raw_pos = np.clip(raw_pos, 0.0, float(max(n_raw - 1, 0)))
+    i0 = np.floor(raw_pos).astype(np.int64)
+    i1 = np.minimum(i0 + 1, max(n_raw - 1, 0))
+    w1 = raw_pos - i0
+    if fz_raw.ndim == 1:
+        interp = (1.0 - w1) * fz_raw[i0] + w1 * fz_raw[i1]
+        fz_win = interp.mean(axis=1)
+        v_win = (fzv_raw[i0] & fzv_raw[i1]).all(axis=1)
+    else:
+        interp = (1.0 - w1)[..., None] * fz_raw[i0] + w1[..., None] * fz_raw[i1]
+        fz_win = interp.mean(axis=1)
+        v_win = (fzv_raw[i0] & fzv_raw[i1]).all(axis=1)
+    return fz_win, v_win
 
 
 def _dynamic_align_canonical_shoe_motion(
@@ -1624,6 +1670,7 @@ def _dynamic_align_canonical_shoe_motion(
     max_fit_clips: int = 4,
     timing_weight_n_per_ms: float = 25.0,
     window_s: float = 6.0,
+    allow_heldout_fallback: bool = False,
 ) -> dict:
     """Fit per-trial motion_root_z_shift_m via live 2 kHz ColumnBed replay (Maxwell + MTP hinge + timing)."""
     import math
@@ -1843,8 +1890,8 @@ def _dynamic_align_canonical_shoe_motion(
             rq = d["root_quat"][::stride][start_i:end_i]
             jp_raw = d["joint_pos"][::stride][start_i:end_i]
             jnames = [str(x) for x in d["joint_names"]]
-            fz = d["grf_z_n"][::stride][start_i:end_i].astype(np.float64)
-            fzv = d["grf_z_valid"][::stride][start_i:end_i].astype(bool)
+            fz_raw = d["grf_z_n"].astype(np.float64)
+            fzv_raw = d["grf_z_valid"].astype(bool)
         jp = np.zeros((len(rp), len(info.indep_names)), dtype=np.float64)
         name_to_col = {n: idx for idx, n in enumerate(info.indep_names)}
         for src_i, jn in enumerate(jnames):
@@ -1862,6 +1909,7 @@ def _dynamic_align_canonical_shoe_motion(
             qpos_seq[i, 7:] = full_jp[i]
 
         n_sub = max(1, int(round((1.0 / fps_ctrl) / dt_phys)))
+        fz, fzv = _window_mean_reference_fz(fz_raw, fzv_raw, start_i, T, stride, n_sub)
         n_tot = T * n_sub
         dt_ctrl = 1.0 / fps_ctrl
         data = mujoco.MjData(model)
@@ -1921,6 +1969,8 @@ def _dynamic_align_canonical_shoe_motion(
             bed.reset(reset_true)
             n_cols = bed.column_count
             out_fn = wp.empty(n_tot, dtype=wp.float32, device=wp_dev)
+            out_inv = wp.empty(n_tot, dtype=wp.int32, device=wp_dev)
+            out_lim = wp.empty(n_tot, dtype=wp.int32, device=wp_dev)
             q_wp, qd_wp = clip_kin["q_wp"][s_i], clip_kin["qd_wp"][s_i]
             q_mtp_wp = clip_kin["q_mtp_wp"][s_i]
             for k in range(n_tot):
@@ -1940,9 +1990,14 @@ def _dynamic_align_canonical_shoe_motion(
                     device=wp_dev,
                 )
                 bed.apply(carrier)
-                wp.launch(_store_fz_dyn, 1, inputs=[k, bed.bed.normal_force, out_fn], device=wp_dev)
-            inv_counts[s_i] = int(bed.bed.force_invalid.numpy().sum())
-            lim_counts[s_i] = int(bed.bed.force_limited.numpy().sum())
+                wp.launch(
+                    _store_fz_dyn, 1,
+                    inputs=[k, bed.bed.normal_force, bed.bed.force_invalid, bed.bed.force_limited,
+                            out_fn, out_inv, out_lim],
+                    device=wp_dev,
+                )
+            inv_counts[s_i] = int(out_inv.numpy().sum())
+            lim_counts[s_i] = int(out_lim.numpy().sum())
             sim_fz[:, s_i] = out_fn.numpy().reshape(T, n_sub).mean(axis=1)
         return sim_fz, inv_counts, lim_counts
 
@@ -1960,7 +2015,14 @@ def _dynamic_align_canonical_shoe_motion(
     all_flags: dict[str, list[tuple[int, int]]] = {"right": [], "left": []}
 
     for trial_name, trial_all in sorted(trial_groups.items()):
-        trial_train = [p for p in trial_all if p.resolve() in train_set] or trial_all
+        trial_train = [p for p in trial_all if p.resolve() in train_set]
+        if not trial_train:
+            if not allow_heldout_fallback:
+                raise ValueError(
+                    f"No training clips found for trial {trial_name!r} ({shoe_name}); "
+                    "refusing silent fallback to held-out clips (pass allow_heldout_fallback=True to override)."
+                )
+            trial_train = trial_all
         fit_clips = _select_calibration_clips(trial_train, max_clips=max(1, max_fit_clips // max(len(trial_groups), 1)))
         used_fit_clips.extend(fit_clips)
         for cp in fit_clips:
@@ -2083,6 +2145,7 @@ def align_canonical_shoe_motion(
     dynamic_column_bed: bool = False,
     transverse_foam_compliance: bool | None = None,
     timing_weight_n_per_ms: float = 25.0,
+    allow_heldout_fallback: bool = False,
 ) -> dict:
     """Keep the physical shoe mount 100% canonical (zero-warp) and align ONLY a 1-DOF constant motion root_z datum."""
     mount = _resolve_canonical_mount(canonical_shoe)
@@ -2098,6 +2161,7 @@ def align_canonical_shoe_motion(
             out_summary,
             max_fit_clips=max_fit_clips,
             timing_weight_n_per_ms=timing_weight_n_per_ms,
+            allow_heldout_fallback=allow_heldout_fallback,
         )
 
     import mujoco
@@ -2133,7 +2197,14 @@ def align_canonical_shoe_motion(
     all_ref: dict[str, list[np.ndarray]] = {"right": [], "left": []}
 
     for trial_name, trial_all in sorted(trial_groups.items()):
-        trial_train = [p for p in trial_all if p.resolve() in train_set] or trial_all
+        trial_train = [p for p in trial_all if p.resolve() in train_set]
+        if not trial_train:
+            if not allow_heldout_fallback:
+                raise ValueError(
+                    f"No training clips found for trial {trial_name!r} ({shoe_name}); "
+                    "refusing silent fallback to held-out clips (pass allow_heldout_fallback=True to override)."
+                )
+            trial_train = trial_all
         fit_clips = _select_calibration_clips(trial_train, max_clips=max(2, max_fit_clips // max(len(trial_groups), 1)))
         used_fit_clips.extend(fit_clips)
         for cp in fit_clips:
