@@ -257,7 +257,8 @@ def test_passive_mtp_reset_ground_conforming_and_masked_parity(tmp_path):
     q_push = env.sim.data.qpos[:, mtp_qadr].clone()
     qd_push = env.sim.data.qvel[:, mtp_vadr].clone()
     assert bool((q_push >= math.radians(-55.0) - 1e-5).all())
-    assert bool((q_push < expected_rest - math.radians(10.0)).all()), f"Expected strong dorsiflexion, got {torch.rad2deg(q_push)}"
+    assert bool((q_push < expected_rest - math.radians(5.0)).all()), f"Expected strong dorsiflexion, got {torch.rad2deg(q_push)}"
+    assert bool((q_push < math.radians(-14.0)).all()), f"Expected >=14 deg dorsiflexion, got {torch.rad2deg(q_push)}"
     torch.testing.assert_close(qd_push, torch.zeros_like(qd_push), atol=0, rtol=0)
     sc.apply(sync_kinematics=True, record_end_of_step=False)
     fz_init = torch.tensor([float(g.feet[0][1].bed.normal_force.numpy()[0]) for g in sc._groups])

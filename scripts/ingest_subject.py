@@ -1595,20 +1595,17 @@ def _load_step_dyn(
     dz_world: float,
     all_q: wp.array[wp.transform],
     all_qd: wp.array[wp.spatial_vector],
-    all_tdq: wp.array[float],
-    all_tqd: wp.array[float],
+    all_q_mtp: wp.array[float],
     out_q: wp.array[wp.transform],
     out_qd: wp.array[wp.spatial_vector],
-    out_tdq: wp.array[float],
-    out_tqd: wp.array[float],
+    out_q_mtp: wp.array2d[float],
 ):
     tf = all_q[k]
     p = wp.transform_get_translation(tf)
     q = wp.transform_get_rotation(tf)
     out_q[0] = wp.transform(wp.vec3(p[0], p[1], p[2] + dz_world), q)
     out_qd[0] = all_qd[k]
-    out_tdq[0] = all_tdq[k]
-    out_tqd[0] = all_tqd[k]
+    out_q_mtp[0, 0] = all_q_mtp[k]
 
 
 @wp.kernel
@@ -1646,7 +1643,10 @@ def _dynamic_align_canonical_shoe_motion(
 
     from muscle_supermimic.assets.robots.mshuman700 import SubjectScale, get_mshuman700_cfg
     from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+        _PLANTAR_LUT_BINS,
+        _PLANTAR_LUT_PAD_RAD,
         _combine_body_with_shoe_mass,
+        _lookup_plantar_lut,
         _moving_plantar_rays,
         _ToeSurface,
         foot_scale_from_model,
@@ -1749,49 +1749,57 @@ def _dynamic_align_canonical_shoe_motion(
         mtp.dt = dt_phys
         mtp.damping = float(model.dof_damping[mtp.vadr])
 
-        distal = (anchors - pivot) @ normal_vec > 0.0
-        d_line = np.abs((anchors - pivot) @ normal_vec)
-        near = d_line < 0.015
-        if int(near.sum()) < 4:
-            near = np.argsort(d_line)[: min(8, len(anchors))]
-        h_sole = float(np.median((pivot - anchors[near]) @ up))
-        sole_pivot = pivot - max(h_sole - 0.005, 0.0) * up
         bed = ColumnBed(
             anchors, geometry.rest_length_m, geometry.area_m2, geometry.neighbors, geometry.spacing_m,
             connection, shoe.material, fcfg, np.array([0], dtype=np.int32),
             wp.array(c_tot.astype(np.float32)[None, :], dtype=wp.vec3, device=wp_dev),
             device=wp_dev, plantar_surface=(heel_v, heel_f), plantar_axis_local=plantar_axis,
             per_world_plantar=True, ground_force_limit_n=ground_force_limit,
-            toe_pivot_local=tuple(sole_pivot), toe_axis_local=tuple(axis), toe_distal_mask=distal,
         )
         bed.set_timesteps(dt_phys)
         n_cols = bed.column_count
         heel_conn = wp.clone(bed.bed.connection[:n_cols])
         heel_gap = wp.clone(bed.bed.top_gap[:n_cols])
-        q_rest = wp.full((1, 1), mtp.q0 + mtp.springref, dtype=float, device=wp_dev)
-        env0 = wp.zeros(1, dtype=wp.int32, device=wp_dev)
-        rest_surf = _ToeSurface()
+        lo_lut = mtp.min_angle - _PLANTAR_LUT_PAD_RAD
+        hi_lut = mtp.max_angle + _PLANTAR_LUT_PAD_RAD
+        n_bins = _PLANTAR_LUT_BINS
+        lut_angles = np.linspace(lo_lut, hi_lut, n_bins, dtype=np.float32) + mtp.q0
+        qpos_lut = wp.array(lut_angles[:, None], dtype=float, device=wp_dev)
+        env_lut = wp.array(np.arange(n_bins, dtype=np.int32), dtype=wp.int32, device=wp_dev)
+        lut_surf = _ToeSurface()
         for attr in (
             "mesh", "center", "radius", "pivot", "axis", "vadr", "q0", "cutoff", "free", "pressed",
             "spring", "springref", "human_spring", "human_springref", "damping", "min_angle", "max_angle", "dt",
         ):
-            setattr(rest_surf, attr, getattr(mtp, attr))
-        rest_surf.qadr = 0
-        rest_surf.inertia_over_dt = 0.0
-        rest_surf.max_rate = 1e6
+            setattr(lut_surf, attr, getattr(mtp, attr))
+        lut_surf.qadr = 0
+        lut_surf.inertia_over_dt = 0.0
+        lut_surf.max_rate = 1e6
+        lut_conn_flat = wp.empty(n_bins * n_cols, dtype=int, device=wp_dev)
+        lut_gap_flat = wp.empty(n_bins * n_cols, dtype=float, device=wp_dev)
+        lut_on_toe_flat = wp.empty(n_bins * n_cols, dtype=wp.bool, device=wp_dev)
+        wp.launch(
+            _moving_plantar_rays, (n_bins, n_cols),
+            inputs=[env_lut, lut_surf, qpos_lut, wp.vec3(*up), n_cols, bed.bed.anchor_local, bed.bed.rest_len,
+                    heel_conn, heel_gap],
+            outputs=[lut_conn_flat, lut_gap_flat, lut_on_toe_flat], device=wp_dev,
+        )
+        lut_conn = lut_conn_flat.reshape((n_bins, n_cols))
+        lut_gap = lut_gap_flat.reshape((n_bins, n_cols))
+        lut_on_toe = lut_on_toe_flat.reshape((n_bins, n_cols))
+        q_rest = wp.full((1, 1), mtp.q0 + mtp.springref, dtype=float, device=wp_dev)
+        env0 = wp.zeros(1, dtype=wp.int32, device=wp_dev)
         rest_conn = wp.empty(n_cols, dtype=int, device=wp_dev)
         rest_gap = wp.empty(n_cols, dtype=float, device=wp_dev)
         rest_on_toe = wp.empty(n_cols, dtype=wp.bool, device=wp_dev)
         wp.launch(
             _moving_plantar_rays, (1, n_cols),
-            inputs=[env0, rest_surf, q_rest, wp.vec3(*up), n_cols, bed.bed.anchor_local, bed.bed.rest_len,
+            inputs=[env0, lut_surf, q_rest, wp.vec3(*up), n_cols, bed.bed.anchor_local, bed.bed.rest_len,
                     heel_conn, heel_gap],
             outputs=[rest_conn, rest_gap, rest_on_toe], device=wp_dev,
         )
         rest_conn_np = rest_conn.numpy()
         rest_gap_np = rest_gap.numpy()
-        bed.bed.connection.assign(rest_conn_np)
-        bed.bed.top_gap.assign(rest_gap_np)
         carrier = SimpleNamespace(
             body_q=wp.zeros(1, dtype=wp.transform, device=wp_dev),
             body_qd=wp.zeros(1, dtype=wp.spatial_vector, device=wp_dev),
@@ -1799,9 +1807,13 @@ def _dynamic_align_canonical_shoe_motion(
         )
         beds.append({
             "side": side, "prefix": prefix, "body_id": body_id, "bed": bed, "carrier": carrier,
-            "toe_mesh": toe_mesh, "toe_qadr": mtp.qadr, "toe_vadr": mtp.vadr,
-            "toe_q_ref": mtp.q0 + mtp.springref, "c_tot": c_tot.astype(np.float64),
+            "toe_mesh": toe_mesh, "toe_qadr": mtp.qadr, "toe_q0": mtp.q0,
+            "c_tot": c_tot.astype(np.float64),
             "rest_conn": rest_conn_np, "rest_gap": rest_gap_np,
+            "env0": env0, "q_cur": wp.zeros((1, 1), dtype=float, device=wp_dev),
+            "on_toe": wp.zeros(n_cols, dtype=wp.bool, device=wp_dev),
+            "lut_min": float(lo_lut), "lut_inv_step": float((n_bins - 1) / (hi_lut - lo_lut)),
+            "lut_max_bin": int(n_bins - 1), "lut_conn": lut_conn, "lut_gap": lut_gap, "lut_on_toe": lut_on_toe,
         })
 
     def _slerp(q0: np.ndarray, q1: np.ndarray, alpha: float) -> np.ndarray:
@@ -1857,7 +1869,6 @@ def _dynamic_align_canonical_shoe_motion(
         all_pose = np.empty((2, n_tot, 7), dtype=np.float32)
         all_twist = np.empty((2, n_tot, 6), dtype=np.float32)
         all_tq = np.empty((2, n_tot), dtype=np.float32)
-        all_tqd = np.empty((2, n_tot), dtype=np.float32)
         q_sub = np.empty(model.nq, dtype=np.float64)
         qd_step = np.empty(model.nv, dtype=np.float64)
         for t in range(T):
@@ -1891,14 +1902,12 @@ def _dynamic_align_canonical_shoe_motion(
                     all_pose[s_i, k, 6] = qwxyz[0]
                     all_twist[s_i, k, :3] = lin_com
                     all_twist[s_i, k, 3:6] = omega
-                    all_tq[s_i, k] = q_sub[b["toe_qadr"]] - b["toe_q_ref"]
-                    all_tqd[s_i, k] = qd_step[b["toe_vadr"]]
+                    all_tq[s_i, k] = q_sub[b["toe_qadr"]]
         return {
             "T": T, "n_sub": n_sub, "fps": fps_ctrl, "ref_fz": fz, "ref_fzv": fzv,
             "q_wp": [wp.array(all_pose[i], dtype=wp.transform, device=wp_dev) for i in range(2)],
             "qd_wp": [wp.array(all_twist[i], dtype=wp.spatial_vector, device=wp_dev) for i in range(2)],
-            "tdq_wp": [wp.array(all_tq[i], dtype=wp.float32, device=wp_dev) for i in range(2)],
-            "tqd_wp": [wp.array(all_tqd[i], dtype=wp.float32, device=wp_dev) for i in range(2)],
+            "q_mtp_wp": [wp.array(all_tq[i], dtype=wp.float32, device=wp_dev) for i in range(2)],
         }
 
     def _replay_fz(clip_kin: dict, dz_m: float) -> tuple[np.ndarray, list[int], list[int]]:
@@ -1910,14 +1919,24 @@ def _dynamic_align_canonical_shoe_motion(
         for s_i, b in enumerate(beds):
             bed, carrier = b["bed"], b["carrier"]
             bed.reset(reset_true)
+            n_cols = bed.column_count
             out_fn = wp.empty(n_tot, dtype=wp.float32, device=wp_dev)
             q_wp, qd_wp = clip_kin["q_wp"][s_i], clip_kin["qd_wp"][s_i]
-            tdq_wp, tqd_wp = clip_kin["tdq_wp"][s_i], clip_kin["tqd_wp"][s_i]
+            q_mtp_wp = clip_kin["q_mtp_wp"][s_i]
             for k in range(n_tot):
                 wp.launch(
                     _load_step_dyn, 1,
-                    inputs=[k, float(dz_m), q_wp, qd_wp, tdq_wp, tqd_wp,
-                            carrier.body_q, carrier.body_qd, bed.bed.toe_dq, bed.bed.toe_qd],
+                    inputs=[k, float(dz_m), q_wp, qd_wp, q_mtp_wp,
+                            carrier.body_q, carrier.body_qd, b["q_cur"]],
+                    device=wp_dev,
+                )
+                wp.launch(
+                    _lookup_plantar_lut, (1, n_cols),
+                    inputs=[
+                        b["env0"], 0, b["toe_q0"], b["lut_min"], b["lut_inv_step"],
+                        b["lut_max_bin"], n_cols, b["q_cur"], b["lut_conn"], b["lut_gap"], b["lut_on_toe"],
+                    ],
+                    outputs=[bed.bed.connection, bed.bed.top_gap, b["on_toe"]],
                     device=wp_dev,
                 )
                 bed.apply(carrier)

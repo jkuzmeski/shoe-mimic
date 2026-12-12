@@ -183,15 +183,7 @@ class WorldModel(nn.Module):
                 from digital_shoe.material import SOLID_MODULUS_PA
 
                 n_prior = len(shoe_prior)
-                toe_pivot = toe_axis = toe_rest = None
-                if n_prior == 15:
-                    *head_p, gap0, arm_mtp, p_axis, tilted, toe_pivot, toe_axis, toe_rest, mat_props = shoe_prior
-                    anchors, rest, area, fore, com, ground_h, params = head_p
-                elif n_prior == 14:
-                    *head_p, gap0, arm_mtp, p_axis, tilted, toe_pivot, toe_axis, toe_rest = shoe_prior
-                    anchors, rest, area, fore, com, ground_h, params = head_p
-                    mat_props = None
-                elif n_prior == 12:
+                if n_prior == 12:
                     *head_p, gap0, arm_mtp, p_axis, tilted, mat_props = shoe_prior
                     anchors, rest, area, fore, com, ground_h, params = head_p
                 elif n_prior == 11:
@@ -205,15 +197,11 @@ class WorldModel(nn.Module):
                     p_axis[..., 2] = 1.0
                     tilted = anchors.new_zeros(anchors.shape[:-2])
                     mat_props = None
-                if toe_pivot is None:
-                    toe_pivot = anchors.new_zeros(anchors.shape[:-2] + (3,))
-                    toe_axis = anchors.new_zeros(anchors.shape[:-2] + (3,))
-                    toe_rest = anchors.new_zeros(anchors.shape[:-2])
                 promo = lambda t, nd: t.unsqueeze(0) if t.ndim == nd - 1 else t  # noqa: E731
                 anchors = promo(anchors, 4)
                 rest, area, fore, gap0, arm_mtp = (promo(t, 3) for t in (rest, area, fore, gap0, arm_mtp))
-                com, p_axis, params, toe_pivot, toe_axis = (promo(t, 3) for t in (com, p_axis, params, toe_pivot, toe_axis))
-                ground_h, tilted, toe_rest = (promo(t, 2) for t in (ground_h, tilted, toe_rest))
+                com, p_axis, params = (promo(t, 3) for t in (com, p_axis, params))
+                ground_h, tilted = (promo(t, 2) for t in (ground_h, tilted))
                 # Explicit 10 ms prior rollouts cannot integrate the 0.5 ms substep 100 MPa hard-stop stably; cap to 2 MPa.
                 self._solid_modulus_pa = min(float(SOLID_MODULUS_PA), 2.0e6)
                 self._mtp_cutoff = float(PLANTAR_RAY_MAX_GAP_M)
@@ -229,9 +217,6 @@ class WorldModel(nn.Module):
                 self.register_buffer("shoe_arm_mtp", arm_mtp.clone(), persistent=False)
                 self.register_buffer("shoe_axis", p_axis.clone(), persistent=False)
                 self.register_buffer("shoe_tilted", tilted.clone(), persistent=False)
-                self.register_buffer("shoe_toe_pivot", toe_pivot.clone(), persistent=False)
-                self.register_buffer("shoe_toe_axis", toe_axis.clone(), persistent=False)
-                self.register_buffer("shoe_toe_rest", toe_rest.clone(), persistent=False)
                 if mat_props is not None:
                     mat_props = promo(mat_props, 3)
                     self.register_buffer("shoe_mat_props", mat_props.clone())
@@ -285,25 +270,8 @@ class WorldModel(nn.Module):
                 self.shoe_com, self.shoe_ground_h, self.shoe_params, self.shoe_total_area,
                 0.5 * self.dt, self._solid_modulus_pa, q_mtp, self.shoe_gap, self.shoe_arm_mtp,
                 self.shoe_axis, self.shoe_tilted, self._mtp_cutoff, shoe_id=sid,
-                toe_pivot=self.shoe_toe_pivot, toe_axis=self.shoe_toe_axis, toe_rest=self.shoe_toe_rest,
             )
-        anc_eff = self.shoe_anchors[sid]
-        arm_mtp = self.shoe_arm_mtp[sid]
-        k_ax = self.shoe_toe_axis[sid]
-        hinged = (k_ax * k_ax).sum(-1) > 0.5
-        if bool(hinged.any()):
-            piv = self.shoe_toe_pivot[sid][..., None, :]
-            k_e = k_ax[..., None, :]
-            dq = (q_mtp - self.shoe_toe_rest[sid])[..., None, None]
-            r_vec = anc_eff - piv
-            r_rot = (
-                r_vec * torch.cos(dq)
-                + torch.linalg.cross(k_e.expand_as(r_vec), r_vec, dim=-1) * torch.sin(dq)
-                + k_e * ((r_vec * k_e).sum(-1, keepdim=True) * (1.0 - torch.cos(dq)))
-            )
-            rot_mask = hinged[..., None] & (arm_mtp != 0.0)
-            anc_eff = torch.where(rot_mask[..., None], piv + r_rot, anc_eff)
-        off_w = torch.einsum("bfik,bfck->bfci", Rf, anc_eff)
+        off_w = torch.einsum("bfik,bfck->bfci", Rf, self.shoe_anchors[sid])
         com_w = mv3(Rf, self.shoe_com[sid])
         arm_h = mv3(H_t[:, None, None], off_w - com_w[:, :, None])
         z_0 = Pf[..., 2:3] + off_w[..., 2]
@@ -315,9 +283,9 @@ class WorldModel(nn.Module):
         up_alive = (~tilted) | (up_z > 0.10)
         t_up = ((up_z - 0.10) / 0.35).clamp(0.0, 1.0)
         w_up = torch.where(tilted, t_up * t_up * (3.0 - 2.0 * t_up), 1.0)
-        gap_legacy = self.shoe_gap[sid] + arm_mtp * torch.sin(q_mtp)[..., None]
-        gap_eff = torch.where(hinged[..., None], self.shoe_gap[sid], gap_legacy)
-        in_range = hinged[..., None] | (arm_mtp == 0.0) | (gap_eff <= self._mtp_cutoff)
+        arm_mtp = self.shoe_arm_mtp[sid]
+        gap_eff = self.shoe_gap[sid] + arm_mtp * torch.sin(q_mtp)[..., None]
+        in_range = (arm_mtp == 0.0) | (gap_eff <= self._mtp_cutoff)
 
         g_eq, alpha, g_eq2, alpha2, beta, om2nu, s_floor, onset_s, onset_p = (
             x[None, ..., None] for x in self.shoe_params[sid].unbind(-1)

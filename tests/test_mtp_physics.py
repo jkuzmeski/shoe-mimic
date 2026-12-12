@@ -798,25 +798,27 @@ def test_v37_outsole_stiffness_and_two_body_toe_hinge_wired_in_shoe_contact(tmp_
 
     expected_limit = 16.0 * float(env.sim.mj_model.body_mass.sum() * abs(env.sim.mj_model.opt.gravity[2]))
     for _, bed, _, _ in sc._groups[0].feet:
-        assert bed.bed.has_toe_hinge == 1
+        assert bed.bed.has_toe_hinge == 0
         assert bed.bed.outsole_shear_stiffness == pytest.approx(6.0e7)
         assert bed.bed.bristle_time == pytest.approx(env.physics_dt)
         assert bed.bed.ground_force_limit == pytest.approx(expected_limit, rel=1e-4)
-        assert int(bed.bed.toe_distal.numpy().sum()) > 0
 
-    # Verify live qvel[:, mtp_vadr] flows into bed.toe_qd and distal_torque is finite & nonzero under push-off.
+    # Verify rigid bed + plantar LUT updates on_toe and applies negative (dorsiflexing) MTP effort under push-off.
     env_ids = torch.tensor([0], dtype=torch.long, device="cuda:0")
+    mtp_qadr = int(cmd.robot.indexing.joint_q_adr[cmd.robot.joint_names.index("mtp_angle_r")])
     mtp_vadr = int(cmd.robot.indexing.joint_v_adr[cmd.robot.joint_names.index("mtp_angle_r")])
     env.reset(env_ids=env_ids)
     cmd.write_reference_state(env_ids, torch.tensor([2], dtype=torch.long, device="cuda:0"))
-    env.sim.data.qvel[:, mtp_vadr] = -4.25
+    env.sim.data.qpos[:, mtp_qadr] = math.radians(-10.0)
+    env.sim.data.qvel[:, mtp_vadr] = 0.0
     env.sim.forward()
     sc.apply(sync_kinematics=True, record_end_of_step=False)
     bed_r = sc._groups[0].feet[0][1].bed
-    assert float(bed_r.toe_qd.numpy()[0]) == pytest.approx(-4.25, abs=1e-5)
+    toe_r = sc._groups[0].moving_toes[0]
+    assert int(toe_r.on_toe.numpy().sum()) > 0
     assert float(bed_r.normal_force.numpy()[0]) > 0.0
     assert float(bed_r.carried_force.numpy()[0]) == pytest.approx(float(bed_r.normal_force.numpy()[0]), rel=2e-2)
-    assert float(bed_r.distal_torque.numpy()[0]) < 0.0
+    assert float(sc.applied_effort[0, mtp_vadr]) < 0.0
 
 
 def test_v38_flight_root_z_and_mimic_foot_ori_rewards(tmp_path):
