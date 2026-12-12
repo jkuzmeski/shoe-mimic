@@ -9,7 +9,7 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, minimize
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 
@@ -664,6 +664,256 @@ def _extract_mtp_angles_from_toe_markers(
     return out
 
 
+_STATIC_EQ_KERNEL = None
+_STATIC_EQ_CACHE: dict[tuple, float] = {}
+
+
+def _get_static_eq_kernel():
+    """Lazily compile a 1-frame CPU Pasternak + Hyperfoam solver for standing shoe equilibrium."""
+    global _STATIC_EQ_KERNEL
+    if _STATIC_EQ_KERNEL is not None:
+        return _STATIC_EQ_KERNEL
+    import warp as wp
+    from digital_shoe.column_bed import _column_forces
+    from digital_shoe.contact import column_balance_pressures, pasternak_coupling
+    from digital_shoe.runtime import FoundationParams, _hyperfoam_pressure, material_shear_modulus
+
+    globals().update(wp=wp, FoundationParams=FoundationParams)
+
+    @wp.kernel
+    def _solve_static_eq_cpu(
+        n_cols: int,
+        rest_len: wp.array[wp.float32],
+        area: wp.array[wp.float32],
+        neighbors: wp.array2d[wp.int32],
+        order: wp.array[wp.int32],
+        color_split: int,
+        connection: wp.array[wp.int32],
+        top_gap: wp.array[wp.float32],
+        clearance: wp.array[wp.float32],
+        params: wp.array[FoundationParams],
+        top_buf: wp.array[wp.float32],
+        bot_buf: wp.array[wp.float32],
+        sup_buf: wp.array[wp.int32],
+        out_fn: wp.array[wp.float32],
+    ):
+        p = params[0]
+        shear = p.shear_fraction * material_shear_modulus(p)
+        any_landed = int(0)
+        for c in range(n_cols):
+            top_buf[c] = 0.0
+            bot_buf[c] = 0.0
+            sup_buf[c] = 0
+            out_fn[c] = 0.0
+            if clearance[c] <= 0.0:
+                any_landed = 1
+        if any_landed == 0:
+            return
+        for _sweep in range(200):
+            changed = int(0)
+            for half in range(2):
+                start = 0 if half == 0 else color_split
+                end = color_split if half == 0 else n_cols
+                for slot in range(start, end):
+                    col = order[slot]
+                    t_c = rest_len[col]
+                    top = top_buf[col]
+                    bot = bot_buf[col]
+                    k_sum = float(0.0)
+                    t_pull = float(0.0)
+                    b_pull = float(0.0)
+                    for side_i in range(4):
+                        j = neighbors[col, side_i]
+                        if j >= 0:
+                            k = pasternak_coupling(t_c, rest_len[j], shear)
+                            k_sum += k
+                            t_pull += k * (top - top_buf[j])
+                            b_pull += k * (bot - bot_buf[j])
+                    comp = top - bot
+                    peq = _hyperfoam_pressure(comp / t_c, p)
+                    peq_a = _hyperfoam_pressure((comp + 1.0e-3 * t_c) / t_c, p)
+                    t_new, b_new, state = column_balance_pressures(
+                        top, bot, connection[col], -top_gap[col], clearance[col],
+                        0.95 * t_c, k_sum, t_pull, b_pull, t_c,
+                        0.0, 0.0, area[col], peq, peq_a, 1.0,
+                    )
+                    if wp.abs(t_new - top) > 1.0e-6 * t_c or wp.abs(b_new - bot) > 1.0e-6 * t_c:
+                        changed = 1
+                    top_buf[col] = t_new
+                    bot_buf[col] = b_new
+                    sup_buf[col] = state
+            if changed == 0:
+                break
+        for col in range(n_cols):
+            t_c = rest_len[col]
+            top = top_buf[col]
+            bot = bot_buf[col]
+            comp = wp.max(top - bot, 0.0)
+            peq = _hyperfoam_pressure(comp / t_c, p)
+            on_top = float(0.0)
+            on_bot = float(0.0)
+            for side_i in range(4):
+                j = neighbors[col, side_i]
+                if j >= 0:
+                    k = pasternak_coupling(t_c, rest_len[j], shear)
+                    on_top += k * (top - top_buf[j])
+                    on_bot += k * (bot - bot_buf[j])
+            _, reaction = _column_forces(wp.max(area[col] * peq, 0.0), on_top, on_bot, comp, 0.0, 0.0, sup_buf[col])
+            out_fn[col] = wp.max(reaction, 0.0)
+
+    _STATIC_EQ_KERNEL = _solve_static_eq_cpu
+    return _STATIC_EQ_KERNEL
+
+
+def _shoe_static_equilibrium_pitch_rad(
+    shoe,
+    shoe_artifact: Path,
+    side: str,
+    anchors: np.ndarray,
+    rest_calcn_pos: np.ndarray,
+    rest_ankle_pos: np.ndarray,
+    rest_calcn_rot: np.ndarray,
+    model: mujoco.MjModel,
+    neutral_data: mujoco.MjData,
+    mount: tuple[float, ...],
+    plantar_mesh: Path | None = None,
+    toe_rest_deg: float = 0.0,
+) -> float:
+    """Sagittal calcn pitch (rad, + = toes-down) at loaded quiet-standing equilibrium (0.5 BW, CoP 46 mm anterior to ankle)."""
+    s_foot = foot_scale_from_model(model, side)
+    target_fz = 0.5 * float(model.body_mass.sum()) * 9.81
+    target_cop_x = float(rest_ankle_pos[0] - rest_calcn_pos[0]) + 0.046 * s_foot
+    pm_key = str(Path(plantar_mesh).resolve()) if plantar_mesh is not None else None
+    cache_key = (
+        str(Path(shoe_artifact).resolve()),
+        side,
+        round(s_foot, 5),
+        round(target_fz, 2),
+        round(target_cop_x, 5),
+        tuple(round(float(x), 6) for x in mount),
+        pm_key,
+        round(float(toe_rest_deg), 3),
+    )
+    if cache_key in _STATIC_EQ_CACHE:
+        return _STATIC_EQ_CACHE[cache_key]
+
+    import warp as wp
+    from digital_shoe.column_bed import (
+        PLANTAR_RAY_MAX_GAP_M,
+        TOP_BONDED,
+        TOP_FREE,
+        TOP_PRESSED,
+        _raycast_plantar,
+        column_colors,
+    )
+    from digital_shoe.runtime import FoundationConfig, FoundationParams, set_material_block
+
+    wp.init()
+    bed = shoe.column_bed
+    n = len(anchors)
+    if plantar_mesh is not None and Path(plantar_mesh).is_file():
+        import trimesh
+        from muscle_supermimic.tasks.tracking.mdp.shoe_contact import _moving_plantar_rays, _ToeSurface
+
+        with np.load(plantar_mesh, allow_pickle=False) as pm:
+            verts = pm["vertices_m"] * s_foot if abs(s_foot - 1.0) >= 1e-3 else pm["vertices_m"]
+            faces = pm["triangles"]
+            up = np.asarray(pm["axis_local"], dtype=np.float64)
+        toe_joint = model.joint(f"mtp_angle_{side}").id
+        heel_body = model.body(f"calcn_{side}").id
+        heel_basis = neutral_data.xmat[heel_body].reshape(3, 3)
+        pivot = (neutral_data.xanchor[toe_joint] - neutral_data.xpos[heel_body]) @ heel_basis
+        axis = neutral_data.xaxis[toe_joint] @ heel_basis
+        normal = np.cross(axis, up)
+        heel_v, heel_f, _ = trimesh.intersections.slice_faces_plane(verts, faces, -normal, pivot)
+        toe_v, toe_f, _ = trimesh.intersections.slice_faces_plane(verts, faces, normal, pivot)
+        hv32 = np.ascontiguousarray(heel_v, dtype=np.float32)
+        tv32 = np.ascontiguousarray(toe_v, dtype=np.float32)
+        h_mesh = wp.Mesh(points=wp.array(hv32, dtype=wp.vec3, device="cpu"), indices=wp.array(heel_f.astype(np.int32).ravel(), device="cpu"))
+        t_mesh = wp.Mesh(points=wp.array(tv32, dtype=wp.vec3, device="cpu"), indices=wp.array(toe_f.astype(np.int32).ravel(), device="cpu"))
+        h_ctr = 0.5 * (hv32.max(0) + hv32.min(0))
+        h_rad = float(np.linalg.norm(hv32 - h_ctr, axis=1).max() + 0.001)
+        anc_wp = wp.array(anchors.astype(np.float32), dtype=wp.vec3, device="cpu")
+        rl_wp = wp.array(bed.rest_length_m.astype(np.float32), device="cpu")
+        h_conn = wp.empty(n, dtype=wp.int32, device="cpu")
+        h_gap = wp.empty(n, dtype=wp.float32, device="cpu")
+        wp.launch(_raycast_plantar, n, inputs=[h_mesh.id, wp.vec3(*h_ctr), h_rad, wp.vec3(*up), anc_wp, rl_wp], outputs=[h_conn, h_gap], device="cpu")
+        t_ctr = 0.5 * (tv32.max(0) + tv32.min(0))
+        t_rad = float(np.linalg.norm(tv32 - t_ctr, axis=1).max() + 0.001)
+        mtp = _ToeSurface()
+        mtp.mesh = t_mesh.id
+        mtp.center = wp.vec3(*t_ctr)
+        mtp.radius = t_rad
+        mtp.pivot = wp.vec3(*pivot)
+        mtp.axis = wp.vec3(*axis)
+        mtp.qadr = 0
+        mtp.q0 = 0.0
+        mtp.cutoff = float(PLANTAR_RAY_MAX_GAP_M)
+        mtp.free = int(TOP_FREE)
+        mtp.pressed = int(TOP_PRESSED)
+        q_arr = wp.array(np.array([[np.deg2rad(toe_rest_deg)]], dtype=np.float32), device="cpu")
+        env_wp = wp.array(np.array([0], dtype=np.int32), device="cpu")
+        c_out = wp.empty(n, dtype=wp.int32, device="cpu")
+        g_out = wp.empty(n, dtype=wp.float32, device="cpu")
+        ot_out = wp.empty(n, dtype=wp.bool, device="cpu")
+        wp.launch(_moving_plantar_rays, (1, n), inputs=[env_wp, mtp, q_arr, wp.vec3(*up), n, anc_wp, rl_wp, h_conn, h_gap], outputs=[c_out, g_out, ot_out], device="cpu")
+        conn_np = c_out.numpy()
+        gap_np = np.where(conn_np == int(TOP_PRESSED), g_out.numpy(), 0.0).astype(np.float32)
+    else:
+        conn_np = np.where(bed.top_bonded, int(TOP_BONDED), int(TOP_FREE)).astype(np.int32)
+        gap_np = np.zeros(n, dtype=np.float32)
+
+    kernel = _get_static_eq_kernel()
+    color = column_colors(bed.neighbors)
+    order = np.argsort(color, kind="stable").astype(np.int32)
+    split = int(np.count_nonzero(color == 0))
+    fcfg = FoundationConfig(ground_height_m=0.0, mu=0.8, normal_damping=0.0)
+    fp = FoundationParams()
+    set_material_block(fp, shoe.material)
+    fp.inv_h2 = 1.0 / float(bed.spacing_m) ** 2
+    fp.stretch_floor = fcfg.stretch_floor
+    fp.normal_damping = 0.0
+    fp.mu = 0.8
+
+    rl_wp = wp.array(bed.rest_length_m.astype(np.float32), device="cpu")
+    ar_wp = wp.array(np.broadcast_to(bed.area_m2, (n,)).astype(np.float32).copy(), device="cpu")
+    nb_wp = wp.array(np.asarray(bed.neighbors, dtype=np.int32), device="cpu")
+    ord_wp = wp.array(order, device="cpu")
+    conn_wp = wp.array(conn_np, device="cpu")
+    gap_wp = wp.array(gap_np, device="cpu")
+    params_wp = wp.array([fp], dtype=FoundationParams, device="cpu")
+    top_b = wp.zeros(n, dtype=wp.float32, device="cpu")
+    bot_b = wp.zeros(n, dtype=wp.float32, device="cpu")
+    sup_b = wp.zeros(n, dtype=wp.int32, device="cpu")
+    out_fn = wp.zeros(n, dtype=wp.float32, device="cpu")
+    pts0 = anchors @ rest_calcn_rot.T
+    z_init = float(-pts0[:, 2].min() - 0.005)
+
+    def _obj(x: np.ndarray) -> float:
+        z_m, p_deg = float(x[0]), float(x[1])
+        th = np.deg2rad(p_deg)
+        c, s = float(np.cos(th)), float(np.sin(th))
+        rot = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+        pw = pts0 @ rot.T
+        clr_wp = wp.array((z_m + pw[:, 2]).astype(np.float32), device="cpu")
+        wp.launch(
+            kernel, 1,
+            inputs=[n, rl_wp, ar_wp, nb_wp, ord_wp, split, conn_wp, gap_wp, clr_wp, params_wp, top_b, bot_b, sup_b, out_fn],
+            device="cpu",
+        )
+        fn = out_fn.numpy()
+        fz = float(fn.sum())
+        if fz < 1.0:
+            return 1.0e6 + (z_m - z_init) ** 2 * 1.0e4
+        cop_x = float((fn * pw[:, 0]).sum() / fz)
+        return ((fz - target_fz) / 20.0) ** 2 + ((cop_x - target_cop_x) / 0.002) ** 2
+
+    res = minimize(_obj, x0=np.array([z_init, 1.5]), method="Nelder-Mead", options={"xatol": 1e-4, "fatol": 1e-4})
+    pitch_rad = float(np.deg2rad(float(res.x[1])))
+    _STATIC_EQ_CACHE[cache_key] = pitch_rad
+    return pitch_rad
+
+
 def _shoe_static_level_pitch_rad(
     anchors: np.ndarray, top_bonded: np.ndarray, rest_rot: np.ndarray
 ) -> float:
@@ -704,6 +954,10 @@ def _static_foot_frame_and_sole_z(
     rest_ankle_pos: np.ndarray,
     rest_calcn_rot: np.ndarray,
     shoe_mount: tuple[float, ...] | None = None,
+    *,
+    neutral_data: mujoco.MjData | None = None,
+    plantar_mesh: Path | None = None,
+    toe_rest_deg: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Compute leveled standing foot frame, mounted anchors, static calcn pos, sole_z, and level pitch [deg]."""
     up = np.array([0.0, 0.0, 1.0])
@@ -713,9 +967,20 @@ def _static_foot_frame_and_sole_z(
     shoe = scale_shoe_footprint(load_foot_shoe(shoe_artifact, side), foot_scale_from_model(model, side))
     mount = (0.0,) * 6 if shoe_mount is None else shoe_mount
     anchors = mounted_anchors(shoe, side, mount[:3], *mount[3:], model=model)
-    # In static standing on a flat floor, the shoe outsole (not calcn) sits horizontal:
-    # pitch calcn toes-down by the shoe's lower-hull heel-to-ball drop angle.
-    level_pitch = _shoe_static_level_pitch_rad(anchors, shoe.column_bed.top_bonded, rest_calcn_rot)
+    # In static standing on a flat floor, solve loaded half-BW equilibrium pitch (accounting for
+    # plantar gaps and heel vs forefoot foam compression); fall back to lower-hull slope for mock shoes.
+    if (
+        neutral_data is not None
+        and hasattr(shoe, "material")
+        and hasattr(shoe.column_bed, "neighbors")
+        and hasattr(shoe.column_bed, "area_m2")
+    ):
+        level_pitch = _shoe_static_equilibrium_pitch_rad(
+            shoe, shoe_artifact, side, anchors, rest_calcn_pos, rest_ankle_pos, rest_calcn_rot,
+            model, neutral_data, mount, plantar_mesh=plantar_mesh, toe_rest_deg=toe_rest_deg,
+        )
+    else:
+        level_pitch = _shoe_static_level_pitch_rad(anchors, shoe.column_bed.top_bonded, rest_calcn_rot)
     c, s = float(np.cos(level_pitch)), float(np.sin(level_pitch))
     foot_frame = foot_frame @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
     static_rotation = foot_frame @ rest_calcn_rot
@@ -731,6 +996,8 @@ def estimate_static_shod_ground_offset_m(
     *,
     shoe_mounts: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
     manifest: dict | None = None,
+    plantar_meshes: tuple[Path, Path] | None = None,
+    shoe_toe_rest_deg: tuple[float, float] | None = None,
 ) -> tuple[float, float]:
     """Return standing shod sole_z (right, left) in lab metres for subject-level consensus datum."""
     trial = Path(trial)
@@ -768,6 +1035,9 @@ def estimate_static_shod_ground_offset_m(
             data.xpos[talus_id],
             data.xmat[calcn_id].reshape(3, 3),
             None if shoe_mounts is None else shoe_mounts[i],
+            neutral_data=data,
+            plantar_mesh=None if plantar_meshes is None else plantar_meshes[i],
+            toe_rest_deg=0.0 if shoe_toe_rest_deg is None else float(shoe_toe_rest_deg[i]),
         )
         soles.append(sole_z)
     return float(soles[0]), float(soles[1])
@@ -781,6 +1051,7 @@ def import_clip(
     shoe_toe_rest_deg: tuple[float, float] | None = None,
     pelvis_neutral_tilt_roll_deg: tuple[float, float] | None = None,
     shod_ground_offset_m: float | None = None,
+    plantar_meshes: tuple[Path, Path] | None = None,
 ) -> dict:
     if not np.isfinite(shoe_height_offset) or (shoe_artifacts is None and shoe_height_offset != 0.0):
         raise ValueError("A finite shoe height offset requires both shoe artifacts")
@@ -975,6 +1246,9 @@ def import_clip(
                 rest_centers[i, 2],
                 rest_rot[i, 2],
                 None if shoe_mounts is None else shoe_mounts[i],
+                neutral_data=data,
+                plantar_mesh=None if plantar_meshes is None else plantar_meshes[i],
+                toe_rest_deg=0.0 if shoe_toe_rest_deg is None else float(shoe_toe_rest_deg[i]),
             )
             shoe_level_pitches_deg[i] = level_pitch_deg
         else:

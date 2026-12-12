@@ -1137,6 +1137,43 @@ def test_v39_physiological_joints_piri_vmax_and_cuda_stability(tmp_path):
         env.close()
 
 
+def test_coupled_knee_equality_solref_prevents_tibia_telescoping():
+    """Tightened knee/patella eq_solref=(0.004, 1.0) keeps tibia telescoping <0.5 mm under 8000 N quad load."""
+    import mujoco
+
+    from muscle_supermimic.assets.robots.model_info import ModelInfo
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import LOCOMOTION_COUPLED_EQ_SOLREF, get_spec
+
+    m = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True).compile()
+    m.opt.timestep = 0.002
+    m.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER
+    for e in range(m.neq):
+        if m.eq_type[e] == mujoco.mjtEq.mjEQ_JOINT:
+            np.testing.assert_allclose(m.eq_solref[e], LOCOMOTION_COUPLED_EQ_SOLREF, atol=1e-6)
+
+    info = ModelInfo(m)
+    d = mujoco.MjData(m)
+    q0_ind = m.qpos0[m.jnt_qposadr[info.indep_ids]].copy()
+    q0_ind[list(info.indep_names).index("knee_angle_r")] = 0.726
+    d.qpos[:] = m.qpos0
+    d.qpos[7:] = info.full_joint_pos(q0_ind[None, :])[0][0]
+    mujoco.mj_forward(m, d)
+
+    vas_i = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_ACTUATOR, i) for i in range(m.nu)].index("vaslat_r")
+    t_vas = int(m.actuator_trnid[vas_i, 0])
+    adr, nnz = int(m.ten_J_rowadr[t_vas]), int(m.ten_J_rownnz[t_vas])
+    for _ in range(25):
+        d.qfrc_applied[:] = 0.0
+        for z in range(nnz):
+            d.qfrc_applied[int(m.ten_J_colind[adr + z])] = -8000.0 * d.ten_J[adr + z]
+        mujoco.mj_step(m, d)
+    # Right knee translation2/translation3/beta_translation1 must stay < 0.5 mm (vs 6-9 mm at 20 ms default).
+    assert abs(float(d.efc_pos[0])) < 5e-4
+    assert abs(float(d.efc_pos[1])) < 5e-4
+    assert abs(float(d.efc_pos[6])) < 6e-4
+
+
+
 
 
 

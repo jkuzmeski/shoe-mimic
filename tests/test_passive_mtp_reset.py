@@ -236,18 +236,21 @@ def test_passive_mtp_reset_ground_conforming_and_masked_parity(tmp_path):
     torch.testing.assert_close(qd_swing, torch.zeros_like(qd_swing), atol=0, rtol=0)
 
     # 2. Steep +45 deg nose-down push-off (frame 2 of each clip):
-    #    (a) Verify uninitialized MTP=0 causes a >8 BW step-0 force_limited explosion.
+    #    (a) Verify uninitialized MTP=0 causes a violent multi-BW substep-0 force spike (>3 BW)
+    #        compared to the ground-conforming passive MTP reset.
     push_frames = torch.tensor([2, 10], dtype=torch.long, device="cuda:0")
     env.reset(env_ids=env_ids)
     cmd.write_reference_state(env_ids, push_frames)
     env.sim.data.qpos[:, mtp_qadr] = 0.0
     env.sim.data.qvel[:, mtp_vadr] = 0.0
     env.sim.forward()
-    env.step(zero_act)
-    assert bool(sc.force_limited.all()), "Expected straight-toe push-off reset at 0 deg to exceed 8 BW force limit"
+    sc.apply(sync_kinematics=True, record_end_of_step=False)
+    bw_n = float(env.sim.mj_model.body_mass.sum() * abs(env.sim.mj_model.opt.gravity[2]))
+    fz_uninit = torch.tensor([float(g.feet[0][1].bed.normal_force.numpy()[0]) for g in sc._groups])
+    assert bool((fz_uninit > 3.0 * bw_n).all()), f"Expected >3 BW straight-toe spike at MTP=0, got {fz_uninit}"
 
     #    (b) Verify ground-conforming passive MTP reset produces q_mtp_init < toe_rest_deg in [-55 deg, toe_rest_deg]
-    #        and clears the floor with zero force_limited / invalid explosions on step 0!
+    #        and clears the floor cleanly with much lower substep-0 force and zero force_limited / invalid!
     env.reset(env_ids=env_ids)
     cmd.write_reference_state(env_ids, push_frames)
     env.sim.forward()
@@ -256,6 +259,9 @@ def test_passive_mtp_reset_ground_conforming_and_masked_parity(tmp_path):
     assert bool((q_push >= math.radians(-55.0) - 1e-5).all())
     assert bool((q_push < expected_rest - math.radians(10.0)).all()), f"Expected strong dorsiflexion, got {torch.rad2deg(q_push)}"
     torch.testing.assert_close(qd_push, torch.zeros_like(qd_push), atol=0, rtol=0)
+    sc.apply(sync_kinematics=True, record_end_of_step=False)
+    fz_init = torch.tensor([float(g.feet[0][1].bed.normal_force.numpy()[0]) for g in sc._groups])
+    assert bool((fz_init < 0.35 * fz_uninit).all()), f"Expected init_mtp_angles to cut step-0 Fz sharply: {fz_init} vs {fz_uninit}"
     env.step(zero_act)
     assert not bool(sc.force_limited.any()), f"Step 0 force_limited triggered after MTP init: touch={sc.touch}"
     assert not bool(sc.invalid.any()), "Step 0 invalid triggered after MTP init"

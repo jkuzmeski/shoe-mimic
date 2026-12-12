@@ -533,3 +533,69 @@ def test_shoe_prior_multishoe_material_and_legacy_load():
     torch.testing.assert_close(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-3)
     for gg, gc in zip(g_gpu, g_cpu, strict=True):
         torch.testing.assert_close(gg.cpu(), gc, atol=1e-3, rtol=1e-3)
+
+
+def test_shoe_prior_hinged_distal_toebox_matches_torch_and_gradients():
+    """Verify hinged distal toebox Rodrigues rotation in shoe_prior_warp matches CPU PyTorch forward & backward."""
+    torch.manual_seed(42)
+    B, S, C = 3, 2, 24
+    anc = torch.zeros((S, 2, C, 3))
+    for c in range(C):
+        anc[:, :, c, 0] = -0.08 + 0.012 * c
+        anc[:, :, c, 1] = -0.02 + 0.04 * (c % 2)
+        anc[:, :, c, 2] = -0.03
+    rest = torch.full((S, 2, C), 0.032)
+    area = torch.full((S, 2, C), 1.5e-4)
+    fore = (anc[..., 0] > 0.05).float()
+    com = torch.zeros((S, 2, 3))
+    gh = torch.zeros((S, 2))
+    params = torch.tensor([2.5e5, 16.0, 0.0, 0.0, 0.1, 1.0, 0.05, 0.2, 5.0e5]).view(1, 1, 9).expand(S, 2, 9).clone()
+    gap0 = torch.full((S, 2, C), 0.001)
+    arm_mtp = torch.where(anc[..., 0] > 0.08, -(anc[..., 0] - 0.08), torch.zeros_like(anc[..., 0]))
+    p_axis = torch.zeros((S, 2, 3))
+    p_axis[..., 2] = 1.0
+    tilted = torch.ones((S, 2))
+    toe_pivot = torch.tensor([0.08, 0.0, -0.025]).view(1, 1, 3).expand(S, 2, 3).clone()
+    toe_axis = torch.tensor([0.2079, 0.0, -0.9781]).view(1, 1, 3).expand(S, 2, 3).clone()
+    toe_axis = toe_axis / toe_axis.norm(dim=-1, keepdim=True)
+    toe_rest = torch.full((S, 2), -0.35)
+
+    shoe_prior = (anc, rest, area, fore, com, gh, params, gap0, arm_mtp, p_axis, tilted, toe_pivot, toe_axis, toe_rest)
+    wm = WorldModel(
+        2, 1, 4, hidden=(8,), dt=0.01, contact_head=True, contact_hidden=(16,),
+        foot_kin=(None, (0, 1), torch.zeros(S, 2, 2, 4, 3), True),
+        shoe_prior=shoe_prior,
+    )
+    Pf = torch.tensor([
+        [[0.0, 0.0, 0.045], [0.0, 0.2, 0.055]],
+        [[0.0, 0.0, 0.050], [0.0, 0.2, 0.042]],
+        [[0.0, 0.0, 0.038], [0.0, 0.2, 0.048]],
+    ], dtype=torch.float32)
+    ang = torch.tensor([[0.42, 0.30], [0.35, 0.48], [0.25, 0.38]])
+    Rf = torch.zeros((B, 2, 3, 3))
+    for b in range(B):
+        for f in range(2):
+            a = ang[b, f]
+            Rf[b, f] = torch.tensor([[torch.cos(a), 0.0, torch.sin(a)], [0.0, 1.0, 0.0], [-torch.sin(a), 0.0, torch.cos(a)]])
+    Vf = 0.2 * torch.randn((B, 2, 3))
+    Wf = 1.5 * torch.randn((B, 2, 3))
+    Ht = torch.eye(3).unsqueeze(0).expand(B, 3, 3).clone()
+    qm = torch.tensor([[-0.50, -0.40], [-0.45, -0.55], [-0.30, -0.42]], dtype=torch.float32)
+    sid = torch.tensor([0, 1, 0], dtype=torch.long)
+
+    ins_cpu = [x.clone().requires_grad_(True) for x in (Pf, Rf, Vf, Wf, Ht, qm)]
+    out_cpu = wm._shoe_prior_grid(*ins_cpu[:5], q_mtp=ins_cpu[5], shoe_id=sid)
+    w_loss = torch.randn_like(out_cpu)
+    g_cpu = torch.autograd.grad((out_cpu * w_loss).sum(), ins_cpu)
+    # Dorsiflexing q_mtp rotates distal columns up, so gradient w.r.t. q_mtp must be non-zero.
+    assert float(g_cpu[5].abs().max()) > 1e-2
+
+    if not torch.cuda.is_available():
+        return
+    wm_gpu = wm.to("cuda:0")
+    ins_gpu = [x.to("cuda:0").clone().requires_grad_(True) for x in (Pf, Rf, Vf, Wf, Ht, qm)]
+    out_gpu = wm_gpu._shoe_prior_grid(*ins_gpu[:5], q_mtp=ins_gpu[5], shoe_id=sid.to("cuda:0"))
+    g_gpu = torch.autograd.grad((out_gpu * w_loss.to("cuda:0")).sum(), ins_gpu)
+    torch.testing.assert_close(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-3)
+    for gg, gc in zip(g_gpu, g_cpu, strict=True):
+        torch.testing.assert_close(gg.cpu(), gc, atol=1e-3, rtol=1e-3)

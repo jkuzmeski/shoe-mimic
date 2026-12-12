@@ -73,12 +73,16 @@ LOCOMOTION_JOINT_ARMATURE: dict[str, float] = {
     "mtp_angle": 2.0e-3,
 }
 LOCOMOTION_COUPLED_ARMATURE: float = 0.01
+# Tighten coupled knee/patella mjEQ_JOINT equalities to 2*dt (4 ms) instead of MuJoCo's 20 ms default:
+# at 20 ms, stance loads (~1800 N GRF + ~5000 N quad pull) telescope the tibia +7.6 mm into the femur,
+# shortening vasti by ~10-15 mm (-0.10..0.14 l_opt) and dissipating ~125-133 W inside the knee constraints.
+LOCOMOTION_COUPLED_EQ_SOLREF: tuple[float, float] = (0.004, 1.0)
 # Upstream MS-Human-700-Locomotion.xml doubles piriformis F_max (1030 N vs Rajagopal 2016's 514 N).
 PIRIFORMIS_FMAX_SCALE: float = 514.0 / 1030.0
 
 
 def _apply_physiological_locomotion_physics(spec: mujoco.MjSpec) -> None:
-    """Fix unphysiological joint damping/armature, piriformis F_max, and Hill vmax on shod locomotion."""
+    """Fix unphysiological joint damping/armature, knee equality stiffness, piriformis F_max, and Hill vmax."""
     from muscle_supermimic.tasks.tracking.mdp.metabolics import (
         RAJAGOPAL_OPT_FIBER_LEN_M,
         RAJAGOPAL_PSOAS_OPT_FIBER_LEN_M,
@@ -96,6 +100,10 @@ def _apply_physiological_locomotion_physics(spec: mujoco.MjSpec) -> None:
             joint.armature = LOCOMOTION_JOINT_ARMATURE[base]
         else:
             joint.armature = LOCOMOTION_COUPLED_ARMATURE
+
+    for eq in spec.equalities:
+        if eq.type == mujoco.mjtEq.mjEQ_JOINT:
+            eq.solref[:] = LOCOMOTION_COUPLED_EQ_SOLREF
 
     for act in spec.actuators:
         base = strip_side(act.name)

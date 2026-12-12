@@ -2064,6 +2064,11 @@ def _process_one_clip(task: dict) -> dict:
             zero_slip=True,
             subject_scale=task["scale_path"],
             shoe_toe_rest_deg=tuple(task["shoe_toe_rest_deg"]) if task.get("shoe_toe_rest_deg") is not None else None,
+            plantar_meshes=(
+                (Path(task["plantar_right"]), Path(task["plantar_left"]))
+                if task.get("plantar_right") and task.get("plantar_left")
+                else None
+            ),
             pelvis_neutral_tilt_roll_deg=(
                 tuple(task["pelvis_neutral_tilt_roll_deg"])
                 if task.get("pelvis_neutral_tilt_roll_deg") is not None
@@ -2353,16 +2358,27 @@ def main() -> None:
             )
             for name in ("FR3", "Dev3")
         }
+        canonical_plantar_meshes: tuple[Path, Path] | None = (
+            Path(_resolve_canonical_mount(canonical_manifest["shoes"]["FR3"])["right_plantar_mesh"]),
+            Path(_resolve_canonical_mount(canonical_manifest["shoes"]["FR3"])["left_plantar_mesh"]),
+        )
     else:
         shoe_artifacts = {
             "FR3": _shoe_artifacts_from_cal(args.fr3_calibration),
             "Dev3": _shoe_artifacts_from_cal(args.dev3_calibration),
         }
         shoe_toe_rests = {"FR3": None, "Dev3": None}
+        canonical_plantar_meshes = None
     sole_zs = [
         z
         for tr, tdir in zip(trials, trial_dirs)
-        for z in estimate_static_shod_ground_offset_m(tdir, shoe_artifacts[tr["shoe"]], scale_path)
+        for z in estimate_static_shod_ground_offset_m(
+            tdir,
+            shoe_artifacts[tr["shoe"]],
+            scale_path,
+            plantar_meshes=canonical_plantar_meshes,
+            shoe_toe_rest_deg=shoe_toe_rests[tr["shoe"]],
+        )
     ]
     consensus_shod_ground_offset_m = round(float(np.median(sole_zs)), 6)
     print(
@@ -2429,6 +2445,8 @@ def main() -> None:
                     "grf_clip": str(grf_clip),
                     "shoe_right": str(shoe_r),
                     "shoe_left": str(shoe_l),
+                    "plantar_right": str(canonical_plantar_meshes[0]) if canonical_plantar_meshes else None,
+                    "plantar_left": str(canonical_plantar_meshes[1]) if canonical_plantar_meshes else None,
                     "shoe_toe_rest_deg": shoe_toe_rests[tr["shoe"]],
                     "pelvis_neutral_tilt_roll_deg": pelvis_neutral_tilt_roll,
                     "shod_ground_offset_m": consensus_shod_ground_offset_m,

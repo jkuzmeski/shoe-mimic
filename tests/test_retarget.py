@@ -1240,5 +1240,46 @@ def test_nudge_start_to_mid_flight_avoids_cold_start_stance_and_short_stub():
     assert np.all(fz_c < 20.0)
 
 
+def test_static_equilibrium_pitch_preserves_drop_order_and_lr_symmetry():
+    """Loaded half-BW standing equilibrium pitch must be L/R symmetric and preserve Dev3 > FR3 drop ordering."""
+    import json
+    from pathlib import Path
+    import mujoco
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mounted_anchors
+    from muscle_supermimic.tasks.tracking.scripts.import_visual3d import _shoe_static_equilibrium_pitch_rad
+
+    repo = Path(__file__).resolve().parents[1]
+    manifest_path = repo / "data" / "canonical_shoes" / "canonical_mounts.json"
+    if not manifest_path.is_file():
+        pytest.skip("canonical_mounts.json not available")
+    cm = json.loads(manifest_path.read_text(encoding="utf-8"))
+    model = mshuman700.compiled_model(locomotion=True)
+    neutral = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, neutral)
+
+    pitches = {}
+    for sh_name in ("FR3", "Dev3"):
+        sh_cfg = cm["shoes"][sh_name]
+        for side, pref in (("r", "right"), ("l", "left")):
+            art = repo / sh_cfg[f"{pref}_artifact"]
+            pm = repo / cm[f"{pref}_plantar_mesh"]
+            shoe = load_foot_shoe(art, side)
+            anc = mounted_anchors(shoe, side, (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, model=model)
+            cid = model.body(f"calcn_{side}").id
+            tid = model.body(f"talus_{side}").id
+            p_rad = _shoe_static_equilibrium_pitch_rad(
+                shoe, art, side, anc, neutral.xpos[cid], neutral.xpos[tid], neutral.xmat[cid].reshape(3, 3),
+                model, neutral, (0.0,) * 6, plantar_mesh=pm, toe_rest_deg=float(sh_cfg[f"{pref}_toe_rest_deg"]),
+            )
+            pitches[(sh_name, side)] = float(np.rad2deg(p_rad))
+
+    assert abs(pitches[("FR3", "r")] - pitches[("FR3", "l")]) < 0.1
+    assert abs(pitches[("Dev3", "r")] - pitches[("Dev3", "l")]) < 0.1
+    assert 0.0 <= pitches[("FR3", "r")] <= 1.5
+    assert 1.3 <= pitches[("Dev3", "r")] <= 2.6
+    assert pitches[("Dev3", "r")] - pitches[("FR3", "r")] > 0.8
+
+
+
 
 
