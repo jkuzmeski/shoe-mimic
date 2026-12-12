@@ -499,26 +499,36 @@ def resolve_subject_paths(
     subject_dir: Path,
     *,
     long_clips: bool = False,
+    cal_tag: str | None = None,
     fr3_calibration: Path | None = None,
     dev3_calibration: Path | None = None,
 ) -> tuple[Path, Path, Path, Path]:
-    """Resolve ``(train_list, held_list, fr3_cal_path, dev3_cal_path)`` for short or long clip modes."""
+    """Resolve ``(train_list, held_list, fr3_cal_path, dev3_cal_path)`` for short, long, or tagged calibration modes."""
     sdir = subject_dir.resolve()
-    train_list = sdir / ("multi-train-long.txt" if long_clips else "multi-train.txt")
-    held_list = sdir / ("multi-held-out-long.txt" if long_clips else "multi-held-out.txt")
+    if cal_tag:
+        train_list = sdir / f"multi-train-{cal_tag}.txt"
+        held_list = sdir / f"multi-held-out-{cal_tag}.txt"
+    else:
+        train_list = sdir / ("multi-train-long.txt" if long_clips else "multi-train.txt")
+        held_list = sdir / ("multi-held-out-long.txt" if long_clips else "multi-held-out.txt")
 
     def _pick_cal(explicit: Path | None, shoe: str, fallback: Path) -> Path:
         if explicit is not None:
             return explicit
-        candidates = (
-            [
+        if cal_tag:
+            candidates = [
+                sdir / f"shoe_calibrations_{cal_tag}" / f"{shoe}_summary.json",
+                sdir / "shoe_calibrations_long" / f"{shoe}_summary.json",
+                sdir / "shoe_calibrations" / f"{shoe}_summary.json",
+            ]
+        elif long_clips:
+            candidates = [
                 sdir / "shoe_calibrations_long" / f"{shoe}_summary.json",
                 sdir / "shoe_calibrations" / f"{shoe}_long_summary.json",
                 sdir / "shoe_calibrations" / f"{shoe}_summary.json",
             ]
-            if long_clips
-            else [sdir / "shoe_calibrations" / f"{shoe}_summary.json"]
-        )
+        else:
+            candidates = [sdir / "shoe_calibrations" / f"{shoe}_summary.json"]
         for cand in candidates:
             if cand.is_file():
                 return cand
@@ -850,6 +860,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use long-clip subject lists (multi-train-long.txt / multi-held-out-long.txt) and long calibrations",
     )
     parser.add_argument(
+        "--cal-tag",
+        type=str,
+        default=None,
+        help="Optional calibration/clip tag under subject_dir (e.g. 'v42' -> multi-train-v42.txt & shoe_calibrations_v42/)",
+    )
+    parser.add_argument(
         "--impedance-metabolic-reg",
         action=argparse.BooleanOptionalAction,
         default=sup,
@@ -939,13 +955,14 @@ def main():
         train_list, held_list, fr3_cal_path, dev3_cal_path = resolve_subject_paths(
             sdir,
             long_clips=use_long,
+            cal_tag=args.cal_tag,
             fr3_calibration=args.fr3_calibration,
             dev3_calibration=args.dev3_calibration,
         )
         args.out.mkdir(parents=True, exist_ok=True)
         fr3_cal = json.loads(fr3_cal_path.read_text(encoding="utf-8"))
         dev3_cal = json.loads(dev3_cal_path.read_text(encoding="utf-8"))
-        mode_tag = "long" if use_long else "short"
+        mode_tag = args.cal_tag if args.cal_tag else ("long" if use_long else "short")
         print(
             f"[Subject] {sdir.name} ({mode_tag}): FR3 cal={fr3_cal_path.parent.name}/{fr3_cal_path.name}, "
             f"Dev3 cal={dev3_cal_path.parent.name}/{dev3_cal_path.name}",

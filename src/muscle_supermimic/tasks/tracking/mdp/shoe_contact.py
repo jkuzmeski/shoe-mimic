@@ -447,14 +447,22 @@ def mount_shoe_points(
         raise ValueError(f"{shoe.shoe_id}: shoe requires a bonded footprint")
     heel_rows = bonded[:, 0] <= np.quantile(bonded[:, 0], 0.25)
     insole_z = np.median(bonded[heel_rows, 2] + bed.rest_length_m[bed.top_bonded][heel_rows])
-    # Match the heel-to-forefoot midpoint in x and heel centroid in y.
+    # Match heel-to-forefoot midpoint in x, heel centroid in y, align yaw to the neutral anatomical
+    # heel-to-toe axis (calcn_skin_1 -> toes_skin_2), and apply half the shoe-intrinsic bonded ML
+    # midpoint offset (exact left/right mirror symmetry, zero force/CoP fitting).
     x = (d.geom_xpos[heel, 0] + d.geom_xpos[toe, 0] - bonded[:, 0].min() - bonded[:, 0].max()) / 2.0
     y = d.geom_xpos[heel, 1] - np.median(bonded[heel_rows, 1])
     heel_depth = m.geom_size[heel, 0] + m.geom_size[heel, 1] * abs(d.geom_xmat[heel, 8])
     z = d.geom_xpos[heel, 2] - heel_depth - insole_z
+    anat_yaw_deg = math.degrees(
+        math.atan2(d.geom_xpos[toe, 1] - d.geom_xpos[heel, 1], d.geom_xpos[toe, 0] - d.geom_xpos[heel, 0])
+    )
+    anat_y_mid = 0.5 * (d.geom_xpos[heel, 1] + d.geom_xpos[toe, 1])
+    dy_mid = 0.5 * (anat_y_mid - (y + float(bonded[:, 1].mean())))
     translation = np.array([x, y, z]) - d.xpos[foot]
-    rotation = mount_rotation(pitch_deg, roll_deg, yaw_deg)
-    return ((np.asarray(points, dtype=np.float64) + translation) @ rotation.T + correction_m) @ d.xmat[foot].reshape(3, 3)
+    rotation = mount_rotation(pitch_deg, roll_deg, anat_yaw_deg + yaw_deg)
+    corr = np.asarray(correction_m, dtype=np.float64) + np.array([0.0, dy_mid, 0.0])
+    return ((np.asarray(points, dtype=np.float64) + translation) @ rotation.T + corr) @ d.xmat[foot].reshape(3, 3)
 
 
 def mounted_anchors(

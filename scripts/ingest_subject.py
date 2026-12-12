@@ -1504,7 +1504,7 @@ def _resolve_canonical_mount(canonical_shoe: dict) -> dict:
             "right_shoe_bending_stiffness_nm_rad", "left_shoe_bending_stiffness_nm_rad",
             "measured_bending_stiffness_nm_rad",
             "friction", "normal_damping", "bristle_shear_fraction", "bristle_damping_time_s",
-            "outsole_shear_stiffness_pa_per_m",
+            "outsole_shear_stiffness_pa_per_m", "transverse_foam_compliance",
         ):
             mount[k] = v
     return mount
@@ -1527,6 +1527,531 @@ def _apply_clip_root_z_shift(clip_path: Path, target_shift_m: float) -> None:
     tmp_path.replace(clip_path)
 
 
+def _detect_100n_timing_errors(
+    sim_fz: np.ndarray,
+    ref_fz: np.ndarray,
+    fps: float,
+    *,
+    thresh_n: float = 100.0,
+    warmup_s: float = 0.5,
+) -> tuple[float, float, float, float, int]:
+    """Return paired (td_err_ms, to_err_ms, ct_sim_ms, ct_meas_ms, n_stances) at 100 N threshold."""
+    start = min(int(round(warmup_s * fps)), max(len(ref_fz) - 2, 0))
+    sim_w = sim_fz[start:]
+    ref_w = ref_fz[start:]
+    dt_ms = 1000.0 / float(fps)
+
+    def _crossings(fz: np.ndarray) -> list[tuple[float, float]]:
+        above = fz >= thresh_n
+        edges = np.diff(above.astype(np.int8))
+        tds = np.where(edges == 1)[0]
+        tos = np.where(edges == -1)[0]
+        out: list[tuple[float, float]] = []
+        for td in tds:
+            later = tos[tos > td]
+            if not len(later):
+                continue
+            to = int(later[0])
+            if to - td < int(round(0.08 * fps)) or to - td > int(round(0.55 * fps)):
+                continue
+            f0, f1 = float(fz[td]), float(fz[td + 1])
+            td_f = td + (thresh_n - f0) / max(f1 - f0, 1e-6)
+            g0, g1 = float(fz[to]), float(fz[to + 1])
+            to_f = to + (g0 - thresh_n) / max(g0 - g1, 1e-6)
+            out.append((td_f * dt_ms, to_f * dt_ms))
+        return out
+
+    ref_st = _crossings(ref_w)
+    sim_st = _crossings(sim_w)
+    if not ref_st or not sim_st:
+        return 0.0, 0.0, 0.0, 0.0, 0
+    td_errs, to_errs, ct_sims, ct_meass = [], [], [], []
+    for r_td, r_to in ref_st:
+        r_mid = 0.5 * (r_td + r_to)
+        best = min(sim_st, key=lambda s: abs(0.5 * (s[0] + s[1]) - r_mid))
+        if abs(0.5 * (best[0] + best[1]) - r_mid) > 80.0:
+            continue
+        td_errs.append(best[0] - r_td)
+        to_errs.append(best[1] - r_to)
+        ct_sims.append(best[1] - best[0])
+        ct_meass.append(r_to - r_td)
+    if not td_errs:
+        return 0.0, 0.0, 0.0, 0.0, 0
+    return (
+        float(np.mean(td_errs)),
+        float(np.mean(to_errs)),
+        float(np.mean(ct_sims)),
+        float(np.mean(ct_meass)),
+        len(td_errs),
+    )
+
+
+import warp as wp
+
+
+@wp.kernel
+def _load_step_dyn(
+    k: int,
+    dz_world: float,
+    all_q: wp.array[wp.transform],
+    all_qd: wp.array[wp.spatial_vector],
+    all_tdq: wp.array[float],
+    all_tqd: wp.array[float],
+    out_q: wp.array[wp.transform],
+    out_qd: wp.array[wp.spatial_vector],
+    out_tdq: wp.array[float],
+    out_tqd: wp.array[float],
+):
+    tf = all_q[k]
+    p = wp.transform_get_translation(tf)
+    q = wp.transform_get_rotation(tf)
+    out_q[0] = wp.transform(wp.vec3(p[0], p[1], p[2] + dz_world), q)
+    out_qd[0] = all_qd[k]
+    out_tdq[0] = all_tdq[k]
+    out_tqd[0] = all_tqd[k]
+
+
+@wp.kernel
+def _store_fz_dyn(k: int, in_fn: wp.array[float], out_fn: wp.array[float]):
+    out_fn[k] = in_fn[0]
+
+
+def _dynamic_align_canonical_shoe_motion(
+    scale_dict: dict,
+    mount: dict,
+    shoe_name: str,
+    train_clips: list[Path],
+    all_clips: list[Path],
+    out_summary: Path,
+    *,
+    max_fit_clips: int = 4,
+    timing_weight_n_per_ms: float = 25.0,
+    window_s: float = 6.0,
+) -> dict:
+    """Fit per-trial motion_root_z_shift_m via live 2 kHz ColumnBed replay (Maxwell + MTP hinge + timing)."""
+    import math
+    from types import SimpleNamespace
+
+    import mujoco
+    import trimesh
+    from digital_shoe.column_bed import (
+        PLANTAR_RAY_MAX_GAP_M,
+        TOP_BONDED,
+        TOP_FREE,
+        TOP_PRESSED,
+        ColumnBed,
+    )
+    from digital_shoe.runtime import FoundationConfig
+    from scipy.optimize import minimize_scalar
+
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale, get_mshuman700_cfg
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+        _combine_body_with_shoe_mass,
+        _moving_plantar_rays,
+        _ToeSurface,
+        foot_scale_from_model,
+        load_foot_shoe,
+        mounted_anchors,
+        resolve_mtp_stiffness,
+        scale_shoe_footprint,
+    )
+
+    t0 = time.perf_counter()
+    wp.init()
+    wp_dev = wp.get_device("cuda:0")
+    dt_phys = 0.0005
+    scale_obj = SubjectScale.from_dict(scale_dict)
+    model = get_mshuman700_cfg(
+        locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=scale_obj
+    ).spec_fn().compile()
+    info = ModelInfo(model)
+    neutral = mujoco.MjData(model)
+    mujoco.mj_forward(model, neutral)
+
+    # Build live 2 kHz ColumnBed for right & left feet matching ShoeContact._build_shoe_group.
+    beds: list[dict] = []
+    outsole_k = float(mount.get("outsole_shear_stiffness_pa_per_m") or 0.0)
+    tfc = bool(mount.get("transverse_foam_compliance", False))
+    damping_time_s = (
+        (dt_phys if outsole_k > 0.0 else 4.0 * dt_phys)
+        if mount.get("bristle_damping_time_s") is None
+        else float(mount["bristle_damping_time_s"])
+    )
+    ground_force_limit = 16.0 * float(model.body_mass.sum() * abs(model.opt.gravity[2]))
+    for side, prefix in (("r", "right"), ("l", "left")):
+        s_foot = foot_scale_from_model(model, side)
+        shoe = scale_shoe_footprint(load_foot_shoe(mount[f"{prefix}_artifact"], side), s_foot)
+        body_id = model.body(f"calcn_{side}").id
+        geometry = shoe.column_bed
+        offset = tuple(float(v) for v in mount[f"{prefix}_offset_m"])
+        pitch = float(mount.get(f"{prefix}_pitch_deg", 0.0))
+        roll = float(mount.get(f"{prefix}_roll_deg", 0.0))
+        yaw = float(mount.get(f"{prefix}_yaw_deg", 0.0))
+        anchors = mounted_anchors(shoe, side, offset, pitch, roll, yaw, model=model)
+        connection = np.where(geometry.top_bonded, TOP_BONDED, TOP_FREE)
+        mass_ov = mount.get(f"{prefix}_mass_kg")
+        shoe_mass_kg = float(shoe.mass_kg if mass_ov is None else mass_ov)
+        up_local = neutral.xmat[body_id].reshape(3, 3)[2, :]
+        _, c_tot, _, _ = _combine_body_with_shoe_mass(
+            model, body_id, anchors, geometry.rest_length_m, up_local, shoe_mass_kg
+        )
+        fcfg = FoundationConfig(
+            ground_height_m=0.0,
+            mu=float(mount.get("friction", 0.8)),
+            normal_damping=float(mount.get("normal_damping", 0.0)),
+            bristle_shear_fraction=float(mount.get("bristle_shear_fraction", 1.0)),
+            bristle_damping_time_s=damping_time_s,
+            outsole_shear_stiffness_pa_per_m=outsole_k,
+            transverse_foam_compliance=tfc,
+        )
+        with np.load(mount[f"{prefix}_plantar_mesh"], allow_pickle=False) as mesh:
+            plantar_verts = mesh["vertices_m"] * s_foot if abs(s_foot - 1.0) >= 1e-3 else mesh["vertices_m"]
+            plantar_tris = mesh["triangles"]
+            plantar_axis = tuple(mesh["axis_local"])
+        toe_joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"mtp_angle_{side}")
+        heel_basis = neutral.xmat[body_id].reshape(3, 3)
+        pivot = (neutral.xanchor[toe_joint] - neutral.xpos[body_id]) @ heel_basis
+        axis = neutral.xaxis[toe_joint] @ heel_basis
+        up = np.asarray(plantar_axis)
+        normal_vec = np.cross(axis, up)
+        heel_v, heel_f, _ = trimesh.intersections.slice_faces_plane(plantar_verts, plantar_tris, -normal_vec, pivot)
+        toe_v, toe_f, _ = trimesh.intersections.slice_faces_plane(plantar_verts, plantar_tris, normal_vec, pivot)
+        toe_v32 = toe_v.astype(np.float32)
+        toe_mesh = wp.Mesh(
+            points=wp.array(toe_v32, dtype=wp.vec3, device=wp_dev),
+            indices=wp.array(toe_f.astype(np.int32).ravel(), device=wp_dev),
+        )
+        mtp = _ToeSurface()
+        mtp.mesh = toe_mesh.id
+        center = (toe_v32.max(axis=0) + toe_v32.min(axis=0)) * 0.5
+        mtp.center = wp.vec3(*center)
+        mtp.radius = float(np.linalg.norm(toe_v32 - center, axis=1).max() + 0.001)
+        mtp.pivot = wp.vec3(*pivot)
+        mtp.axis = wp.vec3(*axis)
+        mtp.qadr = int(model.jnt_qposadr[toe_joint])
+        mtp.vadr = int(model.jnt_dofadr[toe_joint])
+        mtp.q0 = float(model.qpos0[mtp.qadr])
+        mtp.cutoff = PLANTAR_RAY_MAX_GAP_M
+        mtp.free = TOP_FREE
+        mtp.pressed = TOP_PRESSED
+        toe_rest_deg = float(mount.get(f"{prefix}_toe_rest_deg", 0.0))
+        k_human, k_shoe = resolve_mtp_stiffness(
+            human_stiffness=float(mount.get("human_mtp_stiffness_nm_rad", 15.0)),
+            shoe_bending_stiffness=mount.get(f"{prefix}_shoe_bending_stiffness_nm_rad"),
+            legacy_total_stiffness=mount.get(f"{prefix}_mtp_stiffness_nm_rad"),
+            default_joint_stiffness=float(model.jnt_stiffness[toe_joint]),
+        )
+        mtp.spring = k_shoe
+        mtp.springref = float(np.deg2rad(toe_rest_deg))
+        mtp.human_spring = k_human
+        mtp.human_springref = 0.0
+        mtp.min_angle, mtp.max_angle = (float(x) - mtp.q0 for x in model.jnt_range[toe_joint])
+        mtp.dt = dt_phys
+        mtp.damping = float(model.dof_damping[mtp.vadr])
+
+        distal = (anchors - pivot) @ normal_vec > 0.0
+        d_line = np.abs((anchors - pivot) @ normal_vec)
+        near = d_line < 0.015
+        if int(near.sum()) < 4:
+            near = np.argsort(d_line)[: min(8, len(anchors))]
+        h_sole = float(np.median((pivot - anchors[near]) @ up))
+        sole_pivot = pivot - max(h_sole - 0.005, 0.0) * up
+        bed = ColumnBed(
+            anchors, geometry.rest_length_m, geometry.area_m2, geometry.neighbors, geometry.spacing_m,
+            connection, shoe.material, fcfg, np.array([0], dtype=np.int32),
+            wp.array(c_tot.astype(np.float32)[None, :], dtype=wp.vec3, device=wp_dev),
+            device=wp_dev, plantar_surface=(heel_v, heel_f), plantar_axis_local=plantar_axis,
+            per_world_plantar=True, ground_force_limit_n=ground_force_limit,
+            toe_pivot_local=tuple(sole_pivot), toe_axis_local=tuple(axis), toe_distal_mask=distal,
+        )
+        bed.set_timesteps(dt_phys)
+        n_cols = bed.column_count
+        heel_conn = wp.clone(bed.bed.connection[:n_cols])
+        heel_gap = wp.clone(bed.bed.top_gap[:n_cols])
+        q_rest = wp.full((1, 1), mtp.q0 + mtp.springref, dtype=float, device=wp_dev)
+        env0 = wp.zeros(1, dtype=wp.int32, device=wp_dev)
+        rest_surf = _ToeSurface()
+        for attr in (
+            "mesh", "center", "radius", "pivot", "axis", "vadr", "q0", "cutoff", "free", "pressed",
+            "spring", "springref", "human_spring", "human_springref", "damping", "min_angle", "max_angle", "dt",
+        ):
+            setattr(rest_surf, attr, getattr(mtp, attr))
+        rest_surf.qadr = 0
+        rest_surf.inertia_over_dt = 0.0
+        rest_surf.max_rate = 1e6
+        rest_conn = wp.empty(n_cols, dtype=int, device=wp_dev)
+        rest_gap = wp.empty(n_cols, dtype=float, device=wp_dev)
+        rest_on_toe = wp.empty(n_cols, dtype=wp.bool, device=wp_dev)
+        wp.launch(
+            _moving_plantar_rays, (1, n_cols),
+            inputs=[env0, rest_surf, q_rest, wp.vec3(*up), n_cols, bed.bed.anchor_local, bed.bed.rest_len,
+                    heel_conn, heel_gap],
+            outputs=[rest_conn, rest_gap, rest_on_toe], device=wp_dev,
+        )
+        rest_conn_np = rest_conn.numpy()
+        rest_gap_np = rest_gap.numpy()
+        bed.bed.connection.assign(rest_conn_np)
+        bed.bed.top_gap.assign(rest_gap_np)
+        carrier = SimpleNamespace(
+            body_q=wp.zeros(1, dtype=wp.transform, device=wp_dev),
+            body_qd=wp.zeros(1, dtype=wp.spatial_vector, device=wp_dev),
+            body_f=wp.zeros(1, dtype=wp.spatial_vector, device=wp_dev),
+        )
+        beds.append({
+            "side": side, "prefix": prefix, "body_id": body_id, "bed": bed, "carrier": carrier,
+            "toe_mesh": toe_mesh, "toe_qadr": mtp.qadr, "toe_vadr": mtp.vadr,
+            "toe_q_ref": mtp.q0 + mtp.springref, "c_tot": c_tot.astype(np.float64),
+            "rest_conn": rest_conn_np, "rest_gap": rest_gap_np,
+        })
+
+    def _slerp(q0: np.ndarray, q1: np.ndarray, alpha: float) -> np.ndarray:
+        q0 = q0 / max(np.linalg.norm(q0), 1e-12)
+        q1 = q1 / max(np.linalg.norm(q1), 1e-12)
+        dot = float(np.dot(q0, q1))
+        if dot < 0.0:
+            q1 = -q1
+            dot = -dot
+        if dot > 0.99995:
+            out = q0 + alpha * (q1 - q0)
+            return out / max(np.linalg.norm(out), 1e-12)
+        theta = math.acos(min(max(dot, -1.0), 1.0))
+        out = (math.sin((1.0 - alpha) * theta) * q0 + math.sin(alpha * theta) * q1) / math.sin(theta)
+        return out / max(np.linalg.norm(out), 1e-12)
+
+    def _precompute_clip_2khz(clip_path: Path) -> dict:
+        with np.load(clip_path, allow_pickle=False) as d:
+            fps_raw = float(d["fps"])
+            stride = max(1, int(round(fps_raw / 100.0)))
+            fps_ctrl = fps_raw / stride
+            max_t = int(round(window_s * fps_ctrl))
+            rp_all = d["root_pos"][::stride]
+            start_i = min(int(round(1.0 * fps_ctrl)), max(len(rp_all) - max_t, 0))
+            end_i = min(start_i + max_t, len(rp_all))
+            rp = rp_all[start_i:end_i]
+            rq = d["root_quat"][::stride][start_i:end_i]
+            jp_raw = d["joint_pos"][::stride][start_i:end_i]
+            jnames = [str(x) for x in d["joint_names"]]
+            fz = d["grf_z_n"][::stride][start_i:end_i].astype(np.float64)
+            fzv = d["grf_z_valid"][::stride][start_i:end_i].astype(bool)
+        jp = np.zeros((len(rp), len(info.indep_names)), dtype=np.float64)
+        name_to_col = {n: idx for idx, n in enumerate(info.indep_names)}
+        for src_i, jn in enumerate(jnames):
+            if jn in name_to_col:
+                jp[:, name_to_col[jn]] = jp_raw[:, src_i]
+        full_jp = info.full_joint_pos(jp)[0]
+        T = len(rp)
+        qpos_seq = np.empty((T, model.nq), dtype=np.float64)
+        q0_root = model.qpos0[3:7].copy()
+        q_buf = np.empty(4, dtype=np.float64)
+        for i in range(T):
+            qpos_seq[i, :3] = rp[i]
+            mujoco.mju_mulQuat(q_buf, rq[i], q0_root)
+            qpos_seq[i, 3:7] = q_buf
+            qpos_seq[i, 7:] = full_jp[i]
+
+        n_sub = max(1, int(round((1.0 / fps_ctrl) / dt_phys)))
+        n_tot = T * n_sub
+        dt_ctrl = 1.0 / fps_ctrl
+        data = mujoco.MjData(model)
+        root_bid = model.body("pelvis").id
+        all_pose = np.empty((2, n_tot, 7), dtype=np.float32)
+        all_twist = np.empty((2, n_tot, 6), dtype=np.float32)
+        all_tq = np.empty((2, n_tot), dtype=np.float32)
+        all_tqd = np.empty((2, n_tot), dtype=np.float32)
+        q_sub = np.empty(model.nq, dtype=np.float64)
+        qd_step = np.empty(model.nv, dtype=np.float64)
+        for t in range(T):
+            q0 = qpos_seq[t]
+            q1 = qpos_seq[t + 1] if t + 1 < T else qpos_seq[t]
+            mujoco.mj_differentiatePos(model, qd_step, dt_ctrl, q0, q1)
+            if t == T - 1 and T > 1:
+                mujoco.mj_differentiatePos(model, qd_step, dt_ctrl, qpos_seq[t - 1], qpos_seq[t])
+            base_k = t * n_sub
+            for sub in range(n_sub):
+                k = base_k + sub
+                alpha = sub / float(n_sub)
+                q_sub[:3] = (1.0 - alpha) * q0[:3] + alpha * q1[:3]
+                q_sub[3:7] = _slerp(q0[3:7], q1[3:7], alpha)
+                q_sub[7:] = (1.0 - alpha) * q0[7:] + alpha * q1[7:]
+                data.qpos[:] = q_sub
+                data.qvel[:] = qd_step
+                mujoco.mj_kinematics(model, data)
+                mujoco.mj_comPos(model, data)
+                mujoco.mj_comVel(model, data)
+                sub_com = data.subtree_com[root_bid]
+                for s_i, b in enumerate(beds):
+                    bid = b["body_id"]
+                    pos = data.xpos[bid]
+                    qwxyz = data.xquat[bid]
+                    xip = pos + data.xmat[bid].reshape(3, 3) @ b["c_tot"]
+                    omega = data.cvel[bid, :3]
+                    lin_com = data.cvel[bid, 3:] + np.cross(omega, xip - sub_com)
+                    all_pose[s_i, k, :3] = pos
+                    all_pose[s_i, k, 3:6] = qwxyz[1:4]
+                    all_pose[s_i, k, 6] = qwxyz[0]
+                    all_twist[s_i, k, :3] = lin_com
+                    all_twist[s_i, k, 3:6] = omega
+                    all_tq[s_i, k] = q_sub[b["toe_qadr"]] - b["toe_q_ref"]
+                    all_tqd[s_i, k] = qd_step[b["toe_vadr"]]
+        return {
+            "T": T, "n_sub": n_sub, "fps": fps_ctrl, "ref_fz": fz, "ref_fzv": fzv,
+            "q_wp": [wp.array(all_pose[i], dtype=wp.transform, device=wp_dev) for i in range(2)],
+            "qd_wp": [wp.array(all_twist[i], dtype=wp.spatial_vector, device=wp_dev) for i in range(2)],
+            "tdq_wp": [wp.array(all_tq[i], dtype=wp.float32, device=wp_dev) for i in range(2)],
+            "tqd_wp": [wp.array(all_tqd[i], dtype=wp.float32, device=wp_dev) for i in range(2)],
+        }
+
+    def _replay_fz(clip_kin: dict, dz_m: float) -> tuple[np.ndarray, list[int], list[int]]:
+        T, n_sub = clip_kin["T"], clip_kin["n_sub"]
+        n_tot = T * n_sub
+        sim_fz = np.empty((T, 2), dtype=np.float64)
+        inv_counts, lim_counts = [0, 0], [0, 0]
+        reset_true = wp.array([True], dtype=wp.bool, device=wp_dev)
+        for s_i, b in enumerate(beds):
+            bed, carrier = b["bed"], b["carrier"]
+            bed.reset(reset_true)
+            out_fn = wp.empty(n_tot, dtype=wp.float32, device=wp_dev)
+            q_wp, qd_wp = clip_kin["q_wp"][s_i], clip_kin["qd_wp"][s_i]
+            tdq_wp, tqd_wp = clip_kin["tdq_wp"][s_i], clip_kin["tqd_wp"][s_i]
+            for k in range(n_tot):
+                wp.launch(
+                    _load_step_dyn, 1,
+                    inputs=[k, float(dz_m), q_wp, qd_wp, tdq_wp, tqd_wp,
+                            carrier.body_q, carrier.body_qd, bed.bed.toe_dq, bed.bed.toe_qd],
+                    device=wp_dev,
+                )
+                bed.apply(carrier)
+                wp.launch(_store_fz_dyn, 1, inputs=[k, bed.bed.normal_force, out_fn], device=wp_dev)
+            inv_counts[s_i] = int(bed.bed.force_invalid.numpy().sum())
+            lim_counts[s_i] = int(bed.bed.force_limited.numpy().sum())
+            sim_fz[:, s_i] = out_fn.numpy().reshape(T, n_sub).mean(axis=1)
+        return sim_fz, inv_counts, lim_counts
+
+    trial_groups: dict[str, list[Path]] = {}
+    for cp in all_clips:
+        trial_groups.setdefault(cp.stem, []).append(cp)
+
+    train_set = {p.resolve() for p in train_clips}
+    trial_shifts: dict[str, float] = {}
+    used_fit_clips: list[Path] = []
+    all_before: dict[str, list[np.ndarray]] = {"right": [], "left": []}
+    all_after: dict[str, list[np.ndarray]] = {"right": [], "left": []}
+    all_ref: dict[str, list[np.ndarray]] = {"right": [], "left": []}
+    all_timing: dict[str, list[tuple[float, float, float, float]]] = {"right": [], "left": []}
+    all_flags: dict[str, list[tuple[int, int]]] = {"right": [], "left": []}
+
+    for trial_name, trial_all in sorted(trial_groups.items()):
+        trial_train = [p for p in trial_all if p.resolve() in train_set] or trial_all
+        fit_clips = _select_calibration_clips(trial_train, max_clips=max(1, max_fit_clips // max(len(trial_groups), 1)))
+        used_fit_clips.extend(fit_clips)
+        for cp in fit_clips:
+            _apply_clip_root_z_shift(cp, 0.0)
+        clip_kins = [_precompute_clip_2khz(cp) for cp in fit_clips]
+
+        def _obj_dyn(dz_m: float) -> float:
+            sq_errs = []
+            td_abs, to_abs = [], []
+            for ck in clip_kins:
+                sim_fz, _, _ = _replay_fz(ck, dz_m)
+                w0 = int(round(0.5 * ck["fps"]))
+                for s_i in range(2):
+                    sf = sim_fz[w0:, s_i]
+                    rf = ck["ref_fz"][w0:, s_i]
+                    valid = ck["ref_fzv"][w0:, s_i] & ((rf > 50.0) | (sf > 50.0))
+                    if valid.sum() >= 5:
+                        sq_errs.append((sf[valid] - rf[valid]) ** 2)
+                    td_e, to_e, _, _, n_st = _detect_100n_timing_errors(sim_fz[:, s_i], ck["ref_fz"][:, s_i], ck["fps"])
+                    if n_st > 0:
+                        td_abs.append(abs(td_e))
+                        to_abs.append(abs(to_e))
+            if not sq_errs:
+                return 1e6
+            rmse = float(np.sqrt(np.mean(np.concatenate(sq_errs))))
+            t_pen = (
+                timing_weight_n_per_ms * (float(np.mean(td_abs)) + 0.5 * float(np.mean(to_abs)))
+                if td_abs
+                else 0.0
+            )
+            return rmse + t_pen
+
+        res_z = minimize_scalar(_obj_dyn, bounds=(-0.020, 0.010), method="bounded", options={"xatol": 5e-5})
+        dz_trial = float(res_z.x)
+        trial_shifts[trial_name] = round(dz_trial, 6)
+        for cp in trial_all:
+            _apply_clip_root_z_shift(cp, dz_trial)
+
+        for ck in clip_kins:
+            fz_b, _, _ = _replay_fz(ck, 0.0)
+            fz_a, inv_c, lim_c = _replay_fz(ck, dz_trial)
+            w0 = int(round(0.5 * ck["fps"]))
+            for s_i, b in enumerate(beds):
+                pref = b["prefix"]
+                rf = ck["ref_fz"][w0:, s_i]
+                valid = ck["ref_fzv"][w0:, s_i] & ((rf > 50.0) | (fz_a[w0:, s_i] > 50.0))
+                if valid.sum() >= 5:
+                    all_before[pref].append(fz_b[w0:, s_i][valid])
+                    all_after[pref].append(fz_a[w0:, s_i][valid])
+                    all_ref[pref].append(rf[valid])
+                td_e, to_e, ct_s, ct_m, n_st = _detect_100n_timing_errors(fz_a[:, s_i], ck["ref_fz"][:, s_i], ck["fps"])
+                if n_st > 0:
+                    all_timing[pref].append((td_e, to_e, ct_s, ct_m))
+                all_flags[pref].append((inv_c[s_i], lim_c[s_i]))
+
+    root_z_shift_m = float(np.mean(list(trial_shifts.values()))) if trial_shifts else 0.0
+    metrics = {}
+    for b in beds:
+        pref = b["prefix"]
+        if not all_ref[pref]:
+            continue
+        fz_before = np.concatenate(all_before[pref])
+        fz_after = np.concatenate(all_after[pref])
+        fz_ref = np.concatenate(all_ref[pref])
+        pressed = b["rest_conn"] == int(TOP_PRESSED)
+        gap_mm = (b["rest_gap"][pressed] if np.any(pressed) else b["rest_gap"]) * 1e3
+        t_rows = all_timing[pref]
+        metrics[pref] = {
+            "fz_rmse_before_n": round(float(np.sqrt(np.mean((fz_before - fz_ref) ** 2))), 2),
+            "fz_rmse_after_n": round(float(np.sqrt(np.mean((fz_after - fz_ref) ** 2))), 2),
+            "td_err_ms": round(float(np.mean([r[0] for r in t_rows])), 2) if t_rows else None,
+            "to_err_ms": round(float(np.mean([r[1] for r in t_rows])), 2) if t_rows else None,
+            "ct_sim_ms": round(float(np.mean([r[2] for r in t_rows])), 2) if t_rows else None,
+            "ct_meas_ms": round(float(np.mean([r[3] for r in t_rows])), 2) if t_rows else None,
+            "offset_m": [0.0, 0.0, 0.0],
+            "pitch_deg": 0.0,
+            "toe_rest_deg": float(mount[f"{pref}_toe_rest_deg"]),
+            "top_pressed_cols": int(pressed.sum()),
+            "min_gap_mm": round(float(gap_mm.min()), 2),
+            "cols_below_neg10mm": int((gap_mm < -10.0).sum()),
+            "force_invalid_count": int(sum(x[0] for x in all_flags[pref])),
+            "force_limited_count": int(sum(x[1] for x in all_flags[pref])),
+            "n_fit_frames": int(len(fz_ref)),
+        }
+
+    elapsed = time.perf_counter() - t0
+    summary = {
+        "attachment_mode": "canonical_zero_warp_dynamic",
+        "subject_scale": scale_dict,
+        "shoe_name": shoe_name,
+        "motion_root_z_shift_m": round(root_z_shift_m, 6),
+        "motion_root_z_shift_by_trial_m": trial_shifts,
+        "fit_clips": [str(p.resolve()) for p in used_fit_clips],
+        "shoe_mount": mount,
+        "prescribed_replay_metrics": metrics,
+        "elapsed_s": round(elapsed, 2),
+    }
+    out_summary.parent.mkdir(parents=True, exist_ok=True)
+    out_summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    r_m = metrics.get("right", {})
+    l_m = metrics.get("left", {})
+    print(
+        f"[CanonicalDynamic {shoe_name}] {elapsed:.2f}s | tfc={tfc} | motion root_z={root_z_shift_m*1e3:+.2f}mm | "
+        f"R: {r_m.get('fz_rmse_before_n')}->{r_m.get('fz_rmse_after_n')} N (TD={r_m.get('td_err_ms'):+.2f}, TO={r_m.get('to_err_ms'):+.2f}ms, pr={r_m.get('top_pressed_cols')}) | "
+        f"L: {l_m.get('fz_rmse_before_n')}->{l_m.get('fz_rmse_after_n')} N (TD={l_m.get('td_err_ms'):+.2f}, TO={l_m.get('to_err_ms'):+.2f}ms, pr={l_m.get('top_pressed_cols')})",
+        flush=True,
+    )
+    return summary
+
+
 def align_canonical_shoe_motion(
     scale_dict: dict,
     canonical_shoe: dict,
@@ -1536,8 +2061,26 @@ def align_canonical_shoe_motion(
     out_summary: Path,
     *,
     max_fit_clips: int = 4,
+    dynamic_column_bed: bool = False,
+    transverse_foam_compliance: bool | None = None,
+    timing_weight_n_per_ms: float = 25.0,
 ) -> dict:
     """Keep the physical shoe mount 100% canonical (zero-warp) and align ONLY a 1-DOF constant motion root_z datum."""
+    mount = _resolve_canonical_mount(canonical_shoe)
+    if transverse_foam_compliance is not None:
+        mount["transverse_foam_compliance"] = bool(transverse_foam_compliance)
+    if dynamic_column_bed:
+        return _dynamic_align_canonical_shoe_motion(
+            scale_dict,
+            mount,
+            shoe_name,
+            train_clips,
+            all_clips,
+            out_summary,
+            max_fit_clips=max_fit_clips,
+            timing_weight_n_per_ms=timing_weight_n_per_ms,
+        )
+
     import mujoco
     from scipy.optimize import minimize_scalar
     from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
@@ -1547,7 +2090,6 @@ def align_canonical_shoe_motion(
     )
 
     t0 = time.perf_counter()
-    mount = _resolve_canonical_mount(canonical_shoe)
     model = mshuman700.compiled_model(locomotion=True, subject_scale=scale_dict)
     neutral = mujoco.MjData(model)
     mujoco.mj_kinematics(model, neutral)

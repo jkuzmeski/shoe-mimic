@@ -1296,6 +1296,59 @@ def test_world_model_shoe_contact_uses_combined_com_and_inertia():
     np.testing.assert_allclose(wm_shoe.dynamics.mass[l_idx].item() ** 2, updates[1][1], atol=1e-5)
 
 
+def test_mount_shoe_points_anatomical_yaw_and_mirror_symmetry():
+    """Verify mount_shoe_points aligns shoe yaw to calcn_skin_1->toes_skin_2 with exact R/L mirror symmetry."""
+    from pathlib import Path
+
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import load_foot_shoe, mounted_anchors
+
+    fr3_r = Path(r"D:\Biomotions\shoemimic\data\canonical_shoes\FR3_right.json")
+    fr3_l = Path(r"D:\Biomotions\shoemimic\data\canonical_shoes\FR3_left.json")
+    if not (fr3_r.is_file() and fr3_l.is_file()):
+        pytest.skip("Canonical FR3 shoe artifacts required")
+
+    m = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True).compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_kinematics(m, d)
+
+    out = {}
+    for side, path, sgn in (("r", fr3_r, +1.0), ("l", fr3_l, -1.0)):
+        shoe = load_foot_shoe(str(path), side)
+        anc_local = mounted_anchors(shoe, side, (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, model=m)
+        foot = m.body(f"calcn_{side}").id
+        heel = m.geom(f"calcn_skin_1_{side}").id
+        toe = m.geom(f"toes_skin_2_{side}").id
+        anc_w = anc_local @ d.xmat[foot].reshape(3, 3).T + d.xpos[foot]
+        bonded = shoe.column_bed.top_bonded
+        fore = anc_w[:, 0] > np.quantile(anc_w[:, 0], 0.67)
+        heel_rel = d.geom_xpos[heel] - d.xpos[foot]
+        toe_rel = d.geom_xpos[toe] - d.xpos[foot]
+        anat_yaw_deg = math.degrees(math.atan2(toe_rel[1] - heel_rel[1], toe_rel[0] - heel_rel[0]))
+        fore_ml_med_mm = float(sgn * (anc_w[fore, 1].mean() - d.xpos[foot, 1]) * 1000.0)
+        toe_ml_med_mm = float(sgn * toe_rel[1] * 1000.0)
+        out[side] = {
+            "anat_yaw_deg": anat_yaw_deg,
+            "fore_ml_med_mm": fore_ml_med_mm,
+            "toe_ml_med_mm": toe_ml_med_mm,
+            "bonded_ml_med_mm": float(sgn * (anc_w[bonded, 1].mean() - d.xpos[foot, 1]) * 1000.0),
+            "bonded_x_mm": float((anc_w[bonded, 0].mean() - d.xpos[foot, 0]) * 1000.0),
+            "bonded_z_mm": float((anc_w[bonded, 2].mean() - d.xpos[foot, 2]) * 1000.0),
+        }
+
+    # Exact R/L mirror symmetry: yaw_r == -yaw_l (~-5.82 deg / +5.82 deg), medial ML and X/Z match closely.
+    np.testing.assert_allclose(out["r"]["anat_yaw_deg"], -out["l"]["anat_yaw_deg"], atol=1e-3)
+    assert out["r"]["anat_yaw_deg"] < -4.0 and out["l"]["anat_yaw_deg"] > 4.0
+    np.testing.assert_allclose(out["r"]["bonded_ml_med_mm"], out["l"]["bonded_ml_med_mm"], atol=0.5)
+    np.testing.assert_allclose(out["r"]["fore_ml_med_mm"], out["l"]["fore_ml_med_mm"], atol=0.5)
+    np.testing.assert_allclose(out["r"]["bonded_x_mm"], out["l"]["bonded_x_mm"], atol=0.5)
+    np.testing.assert_allclose(out["r"]["bonded_z_mm"], out["l"]["bonded_z_mm"], atol=0.5)
+    # Forefoot ML must align within 3 mm of anatomical toes_skin_2 (vs +24 mm medial bias before fix).
+    assert abs(out["r"]["fore_ml_med_mm"] - out["r"]["toe_ml_med_mm"]) < 3.0
+    assert abs(out["l"]["fore_ml_med_mm"] - out["l"]["toe_ml_med_mm"]) < 3.0
+
+
+
 
 
 
