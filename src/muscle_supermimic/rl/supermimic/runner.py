@@ -311,7 +311,11 @@ class SuperMimicRunner:
             if c.wm_shoe_prior:
                 shoe_prior = self.cmd.shoe_contact.shoe_prior_data(include_material=bool(c.wm_shoe_material))
                 if c.wm_contact_drift:
-                    contact_dyn = ShoeImpulseDynamics(self.cmd.info.m, str(dev))
+                    contact_dyn = ShoeImpulseDynamics(
+                        self.cmd.info.m,
+                        str(dev),
+                        body_inertia_updates=self.cmd.shoe_contact._groups[0].body_inertia_updates,
+                    )
         mtp_idx = tuple(self.cmd.info.indep_names.index(n) for n in self.cmd.passive_joints) if self.cmd.passive_joints else ()
         self.wm = WorldModel(self.nq, self.nm, NUM_TOUCH, c.wm_hidden, structured=c.wm_structured, dt=self.uenv.step_dt,
                              substeps=self.uenv.cfg.decimation, shoe_contact=c.wm_shoe_contact,

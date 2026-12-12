@@ -1,5 +1,7 @@
 """BlinkMimic's structured (semi-implicit) world model and the left-right mirror maps of the muscle models."""
 
+import copy
+
 import pytest
 import torch
 
@@ -592,10 +594,192 @@ def test_shoe_prior_hinged_distal_toebox_matches_torch_and_gradients():
 
     if not torch.cuda.is_available():
         return
-    wm_gpu = wm.to("cuda:0")
+    wm_gpu = copy.deepcopy(wm).to("cuda:0")
     ins_gpu = [x.to("cuda:0").clone().requires_grad_(True) for x in (Pf, Rf, Vf, Wf, Ht, qm)]
     out_gpu = wm_gpu._shoe_prior_grid(*ins_gpu[:5], q_mtp=ins_gpu[5], shoe_id=sid.to("cuda:0"))
     g_gpu = torch.autograd.grad((out_gpu * w_loss.to("cuda:0")).sum(), ins_gpu)
     torch.testing.assert_close(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-3)
     for gg, gc in zip(g_gpu, g_cpu, strict=True):
         torch.testing.assert_close(gg.cpu(), gc, atol=1e-3, rtol=1e-3)
+
+
+def test_shoe_prior_tilted_no_inv_cos_matches_live_equilibrium_and_finite_diff_grads():
+    """Verify tilted shoe_prior matches live ColumnBed equilibrium across 0-75 deg (no inv_cos blow-up) and FD grads."""
+    import math
+    from types import SimpleNamespace
+
+    import numpy as np
+    from digital_shoe.column_bed import TOP_BONDED, ColumnBed
+    from digital_shoe.runtime import FoundationConfig, ShoeMaterial
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for ColumnBed / Warp shoe_prior parity test")
+
+    import warp as wp
+
+    rest_len = 0.032
+    area_val = 2.0e-3
+    pen_m = 0.012
+    mat = ShoeMaterial(
+        instantaneous_shear_modulus_pa=2.5e5,
+        hyperfoam_exponent=16.0,
+        equilibrium_fraction=1.0,
+        maxwell_relaxation_time_s=0.01,
+        pasternak_n_per_m=0.0,
+        slider_modulus_pa=0.0,
+        slider_yield_pa=0.0,
+        effective_poisson_ratio=0.0,
+    )
+    fcfg = FoundationConfig(ground_height_m=0.0, mu=0.0, normal_damping=0.0)
+    # Provide a flat plantar triangle at z = rest_len so ColumnBed enables tilted_plantar=True with zero gap.
+    plantar_verts = np.array([[-0.1, -0.1, rest_len], [0.1, -0.1, rest_len], [0.0, 0.1, rest_len]], dtype=np.float32)
+    plantar_faces = np.array([[0, 2, 1]], dtype=np.int32)
+    bed = ColumnBed(
+        np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([rest_len], dtype=np.float32),
+        np.array([area_val], dtype=np.float32),
+        np.array([[-1, -1, -1, -1]], dtype=np.int32),
+        0.01,
+        np.array([TOP_BONDED], dtype=np.int32),
+        mat,
+        fcfg,
+        np.array([0], dtype=np.int32),
+        wp.array(np.zeros((1, 3), dtype=np.float32), dtype=wp.vec3, device="cuda:0"),
+        device="cuda:0",
+        plantar_surface=(plantar_verts, plantar_faces),
+        plantar_axis_local=(0.0, 0.0, 1.0),
+    )
+    assert bed.bed.tilted_plantar == 1
+    bed.set_timesteps(0.0005)
+    p0 = bed.bed.params.numpy()[0]
+    param_keys = ("g_eq", "alpha", "g_eq2", "alpha2", "beta", "one_minus_two_poisson",
+                  "stretch_floor", "onset_stretch", "onset_pressure")
+    params = torch.tensor([float(p0[k]) for k in param_keys], dtype=torch.float32).view(1, 1, 9).expand(1, 2, 9).clone()
+    anc = torch.zeros((1, 2, 1, 3), dtype=torch.float32)
+    rest = torch.full((1, 2, 1), rest_len, dtype=torch.float32)
+    area = torch.full((1, 2, 1), area_val, dtype=torch.float32)
+    fore = torch.ones((1, 2, 1), dtype=torch.float32)
+    com = torch.zeros((1, 2, 3), dtype=torch.float32)
+    gh = torch.zeros((1, 2), dtype=torch.float32)
+    gap0 = torch.zeros((1, 2, 1), dtype=torch.float32)
+    arm_mtp = torch.zeros((1, 2, 1), dtype=torch.float32)
+    p_axis = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32).view(1, 1, 3).expand(1, 2, 3).clone()
+    tilted = torch.ones((1, 2), dtype=torch.float32)
+    wm = WorldModel(
+        2, 1, 4, hidden=(8,), dt=0.01, contact_head=True, contact_hidden=(16,),
+        foot_kin=(None, (0, 1), torch.zeros(1, 2, 2, 4, 3), True),
+        shoe_prior=(anc, rest, area, fore, com, gh, params, gap0, arm_mtp, p_axis, tilted),
+    )
+    wm_gpu = copy.deepcopy(wm).to("cuda:0")
+
+    carrier = SimpleNamespace(
+        body_q=wp.zeros(1, dtype=wp.transform, device="cuda:0"),
+        body_qd=wp.zeros(1, dtype=wp.spatial_vector, device="cuda:0"),
+        body_f=wp.zeros(1, dtype=wp.spatial_vector, device="cuda:0"),
+    )
+    for pitch_deg in (0.0, 20.0, 45.0, 65.0, 75.0):
+        a = math.radians(pitch_deg)
+        ca, sa = math.cos(a), math.sin(a)
+        bed.reset(wp.array([True], dtype=wp.bool, device="cuda:0"))
+        q_xyzw = (0.0, math.sin(0.5 * a), 0.0, math.cos(0.5 * a))
+        carrier.body_q.assign(np.array([[0.0, 0.0, -pen_m, *q_xyzw]], dtype=np.float32))
+        carrier.body_qd.zero_()
+        bed.apply(carrier)
+        fz_live = float(carrier.body_f.numpy()[0, 2])
+
+        Pf = torch.tensor([[[0.0, 0.0, -pen_m], [0.0, 0.0, -pen_m]]], dtype=torch.float32)
+        Rf = torch.tensor([[ca, 0.0, sa], [0.0, 1.0, 0.0], [-sa, 0.0, ca]], dtype=torch.float32).view(1, 1, 3, 3).expand(1, 2, 3, 3).clone()
+        Vf = torch.zeros_like(Pf)
+        Wf = torch.zeros_like(Pf)
+        Ht = torch.eye(3, dtype=torch.float32).unsqueeze(0)
+        fz_cpu = float(wm._shoe_prior_grid(Pf, Rf, Vf, Wf, Ht)[0, 0, 0, 0]) * 1000.0
+        fz_gpu = float(wm_gpu._shoe_prior_grid(Pf.cuda(), Rf.cuda(), Vf.cuda(), Wf.cuda(), Ht.cuda())[0, 0, 0, 0]) * 1000.0
+        np.testing.assert_allclose(fz_cpu, fz_live, rtol=1e-3, atol=0.1, err_msg=f"CPU mismatch at {pitch_deg} deg")
+        np.testing.assert_allclose(fz_gpu, fz_live, rtol=1e-3, atol=0.1, err_msg=f"GPU mismatch at {pitch_deg} deg")
+
+    # Central finite-difference check on _shoe_prior_bwd across both rolloff (65 deg) and plateau (35 deg) angles.
+    torch.manual_seed(7)
+    Pf_fd = torch.tensor([[[0.0, 0.0, -0.011], [0.0, 0.1, -0.013]]], dtype=torch.float32, device="cuda:0")
+    Rf_fd = torch.stack([
+        torch.tensor([[math.cos(math.radians(65.0)), 0.0, math.sin(math.radians(65.0))],
+                      [0.0, 1.0, 0.0],
+                      [-math.sin(math.radians(65.0)), 0.0, math.cos(math.radians(65.0))]]),
+        torch.tensor([[math.cos(math.radians(35.0)), 0.0, math.sin(math.radians(35.0))],
+                      [0.0, 1.0, 0.0],
+                      [-math.sin(math.radians(35.0)), 0.0, math.cos(math.radians(35.0))]]),
+    ]).unsqueeze(0).to("cuda:0")
+    Vf_fd = torch.tensor([[[0.1, -0.05, -0.25], [-0.1, 0.05, -0.15]]], dtype=torch.float32, device="cuda:0")
+    Wf_fd = torch.tensor([[[0.4, -0.8, 0.2], [-0.3, 0.6, -0.1]]], dtype=torch.float32, device="cuda:0")
+    Ht_fd = torch.eye(3, dtype=torch.float32, device="cuda:0").unsqueeze(0)
+    w_loss = torch.randn((2, 1, 2, 7), dtype=torch.float32, device="cuda:0")
+    w_loss[..., 6] = 0.0
+
+    ins = [x.clone().requires_grad_(True) for x in (Pf_fd, Rf_fd, Vf_fd, Wf_fd, Ht_fd)]
+    out = wm_gpu._shoe_prior_grid(*ins)
+    grads = torch.autograd.grad((out * w_loss).sum(), ins)
+    eps = 1e-4
+    for idx, (x0, g_an) in enumerate(zip((Pf_fd, Rf_fd, Vf_fd, Wf_fd, Ht_fd), grads, strict=True)):
+        g_fd = torch.zeros_like(x0)
+        flat0 = x0.reshape(-1)
+        flat_g = g_fd.reshape(-1)
+        for j in range(flat0.numel()):
+            xp = flat0.clone()
+            xm = flat0.clone()
+            xp[j] += eps
+            xm[j] -= eps
+            args_p = [x.clone() for x in (Pf_fd, Rf_fd, Vf_fd, Wf_fd, Ht_fd)]
+            args_m = [x.clone() for x in (Pf_fd, Rf_fd, Vf_fd, Wf_fd, Ht_fd)]
+            args_p[idx] = xp.view_as(x0)
+            args_m[idx] = xm.view_as(x0)
+            lp = (wm_gpu._shoe_prior_grid(*args_p) * w_loss).sum().item()
+            lm = (wm_gpu._shoe_prior_grid(*args_m) * w_loss).sum().item()
+            flat_g[j] = (lp - lm) / (2.0 * eps)
+        torch.testing.assert_close(g_an, g_fd, atol=5e-3, rtol=2e-2)
+
+
+def test_shoe_impulse_dynamics_uses_body_inertia_updates():
+    """Verify ShoeImpulseDynamics incorporates combined foot+shoe mass/COM/inertia without mutating MjModel."""
+    import mujoco
+    import numpy as np
+
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec
+    from muscle_supermimic.tasks.tracking.mdp.kinematics import ShoeImpulseDynamics
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import _combine_body_with_shoe_mass
+
+    m_bare = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True).compile()
+    m_ref = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True).compile()
+    d_bare = mujoco.MjData(m_bare)
+    mujoco.mj_kinematics(m_bare, d_bare)
+
+    anchors = np.array([[0.05, 0.0, -0.04], [0.12, 0.02, -0.04], [-0.03, -0.02, -0.04]], dtype=np.float64)
+    rest = np.full(3, 0.032, dtype=np.float64)
+    updates = []
+    for side, shoe_mass in (("r", 0.204), ("l", 0.173)):
+        bid = m_bare.body(f"calcn_{side}").id
+        up_local = d_bare.xmat[bid].reshape(3, 3)[2, :]
+        m_tot, c_tot, i_tot, q_tot = _combine_body_with_shoe_mass(m_bare, bid, anchors, rest, up_local, shoe_mass)
+        updates.append((bid, m_tot, c_tot, i_tot, q_tot))
+        m_ref.body_mass[bid] = m_tot
+        m_ref.body_ipos[bid] = c_tot
+        m_ref.body_inertia[bid] = i_tot
+        m_ref.body_iquat[bid] = q_tot
+
+    bare_mass_before = m_bare.body_mass.copy()
+    bare_ipos_before = m_bare.body_ipos.copy()
+    dyn_upd = ShoeImpulseDynamics(m_bare, "cpu", dtype=torch.float64, body_inertia_updates=updates)
+    dyn_ref = ShoeImpulseDynamics(m_ref, "cpu", dtype=torch.float64)
+    dyn_bare = ShoeImpulseDynamics(m_bare, "cpu", dtype=torch.float64)
+
+    np.testing.assert_array_equal(m_bare.body_mass, bare_mass_before)
+    np.testing.assert_array_equal(m_bare.body_ipos, bare_ipos_before)
+
+    q = torch.zeros((2, dyn_upd.kin.num_q), dtype=torch.float64)
+    q[1, 0] = 0.25
+    M_upd, JT_upd = dyn_upd.matrices_root(q)
+    M_ref, JT_ref = dyn_ref.matrices_root(q)
+    M_bare, JT_bare = dyn_bare.matrices_root(q)
+    torch.testing.assert_close(M_upd, M_ref, atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(JT_upd, JT_ref, atol=1e-10, rtol=1e-10)
+    assert float((JT_upd - JT_bare).abs().max()) > 5e-3
+    assert float((M_upd - M_bare).abs().max()) > 1e-2
+

@@ -315,7 +315,6 @@ class WorldModel(nn.Module):
         up_alive = (~tilted) | (up_z > 0.10)
         t_up = ((up_z - 0.10) / 0.35).clamp(0.0, 1.0)
         w_up = torch.where(tilted, t_up * t_up * (3.0 - 2.0 * t_up), 1.0)
-        inv_cos = torch.where(tilted, 1.0 / up_z.clamp(min=0.45), 1.0)
         gap_legacy = self.shoe_gap[sid] + arm_mtp * torch.sin(q_mtp)[..., None]
         gap_eff = torch.where(hinged[..., None], self.shoe_gap[sid], gap_legacy)
         in_range = hinged[..., None] | (arm_mtp == 0.0) | (gap_eff <= self._mtp_cutoff)
@@ -323,7 +322,7 @@ class WorldModel(nn.Module):
         g_eq, alpha, g_eq2, alpha2, beta, om2nu, s_floor, onset_s, onset_p = (
             x[None, ..., None] for x in self.shoe_params[sid].unbind(-1)
         )
-        pen = ((self.shoe_ground_h[sid][None, ..., None] - z_all) * inv_cos[None] - gap_eff[None]).clamp(min=0.0)
+        pen = (self.shoe_ground_h[sid][None, ..., None] - z_all - gap_eff[None]).clamp(min=0.0)
         strain = pen / self.shoe_rest[sid][None]
         stretch = (1.0 - strain).clamp(min=s_floor)
         J = stretch**om2nu
@@ -337,7 +336,7 @@ class WorldModel(nn.Module):
         )
         area = self.shoe_area[sid][None]
         active = (pen > 0.0) & up_alive[None] & in_range[None] & (area > 0.0)
-        fn = torch.where(active, p * area * (w_up * inv_cos)[None], 0.0)
+        fn = torch.where(active, p * area * w_up[None], 0.0)
         fz = fn.sum(-1) / 1000.0
         f_fore = (fn * self.shoe_fore[sid][None]).sum(-1) / 1000.0
         f_heel = fz - f_fore

@@ -13,6 +13,8 @@ into their children's fixed offsets.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import mujoco
 import numpy as np
 import torch
@@ -263,11 +265,27 @@ class SkeletonKinematics:
 class ShoeImpulseDynamics:
     """Map world-frame or root-frame calcaneus impulses to root and independent joint velocities."""
 
-    def __init__(self, model: mujoco.MjModel, device: str, dtype: torch.dtype = torch.float32):
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        device: str,
+        dtype: torch.dtype = torch.float32,
+        body_inertia_updates: Sequence[tuple[int, float, np.ndarray, np.ndarray, np.ndarray]] = (),
+    ):
+        body_mass = model.body_mass.copy()
+        body_ipos = model.body_ipos.copy()
+        body_inertia = model.body_inertia.copy()
+        body_iquat = model.body_iquat.copy()
+        for body_id, m_tot, c_tot, i_tot, q_tot in body_inertia_updates:
+            body_mass[body_id] = float(m_tot)
+            body_ipos[body_id] = np.asarray(c_tot, dtype=np.float64)
+            body_inertia[body_id] = np.asarray(i_tot, dtype=np.float64)
+            body_iquat[body_id] = np.asarray(q_tot, dtype=np.float64)
+
         feet = (model.body("calcn_r").id, model.body("calcn_l").id)
         root_id = ModelInfo(model).root_id
-        moving = [i for i in range(1, model.nbody) if (model.body_mass[i] > 0 or i in feet) and model.body_weldid[i] != root_id]
-        welded = [i for i in range(1, model.nbody) if model.body_mass[i] > 0 and model.body_weldid[i] == root_id]
+        moving = [i for i in range(1, model.nbody) if (body_mass[i] > 0 or i in feet) and model.body_weldid[i] != root_id]
+        welded = [i for i in range(1, model.nbody) if body_mass[i] > 0 and model.body_weldid[i] == root_id]
         self.kin = SkeletonKinematics([model.body(i).name for i in moving], device, model, dtype)
         self.feet = [self.kin.body_names.index(model.body(foot).name) - 1 for foot in feet]
         mov_ids = [model.body(n).id for n in self.kin.body_names[1:]]
@@ -276,10 +294,10 @@ class ShoeImpulseDynamics:
         def tensor(values):
             return torch.as_tensor(values, device=device, dtype=dtype)
 
-        self.com = tensor(model.body_ipos[mov_ids])
-        self.inertia_rot = quat_to_mat(tensor(model.body_iquat[mov_ids]))
-        self.mass = tensor(model.body_mass[mov_ids]).sqrt()[:, None]
-        self.inertia = tensor(model.body_inertia[mov_ids]).sqrt()
+        self.com = tensor(body_ipos[mov_ids])
+        self.inertia_rot = quat_to_mat(tensor(body_iquat[mov_ids]))
+        self.mass = tensor(body_mass[mov_ids]).sqrt()[:, None]
+        self.inertia = tensor(body_inertia[mov_ids]).sqrt()
         root_adr = model.jnt_dofadr[model.body_jntadr[root_id]]
         dofs = [*range(root_adr, root_adr + 6), *model.jnt_dofadr[self.kin.info.joint_ids]]
         armature = tensor(model.dof_armature[dofs]).sqrt()
@@ -300,14 +318,14 @@ class ShoeImpulseDynamics:
                 torch.zeros((1, nq), device=device, dtype=dtype),
                 all_bodies=True,
             )
-            com_w = P0[0, idx_w] + mv3(R0[0, idx_w], tensor(model.body_ipos[welded]))
+            com_w = P0[0, idx_w] + mv3(R0[0, idx_w], tensor(body_ipos[welded]))
             eye3 = torch.eye(3, device=device, dtype=dtype)[None].expand(len(welded), 3, 3)
             Jv_w = torch.cat((eye3, skew(com_w)), dim=-2)
             Jw_w = torch.cat((torch.zeros_like(eye3), eye3), dim=-2)
-            irot_w = quat_to_mat(tensor(model.body_iquat[welded]))
+            irot_w = quat_to_mat(tensor(body_iquat[welded]))
             spin_w = mv3(mm3(R0[0, idx_w], irot_w).transpose(-1, -2).unsqueeze(-3), Jw_w)
-            lw = (Jv_w * tensor(model.body_mass[welded]).sqrt()[:, None, None]).permute(1, 0, 2).reshape(6, -1)
-            sw = (spin_w * tensor(model.body_inertia[welded]).sqrt().unsqueeze(-2)).permute(1, 0, 2).reshape(6, -1)
+            lw = (Jv_w * tensor(body_mass[welded]).sqrt()[:, None, None]).permute(1, 0, 2).reshape(6, -1)
+            sw = (spin_w * tensor(body_inertia[welded]).sqrt().unsqueeze(-2)).permute(1, 0, 2).reshape(6, -1)
             M_root = M_root + lw @ lw.T + sw @ sw.T
         self.M_root_const = M_root
 

@@ -103,6 +103,7 @@ class ShoeProfileCfg:
     bristle_shear_fraction: float | None = None
     bristle_damping_time_s: float | None = None
     outsole_shear_stiffness_pa_per_m: float | None = None
+    transverse_foam_compliance: bool | None = None
     right_mass_kg: float | None = None
     left_mass_kg: float | None = None
     right_toe_rest_deg: float | None = None
@@ -177,6 +178,7 @@ class ShoeContactCfg:
     bristle_shear_fraction: float = 1.0
     bristle_damping_time_s: float | None = None
     outsole_shear_stiffness_pa_per_m: float = 0.0
+    transverse_foam_compliance: bool = False
     right_mass_kg: float | None = None
     left_mass_kg: float | None = None
     right_toe_rest_deg: float = 0.0
@@ -212,6 +214,7 @@ class ShoeContactCfg:
                     bristle_shear_fraction=self.bristle_shear_fraction,
                     bristle_damping_time_s=self.bristle_damping_time_s,
                     outsole_shear_stiffness_pa_per_m=self.outsole_shear_stiffness_pa_per_m,
+                    transverse_foam_compliance=self.transverse_foam_compliance,
                     right_mass_kg=self.right_mass_kg,
                     left_mass_kg=self.left_mass_kg,
                     right_toe_rest_deg=self.right_toe_rest_deg,
@@ -238,6 +241,11 @@ class ShoeContactCfg:
                     self.outsole_shear_stiffness_pa_per_m
                     if p.outsole_shear_stiffness_pa_per_m is None
                     else p.outsole_shear_stiffness_pa_per_m
+                ),
+                transverse_foam_compliance=(
+                    self.transverse_foam_compliance
+                    if p.transverse_foam_compliance is None
+                    else bool(p.transverse_foam_compliance)
                 ),
                 right_mass_kg=self.right_mass_kg if p.right_mass_kg is None else p.right_mass_kg,
                 left_mass_kg=self.left_mass_kg if p.left_mass_kg is None else p.left_mass_kg,
@@ -279,7 +287,11 @@ def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
         profiles = []
         for entry in shoe_mount["shoes"]:
             kwargs = {
-                k: (tuple(v) if k.endswith("_offset_m") else v)
+                k: (
+                    tuple(v)
+                    if k.endswith("_offset_m")
+                    else (bool(v) if k == "transverse_foam_compliance" and v is not None else v)
+                )
                 for k, v in entry.items()
                 if k in ShoeProfileCfg.__dataclass_fields__
             }
@@ -297,6 +309,8 @@ def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
         ):
             if key in shoe_mount and shoe_mount[key] is not None:
                 setattr(cfg, key, float(shoe_mount[key]))
+        if shoe_mount.get("transverse_foam_compliance") is not None:
+            cfg.transverse_foam_compliance = bool(shoe_mount["transverse_foam_compliance"])
         return
     for side in ("right", "left"):
         for key in ("artifact", "pitch_deg", "offset_m"):
@@ -319,6 +333,8 @@ def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
     ):
         if key in shoe_mount and shoe_mount[key] is not None:
             setattr(cfg, key, float(shoe_mount[key]))
+    if shoe_mount.get("transverse_foam_compliance") is not None:
+        cfg.transverse_foam_compliance = bool(shoe_mount["transverse_foam_compliance"])
     if shoe_mount.get("measured_bending_stiffness_nm_rad") is not None:
         bend = float(shoe_mount["measured_bending_stiffness_nm_rad"])
         if cfg.right_shoe_bending_stiffness_nm_rad is None:
@@ -872,6 +888,7 @@ class ShoeContact:
                 bristle_shear_fraction=prof.bristle_shear_fraction,
                 bristle_damping_time_s=damping_time_s,
                 outsole_shear_stiffness_pa_per_m=outsole_k,
+                transverse_foam_compliance=bool(prof.transverse_foam_compliance),
             )
             mat_props.append(material_feature_vector(shoe.material, fcfg))
             plantar_kwargs = {}
@@ -928,7 +945,6 @@ class ShoeContact:
                     local_dof = model.jnt_dofadr[toe_joint]
                     inertia = np.empty((model.nv, model.nv))
                     mujoco.mj_fullM(model, neutral, inertia)
-                    moment_arm = np.cross(anchors - pivot, up) @ axis
                     distal = (anchors - pivot) @ normal > 0.0
                     # Hinge the distal outsole/midsole about the sole/plate bending neutral axis
                     # (~5 mm above the outsole directly beneath the MTP joint) rather than ~35-42 mm
@@ -941,6 +957,7 @@ class ShoeContact:
                         near = np.argsort(d_line)[: min(8, len(anchors))]
                     h_sole = float(np.median((pivot - anchors[near]) @ up))
                     sole_pivot = pivot - max(h_sole - 0.005, 0.0) * up
+                    moment_arm = np.cross(anchors - sole_pivot, up) @ axis
                     plantar_kwargs["toe_pivot_local"] = tuple(sole_pivot)
                     plantar_kwargs["toe_axis_local"] = tuple(axis)
                     plantar_kwargs["toe_distal_mask"] = distal
@@ -1390,7 +1407,15 @@ class WorldModelShoeContact:
         self.diff_sweeps = int(diff_sweeps) if diff_sweeps > 0 else None
         self.ckpt_contact = bool(ckpt_contact)
         self.dt = step_dt / self.substeps
-        self.dynamics = ShoeImpulseDynamics(kin.info.m, kin.device) if impulse_substeps else None
+        self.dynamics = (
+            ShoeImpulseDynamics(
+                kin.info.m,
+                kin.device,
+                body_inertia_updates=contact._groups[0].body_inertia_updates,
+            )
+            if impulse_substeps
+            else None
+        )
         self.state_type = differentiable.ContactState
         self.bed_type = differentiable.DifferentiableColumnBed
         self.step_contact = torch_contact.step
@@ -1407,8 +1432,7 @@ class WorldModelShoeContact:
             torch.as_tensor(runtime.anchor_local, dtype=torch.float32, device=device) for runtime in self.live
         )
         self.ground_h = tuple(float(runtime.config.ground_height_m) for runtime in self.live)
-        model = contact.sim.mj_model
-        self.com = tuple(model.body_ipos[body].astype(np.float32) for body, _, _, _ in contact.feet)
+        self.com = tuple(np.asarray(c, dtype=np.float32) for c in contact._com)
         self.com_t = torch.as_tensor(np.stack(self.com), device=device)
         self.counts = tuple(runtime.column_count for runtime in self.live)
         self.state_dim = 8 * sum(self.counts)
@@ -1650,7 +1674,6 @@ def _shoe_prior_fwd_chunk(
     gh = ground_h[s, f]
 
     w_up = float(1.0)
-    inv_cos = float(1.0)
     if tilted[s, f] != 0.0:
         up_z = (rf * p_axis[s, f])[2]
         if up_z <= _PRIOR_MIN_UP_Z:
@@ -1660,8 +1683,6 @@ def _shoe_prior_fwd_chunk(
             return
         t_up = wp.clamp((up_z - _PRIOR_MIN_UP_Z) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z), 0.0, 1.0)
         w_up = t_up * t_up * (3.0 - 2.0 * t_up)
-        inv_cos = 1.0 / wp.max(up_z, _PRIOR_FULL_UP_Z)
-    scale = w_up * inv_cos
     qm = q_mtp[bi, f]
     sin_qm = wp.sin(qm)
     piv = toe_pivot[s, f]
@@ -1716,7 +1737,7 @@ def _shoe_prior_fwd_chunk(
         if inst != 0:
             vz = vf_z + wf[0] * off_w[1] - wf[1] * off_w[0]
             zc = zc + t_off * vz
-        pen = (gh - zc) * inv_cos - gap_c
+        pen = gh - zc - gap_c
         if pen > 0.0:
             strain = pen / rest[s, f, c_cur]
             if strain > ms_val:
@@ -1733,7 +1754,7 @@ def _shoe_prior_fwd_chunk(
                     p = p + solid_pa * (strain - (1.0 - s_floor))
             elif (1.0 - strain) < onset_s:
                 p = onset_p + solid_pa * (strain - (1.0 - onset_s))
-            fn = p * ar * scale
+            fn = p * ar * w_up
             fz_sum = fz_sum + fn
             ff_sum = ff_sum + fn * fore[s, f, c_cur]
             arm = ht * (off_w - com_w)
@@ -1857,8 +1878,6 @@ def _shoe_prior_bwd(
     is_tilted = tilted[s, f] != 0.0
     w_up = float(1.0)
     dw_dupz = float(0.0)
-    inv_cos = float(1.0)
-    dinvcos_dupz = float(0.0)
     axis_f = p_axis[s, f]
     if is_tilted:
         up_z = (rf * axis_f)[2]
@@ -1868,11 +1887,6 @@ def _shoe_prior_bwd(
         w_up = t_up * t_up * (3.0 - 2.0 * t_up)
         if up_z > _PRIOR_MIN_UP_Z and up_z < _PRIOR_FULL_UP_Z:
             dw_dupz = 6.0 * t_up * (1.0 - t_up) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z)
-        cos_eff = wp.max(up_z, _PRIOR_FULL_UP_Z)
-        inv_cos = 1.0 / cos_eff
-        if up_z > _PRIOR_FULL_UP_Z:
-            dinvcos_dupz = -inv_cos * inv_cos
-    scale = w_up * inv_cos
     qm = q_mtp[bi, f]
     sin_qm = wp.sin(qm)
     cos_qm = wp.cos(qm)
@@ -1911,7 +1925,6 @@ def _shoe_prior_bwd(
     acc_wfy = float(0.0)
     acc_qm = float(0.0)
     acc_wup = float(0.0)
-    acc_invcos = float(0.0)
     acc_comw = wp.vec3(0.0, 0.0, 0.0)
     acc_rf = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     acc_ht = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1943,7 +1956,7 @@ def _shoe_prior_bwd(
         if inst != 0:
             vz = vf_z + wf[0] * off_w[1] - wf[1] * off_w[0]
             zc = zc + t_off * vz
-        pen = (gh - zc) * inv_cos - gap_c
+        pen = gh - zc - gap_c
         if pen > 0.0:
             hit = 1
             rc = rest[s, f, c_cur]
@@ -1965,14 +1978,14 @@ def _shoe_prior_bwd(
                 dp_dstrain = solid_pa
 
             fn_base = p * ar
-            fn = fn_base * scale
+            fn = fn_base * w_up
             d_rel = off_w - com_w
             arm = ht * d_rel
             g_fn = g_fz + g_ff * fore[s, f, c_cur] + g_mx * arm[1] - g_my * arm[0]
-            g_pen = g_fn * scale * (ar * dp_dstrain / rc)
+            g_pen = g_fn * w_up * (ar * dp_dstrain / rc)
             if c_cur == ms_col and strain < 1.5:
                 g_pen = g_pen + g_ms / rc
-            gz = -g_pen * inv_cos
+            gz = -g_pen
 
             acc_pfz = acc_pfz + gz
             if inst != 0:
@@ -1982,8 +1995,7 @@ def _shoe_prior_bwd(
             if arm_m != 0.0 and not hinged:
                 acc_qm = acc_qm - g_pen * (arm_m * cos_qm)
             if is_tilted:
-                acc_wup = acc_wup + g_fn * fn_base * inv_cos + g_af * ar
-                acc_invcos = acc_invcos + g_pen * (gh - zc) + g_fn * fn_base * w_up
+                acc_wup = acc_wup + g_fn * fn_base + g_af * ar
 
             g_arm = wp.vec3(-g_my * fn, g_mx * fn, 0.0)
             g_drel = ht_t * g_arm
@@ -1999,7 +2011,7 @@ def _shoe_prior_bwd(
         return
     acc_rf = acc_rf + wp.outer(acc_comw, com_f)
     if is_tilted:
-        g_upz = acc_wup * dw_dupz + acc_invcos * dinvcos_dupz
+        g_upz = acc_wup * dw_dupz
         acc_rf = acc_rf + wp.outer(wp.vec3(0.0, 0.0, g_upz), axis_f)
     wp.atomic_add(g_Pf, bi, f, wp.vec3(0.0, 0.0, acc_pfz))
     if inst != 0:
