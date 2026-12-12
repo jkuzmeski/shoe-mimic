@@ -270,8 +270,8 @@ class SuperMimicRunner:
             self.imag_step = c(self._imag_step)
         self.wm_err, self.reward_term, self.critic_input = c(self._wm_err), c(self._reward_term), c(self._critic_input)
 
-    NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "wm_structured",
-                  "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_shoe_material",
+    NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "critic_shoe_info",
+                  "wm_structured", "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_shoe_material",
                   "wm_contact_residual", "wm_contact_drift", "impedance_action", "impedance_tau_act",
                   "impedance_zeta", "impedance_omega_n", "impedance_tau_cap_frac", "impedance_act_aware",
                   "impedance_metabolic_reg", "impedance_metabolic_reg_clip", "impedance_pgd_iters",
@@ -328,7 +328,19 @@ class SuperMimicRunner:
         # so that the world-model updates can run concurrently with the policy update
         self.wm_imag = copy.deepcopy(self.wm).requires_grad_(False) if c.overlap_wm else self.wm
         self._wm_sync = None
-        self.critic = Critic(self.obs_policy.dim + self.obs_goal.dim + self.heads.critic_extras_dim(), c.critic_hidden).to(dev)
+        sc = getattr(self.cmd, "shoe_contact", None)
+        self._critic_shoe_feats = (
+            sc.critic_shoe_features.to(dev) if (c.critic_shoe_info and sc is not None) else None
+        )
+        self._critic_use_imp = bool(c.critic_shoe_info and self.imp_state_dim > 0)
+        critic_extra_dim = (
+            (int(self._critic_shoe_feats.shape[-1]) if self._critic_shoe_feats is not None else 0)
+            + (self.imp_state_dim if self._critic_use_imp else 0)
+        )
+        self.critic = Critic(
+            self.obs_policy.dim + self.obs_goal.dim + self.heads.critic_extras_dim() + critic_extra_dim,
+            c.critic_hidden,
+        ).to(dev)
         self.critic_targ = self.critic
         if c.critic_target_alpha > 0:
             self.critic_targ = copy.deepcopy(self.critic).requires_grad_(False)
@@ -466,6 +478,18 @@ class SuperMimicRunner:
             loss = loss + self.cfg.contact_loss_weight * (e_contact * mask).sum() / s1.shape[0]
         return loss, e[:, -1], (e_touch * mask).sum() / mask.sum().clamp(min=1)
 
+    def _critic_extra_feats(self, f: torch.Tensor, imp_state: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]:
+        feats = []
+        if self._critic_shoe_feats is not None:
+            feats.append(self._critic_shoe_feats[self._shoe_id(f)])
+        if self._critic_use_imp:
+            feats.append(
+                imp_state
+                if imp_state is not None
+                else torch.zeros((f.shape[0], self.imp_state_dim), dtype=torch.float32, device=f.device)
+            )
+        return tuple(feats)
+
     def _imag_step(self, S, hist, f, a_last, imp_state=None):
         """One imagined step from S. Also returns the critic input of S (detached), for the critic's targets: it is
         made of the observation the policy reads here (the observation has no history), so every imagined state's
@@ -473,7 +497,7 @@ class SuperMimicRunner:
         ctx = StepCtx(S, f, a_last)
         obs, goal = self.obs_policy.assemble(hist, ctx), self.obs_goal.assemble(None, ctx)
         a, next_imp = self.map_action(self.pi, obs, goal, S, f, imp_state=imp_state, return_imp_state=True)
-        x = torch.cat((obs, goal, self.heads.critic_extras(ctx)), -1).detach()
+        x = torch.cat((obs, goal, self.heads.critic_extras(ctx), *self._critic_extra_feats(f, imp_state)), -1).detach()
         act1, _ = self.muscle.step(S[6], a)
         grf_xyz = None
         if self.wm_imag.contact_head:
@@ -506,10 +530,18 @@ class SuperMimicRunner:
             alive = alive * (1 - fn(self.heads, ctx, **p))
         return r, 1 - alive
 
-    def _critic_input(self, S, f, a):
-        """The critic's input: the decoder observation, the goal and privileged reference errors."""
+    def _critic_input(self, S, f, a, imp_state=None):
+        """The critic's input: decoder observation, goal, privileged reference errors, and optional shoe/impedance state."""
         ctx = StepCtx(S, f, a)
-        return torch.cat((self.obs_policy.assemble(None, ctx), self.obs_goal.assemble(None, ctx), self.heads.critic_extras(ctx)), -1)
+        return torch.cat(
+            (
+                self.obs_policy.assemble(None, ctx),
+                self.obs_goal.assemble(None, ctx),
+                self.heads.critic_extras(ctx),
+                *self._critic_extra_feats(f, imp_state),
+            ),
+            -1,
+        )
 
     def value(self, x):
         """Bootstrap value: the target critic, optionally clamped to the attainable maximum."""
@@ -691,7 +723,7 @@ class SuperMimicRunner:
         r_sum = (c_t * r).detach().sum(0)
         rews, dones = r.detach(), d.detach()
         if c.use_critic:
-            x_last = self.critic_input(S, f, a_last)
+            x_last = self.critic_input(S, f, a_last, imp_state)
             X[HZ] = x_last.detach()
             J = J + (c.gamma**HZ) * surv * self.value(x_last)
         loss = -J.mean()
@@ -1154,6 +1186,7 @@ class SuperMimicRunner:
         saved.setdefault("wm_shoe_prior", False)
         saved.setdefault("wm_contact_residual", False)
         saved.setdefault("wm_contact_drift", False)
+        saved.setdefault("critic_shoe_info", False)
         if any(saved[k] != getattr(self.cfg, k) for k in saved):  # e.g. play/eval with the registered default cfg
             for k, v in saved.items():
                 setattr(self.cfg, k, v)

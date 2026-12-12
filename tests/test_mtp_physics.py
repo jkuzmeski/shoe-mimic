@@ -1350,6 +1350,185 @@ def test_mount_shoe_points_anatomical_yaw_and_mirror_symmetry():
     assert abs(out["l"]["fore_ml_med_mm"] - out["l"]["toe_ml_med_mm"]) < 3.0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Digital Shoe critic shoe-info test")
+def test_critic_shoe_info_distinct_mirror_compat_and_grad(tmp_path):
+    """Verify critic shoe features distinguish shoes, respect R/L mirror symmetry, keep legacy ckpt compat, and flow grads."""
+    from dataclasses import asdict
+    import json
+
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.rl import RslRlVecEnvWrapper
+
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec
+    from muscle_supermimic.rl.supermimic.config import SuperMimicRunnerCfg
+    from muscle_supermimic.rl.supermimic.runner import SuperMimicRunner
+    from muscle_supermimic.tasks.tracking.config.mshuman700.env_cfgs import mshuman700_flat_tracking_env_cfg
+    from muscle_supermimic.tasks.tracking.mdp.heads import StepCtx
+    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import (
+        CRITIC_SHOE_DIM,
+        CRITIC_SHOE_FOOT_DIM,
+        ShoeProfileCfg,
+        mirror_critic_shoe_features,
+    )
+    from test_passive_mtp_reset import _make_pose_frames, _write_synthetic_plantar_mesh, _write_synthetic_shoe
+
+    model = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True).compile()
+    shoe_a_r = _write_synthetic_shoe(tmp_path / "shoeA_r.json", "r")
+    shoe_a_l = _write_synthetic_shoe(tmp_path / "shoeA_l.json", "l")
+    shoe_b_r = _write_synthetic_shoe(tmp_path / "shoeB_r.json", "r", rest_length_m=0.040)
+    shoe_b_l = _write_synthetic_shoe(tmp_path / "shoeB_l.json", "l", rest_length_m=0.040)
+    # Differentiate ShoeB material modulus symmetrically on R and L.
+    for p in (shoe_b_r, shoe_b_l):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["constitutive_model"]["parameters"]["instantaneous_shear_modulus_pa"] = 4.2e5
+        p.write_text(json.dumps(data), encoding="utf-8")
+    mesh_r = _write_synthetic_plantar_mesh(tmp_path / "plantar_r.npz", shoe_a_r, "r", model)
+    mesh_l = _write_synthetic_plantar_mesh(tmp_path / "plantar_l.npz", shoe_a_l, "l", model)
+
+    root_pos, root_quat, joint_pos, joint_names = _make_pose_frames(model, shoe_a_r)
+    # Build clean 12-frame valid clips (repeating the safe level frame 0) so collect + policy_update stay valid.
+    rp12 = np.repeat(root_pos[:1], 12, axis=0)
+    rq12 = np.repeat(root_quat[:1], 12, axis=0)
+    jp12 = np.repeat(joint_pos[:1], 12, axis=0)
+    clip_a = tmp_path / "shoeA_run.npz"
+    clip_b = tmp_path / "shoeB_run.npz"
+    for p in (clip_a, clip_b):
+        np.savez(p, fps=np.array(100.0), root_pos=rp12, root_quat=rq12, joint_pos=jp12, joint_names=joint_names)
+    clip_list = tmp_path / "clips.txt"
+    clip_list.write_text(f"{clip_a}\n{clip_b}\n", encoding="utf-8")
+
+    cfg = mshuman700_flat_tracking_env_cfg(locomotion=True, digital_shoes=True, passive_mtp=True, muscle_obs=False)
+    cfg.scene.num_envs = 2
+    cfg.auto_reset = False
+    cmd_cfg = cfg.commands["motion"]
+    cmd_cfg.motion_file = str(clip_list)
+    cmd_cfg.sampling_mode = "start"
+    cmd_cfg.compile = False
+    cmd_cfg.shoes.shoes = (
+        ShoeProfileCfg(
+            name="shoeA", right_artifact=str(shoe_a_r), left_artifact=str(shoe_a_l),
+            right_plantar_mesh=str(mesh_r), left_plantar_mesh=str(mesh_l),
+            right_mass_kg=0.22, left_mass_kg=0.22,
+            right_toe_rest_deg=-14.0, left_toe_rest_deg=-14.0,
+            right_offset_m=(0.0, 0.0, 0.0), left_offset_m=(0.0, 0.0, 0.0),
+        ),
+        ShoeProfileCfg(
+            name="shoeB", right_artifact=str(shoe_b_r), left_artifact=str(shoe_b_l),
+            right_plantar_mesh=str(mesh_r), left_plantar_mesh=str(mesh_l),
+            right_mass_kg=0.31, left_mass_kg=0.31,
+            right_toe_rest_deg=-22.0, left_toe_rest_deg=-22.0,
+            right_offset_m=(0.005, 0.0, -0.004), left_offset_m=(0.005, 0.0, -0.004),
+        ),
+    )
+
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cuda:0"))
+    try:
+        cmd = env.unwrapped.command_manager.get_term("motion")
+        sc = cmd.shoe_contact
+        feats = sc.critic_shoe_features
+        assert feats.shape == (2, CRITIC_SHOE_DIM)
+        assert CRITIC_SHOE_DIM == 2 * CRITIC_SHOE_FOOT_DIM == 80
+
+        # 1. Distinct shoe descriptor across all 4 physical sub-blocks (mat_props, sole_probes, mass, toe_rest).
+        f_pair = feats.view(2, 2, CRITIC_SHOE_FOOT_DIM)
+        diff = (f_pair[0] - f_pair[1]).abs()
+        assert float(diff[:, 0:14].max()) > 0.05, "Expected distinct mat_props between ShoeA and ShoeB"
+        assert float(diff[:, 14:38].max()) > 0.01, "Expected distinct sole_probes between ShoeA and ShoeB"
+        assert float(diff[:, 38:39].min()) > 0.05, "Expected distinct mass between ShoeA and ShoeB"
+        assert float(diff[:, 39:40].min()) > 0.05, "Expected distinct toe_rest between ShoeA and ShoeB"
+
+        # 2. Exact R/L mirror symmetry (involution + symmetric pair invariance + asymmetric swap & Y-flip).
+        rand_f = torch.randn(4, CRITIC_SHOE_DIM, device="cuda:0")
+        torch.testing.assert_close(mirror_critic_shoe_features(mirror_critic_shoe_features(rand_f)), rand_f, atol=0, rtol=0)
+        torch.testing.assert_close(mirror_critic_shoe_features(feats), feats, atol=1e-4, rtol=1e-4)
+        asym = torch.zeros((1, 2, CRITIC_SHOE_FOOT_DIM), device="cuda:0")
+        asym[0, 0, 0] = 1.5
+        asym[0, 0, 14:17] = torch.tensor([0.2, 0.3, -0.4], device="cuda:0")
+        asym[0, 0, 38] = 0.25
+        asym[0, 1, 39] = -0.35
+        mir = mirror_critic_shoe_features(asym.view(1, CRITIC_SHOE_DIM)).view(1, 2, CRITIC_SHOE_FOOT_DIM)
+        assert float(mir[0, 1, 0]) == pytest.approx(1.5)
+        torch.testing.assert_close(mir[0, 1, 14:17], torch.tensor([0.2, -0.3, -0.4], device="cuda:0"))
+        assert float(mir[0, 1, 38]) == pytest.approx(0.25)
+        assert float(mir[0, 0, 39]) == pytest.approx(-0.35)
+
+        base_kw = dict(
+            wm_hidden=(32,), enc_hidden=(32,), dec_hidden=(32,), critic_hidden=(16,),
+            wm_contact_head=True, wm_shoe_prior=True, wm_shoe_material=True, wm_contact_residual=True,
+            wm_contact_drift=False, compile=False, amp="none", cuda_graph=False, collect_graph=False,
+            horizon=2, pi_batch=2, wm_batch=2, wm_window=2, wm_batches=1, warmup_steps=4,
+            critic_epochs=1, critic_minibatches=1,
+        )
+
+        # 3. Runner with critic_shoe_info=True vs False: dim, distinct critic values on identical state, & _imag_step parity.
+        r_off = SuperMimicRunner(env, asdict(SuperMimicRunnerCfg(**base_kw, critic_shoe_info=False)), device="cuda:0")
+        r_on = SuperMimicRunner(env, asdict(SuperMimicRunnerCfg(**base_kw, critic_shoe_info=True)), device="cuda:0")
+        base_dim = int(r_off.critic.norm.mean.shape[0])
+        assert int(r_on.critic.norm.mean.shape[0]) == base_dim + CRITIC_SHOE_DIM
+
+        env.reset()
+        S = cmd.read_state()
+        S_same = tuple(x[:1].expand(2, *x.shape[1:]).clone() for x in S)
+        f_ab = torch.tensor([int(cmd.motion.clip_start[0]), int(cmd.motion.clip_start[1])], dtype=torch.long, device="cuda:0")
+        a0 = torch.zeros((2, cmd.info.num_muscles), device="cuda:0")
+        x_ab = r_on._critic_input(S_same, f_ab, a0)
+        assert float((x_ab[0, :base_dim] - x_ab[1, :base_dim]).abs().max()) < 1e-6
+        assert float((x_ab[0, base_dim:] - x_ab[1, base_dim:]).abs().max()) > 0.05
+        v_ab = r_on.critic(x_ab).detach()
+        assert abs(float(v_ab[0] - v_ab[1])) > 1e-5, f"Expected distinct critic values for ShoeA vs ShoeB, got {v_ab}"
+
+        hist = r_on.obs_policy.init_history(StepCtx(S_same, f_ab, a0))
+        S1, a1, _, f1, _, x_step, _ = r_on._imag_step(S_same, hist, f_ab, a0)
+        torch.testing.assert_close(x_step, x_ab, atol=1e-6, rtol=1e-6)
+
+        # 4. End-to-end imagination forward+backward gradient flow through V(s_H) into policy parameters.
+        x_next = r_on._critic_input(S1, f1, a1)
+        v_next = r_on.value(x_next).mean()
+        r_on.opt_pi.zero_grad(set_to_none=True)
+        v_next.backward()
+        pi_grad_norm = sum(float(p.grad.abs().sum()) for p in r_on.pi.parameters() if p.grad is not None)
+        assert math.isfinite(pi_grad_norm) and pi_grad_norm > 0.0
+
+        # 5. Full policy_update + critic update + save/load round-trip (including legacy v41/v42 checkpoint without critic_shoe_info).
+        r_on.init_collection()
+        stats = {k: [] for k in r_on.stats_keys}
+        r_on.collect(6, stats)
+        pl, vl, *_ = r_on.policy_update()
+        assert torch.isfinite(pl) and torch.isfinite(vl)
+
+        ck_on = str(tmp_path / "ckpt_shoe_info.pt")
+        r_on.save(ck_on)
+        r_reload = SuperMimicRunner(env, asdict(SuperMimicRunnerCfg(**base_kw, critic_shoe_info=False)), device="cuda:0")
+        r_reload.load(ck_on, strict=True)
+        assert r_reload.cfg.critic_shoe_info is True
+        assert int(r_reload.critic.norm.mean.shape[0]) == base_dim + CRITIC_SHOE_DIM
+
+        ck_legacy = str(tmp_path / "ckpt_legacy_v42.pt")
+        r_off.save(ck_legacy)
+        ck = torch.load(ck_legacy, map_location="cpu", weights_only=False)
+        ck["cfg"].pop("critic_shoe_info", None)
+        torch.save(ck, ck_legacy)
+        r_from_legacy = SuperMimicRunner(env, asdict(SuperMimicRunnerCfg(**base_kw, critic_shoe_info=True)), device="cuda:0")
+        r_from_legacy.load(ck_legacy, strict=True)
+        assert r_from_legacy.cfg.critic_shoe_info is False
+        assert int(r_from_legacy.critic.norm.mean.shape[0]) == base_dim
+
+        # 6. Filtered impedance state (impedance_tau_act > 0) included cleanly in critic input when critic_shoe_info=True.
+        r_imp = SuperMimicRunner(
+            env,
+            asdict(SuperMimicRunnerCfg(**base_kw, critic_shoe_info=True, impedance_action=True, impedance_tau_act=0.05)),
+            device="cuda:0",
+        )
+        assert r_imp.imp_state_dim > 0
+        assert int(r_imp.critic.norm.mean.shape[0]) == base_dim + CRITIC_SHOE_DIM + r_imp.imp_state_dim
+        imp0 = torch.randn((2, r_imp.imp_state_dim), device="cuda:0")
+        x_imp_step = r_imp._imag_step(S_same, hist, f_ab, a0, imp0)[5]
+        torch.testing.assert_close(x_imp_step, r_imp._critic_input(S_same, f_ab, a0, imp0), atol=1e-6, rtol=1e-6)
+    finally:
+        env.close()
+
+
+
 
 
 

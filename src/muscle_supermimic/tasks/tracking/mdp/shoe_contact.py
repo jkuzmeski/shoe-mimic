@@ -712,6 +712,36 @@ def _sole_probes(anchors: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return np.asarray(out, dtype=np.float32)
 
 
+CRITIC_SHOE_FOOT_DIM = 14 + 24 + 1 + 1  # mat_props(14) + 8 canonical sole probes(24) + mass(1) + toe_rest(1)
+CRITIC_SHOE_DIM = 2 * CRITIC_SHOE_FOOT_DIM
+
+
+def _critic_sole_probes(anchors_world: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Four lowest-strip sole probe centroids in neutral world axes (+X AP, +Y left, +Z up), shape (4, 3).
+
+    Averaging points within 1 mm of the quartile minimum Z eliminates grid tie-breaking asymmetry so
+    mirror-symmetric R/L shoes satisfy ``probes_L == probes_R @ diag(1, -1, 1)`` exactly.
+    """
+    pts = anchors_world[mask]
+    edges = np.quantile(pts[:, 0], np.linspace(0.0, 1.0, 5))
+    out = []
+    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+        band = pts[(pts[:, 0] >= lo - 1.0e-6) & (pts[:, 0] <= hi + 1.0e-6)]
+        if len(band) == 0:
+            band = pts
+        z_min = float(band[:, 2].min())
+        strip = band[band[:, 2] <= z_min + 1.0e-3]
+        out.append(strip.mean(axis=0))
+    return np.asarray(out, dtype=np.float32)
+
+
+def mirror_critic_shoe_features(feat: torch.Tensor) -> torch.Tensor:
+    """Left-right sagittal mirror of ``(..., 80)`` critic shoe features: swap [R, L] halves and negate probe Y."""
+    x = feat.reshape(*feat.shape[:-1], 2, CRITIC_SHOE_FOOT_DIM).flip(-2).clone()
+    x[..., 15:38:3] = -x[..., 15:38:3]
+    return x.reshape(feat.shape)
+
+
 class ShoeContact:
     def __init__(self, cfg: ShoeContactCfg, env, robot, *, model: mujoco.MjModel | None = None,
                  env_shoe_id: torch.Tensor | np.ndarray | None = None):
@@ -819,6 +849,7 @@ class ShoeContact:
         self.sole_probes = self._groups[0].probes_t
         self.sole_probes_by_shoe = torch.stack([g.probes_t for g in self._groups])
         self.mat_props = torch.stack([g.mat_props for g in self._groups])
+        self.critic_shoe_features = torch.stack([g.critic_shoe_feat for g in self._groups])
         self._com = self._groups[0].com
 
     def _build_shoe_group(
@@ -846,7 +877,9 @@ class ShoeContact:
         group_reset_wp = wp.from_torch(group_reset, dtype=wp.bool)
 
         feet, moving_toes, body_f, reaction, fore_mask = [], [], [], [], []
-        probes, coms, mat_props, body_inertia_updates, toe_spring_updates, toe_stiffness_updates = [], [], [], [], [], []
+        probes, critic_feet, coms, mat_props, body_inertia_updates, toe_spring_updates, toe_stiffness_updates = (
+            [], [], [], [], [], [], [],
+        )
         uses_plantar = False
         outsole_k = float(prof.outsole_shear_stiffness_pa_per_m or 0.0)
         damping_time_s = (
@@ -894,7 +927,17 @@ class ShoeContact:
                 outsole_shear_stiffness_pa_per_m=outsole_k,
                 transverse_foam_compliance=bool(prof.transverse_foam_compliance),
             )
-            mat_props.append(material_feature_vector(shoe.material, fcfg))
+            mat_vec = material_feature_vector(shoe.material, fcfg)
+            mat_props.append(mat_vec)
+            anc_w = anchors @ neutral_kin.xmat[body].reshape(3, 3).T
+            c_probes_dm = np.stack((_critic_sole_probes(anc_w, ~fmask), _critic_sole_probes(anc_w, fmask))).ravel() * 10.0
+            critic_feet.append(
+                np.concatenate((
+                    np.asarray(mat_vec, dtype=np.float32),
+                    c_probes_dm.astype(np.float32),
+                    np.asarray([shoe_mass_kg, float(np.deg2rad(toe_rest_deg))], dtype=np.float32),
+                ))
+            )
             plantar_kwargs = {}
             toe = None
             toe_joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"mtp_angle_{side}") if model is not None else -1
@@ -1032,6 +1075,7 @@ class ShoeContact:
             probes_t=torch.as_tensor(np.stack(probes), dtype=torch.float32, device=env.device),
             com=np.stack(coms).astype(np.float32),
             mat_props=torch.tensor(mat_props, dtype=torch.float32, device=env.device),
+            critic_shoe_feat=torch.as_tensor(np.concatenate(critic_feet), dtype=torch.float32, device=env.device),
             uses_plantar_mesh=uses_plantar,
             body_inertia_updates=body_inertia_updates,
             toe_spring_updates=toe_spring_updates,

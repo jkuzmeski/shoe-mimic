@@ -780,6 +780,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stress-steps", type=int, default=0)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--no-material", action="store_true", help="Disable per-shoe 14D material descriptor ablation")
+    parser.add_argument(
+        "--no-critic-shoe-info",
+        action="store_true",
+        help="Disable per-shoe physical descriptors and filtered impedance state on the critic",
+    )
     # Preset-controlled reward flags default to SUPPRESS so explicit CLI overrides win over --preset.
     sup = argparse.SUPPRESS
     parser.add_argument("--metabolic-weight", type=float, default=sup, help="Metabolic cost reward weight (0 disables)")
@@ -1137,6 +1142,7 @@ def main():
     cfg.agent.wm_shoe_prior = True
     cfg.agent.wm_shoe_material = not args.no_material
     cfg.agent.wm_contact_residual = True
+    cfg.agent.critic_shoe_info = not args.no_critic_shoe_info
     cfg.agent.resume = checkpoint is not None
     if cfg.agent.resume:
         cfg.agent.load_run = re.escape(checkpoint.parent.name) + r"\Z"

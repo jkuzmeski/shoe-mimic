@@ -113,6 +113,9 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     critic_epochs: int = 5
     critic_minibatches: int = 4
     use_critic: bool = True
+    critic_shoe_info: bool = True
+    """Condition the critic on per-shoe physical descriptors (material, canonical sole probes, mass, toe rest)
+    and the filtered impedance command state (when impedance_tau_act > 0)."""
     remat_imagination: bool = True
     """Recompute each imagined step in the backward pass: the muscle geometry of every step would otherwise stay in
     memory."""
