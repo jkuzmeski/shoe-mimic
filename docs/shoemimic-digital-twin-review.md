@@ -1152,7 +1152,7 @@ Splitting `logs/subjects/{F06,F11}/v43-corridor-8k/eval_{all,swap}/model_008000/
 | **Pure Motion Effect** (`Dev3 − FR3` motion, same shoe) | `−0.1385 W/kg` (`−1.07%`) | `−0.0177 W/kg` (`−0.11%`) |
 | Pure Shoe `qpos − ref_qpos` `root_z` sag | **`−5.51 mm`** *(abs `root_z −1.43 mm`)* | **`−6.21 mm`** *(abs `root_z −2.96 mm`)* |
 | Pure Shoe forward speed shift | `−0.017 m/s` | `−0.022 m/s` |
-| Pure Shoe stance knee / ankle angle adaptation | **`−0.00°` / `+0.00°`** | **`+0.00°` / `+0.00°`** |
+| Original stance knee / ankle estimate, superseded by the [simulated joint angle check](#3-correction-to-the-earlier-zero-adaptation-interpretation) | `−0.00°` / `+0.00°` | `+0.00°` / `+0.00°` |
 | Pure Shoe **`quadriceps`** metabolic Δ | **`+0.1612 W/kg`** *(48% of total)* | **`+0.3033 W/kg`** *(84% of total)* |
 | Pure Shoe `gluteals` + `hip_flexors` metabolic Δ | `+0.0883 W/kg` | `+0.1004 W/kg` |
 | Pure Shoe **`plantarflexors`** metabolic Δ | **`+0.0485 W/kg`** | **`−0.0666 W/kg`** *(opposite sign)* |
@@ -1164,7 +1164,7 @@ Splitting `logs/subjects/{F06,F11}/v43-corridor-8k/eval_{all,swap}/model_008000/
 - **Longitudinal bending / carbon-plate stiffness is `0.0 Nm/rad` for BOTH shoes:** `right_shoe_bending_stiffness_nm_rad = 0.0`, `left_shoe_bending_stiffness_nm_rad = 0.0`, `measured_bending_stiffness_nm_rad = 0.0` (`mtp_tot = 15.0 Nm/rad` human passive spring only for both `FR3` and `Dev3`). The forefoot bending-stiffness mechanism that should interact differently with each runner's footstrike and ankle leverage is completely turned off.
 - **What actually differs between `FR3` and `Dev3` right now:**
   - `Dev3` has **`2.57×` higher viscoelastic `slider_modulus_pa`** (`607.3 kPa` vs `236.1 kPa`), `+14%` stiffer `equilibrium_shear_modulus_pa` (`435.0` vs `380.6 kPa`), lower `bristle_shear_fraction` (`0.839` vs `0.959`), `+31 g` mass (`204 g` vs `173 g`), and `toe_rest_deg` (`-19.25°` vs `-21.0°`).
-- *Hypothesis:* That uniform viscoelastic dissipation difference + `+31 g` mass drives the `-5.5 to -6.2 mm` vertical sag and `-0.02 m/s` slowdown on both runners; with `0.00°` stance kinematic adaptation on swap and `k_shoe = 0.0` on both shoes, both policies simply burn `+0.16` / `+0.30 W/kg` of quadriceps to hold the reference trajectory, masking runner-specific mechanics.
+- *Hypothesis:* Differences in viscoelastic dissipation and the extra 31 g may contribute to the 5.5–6.2 mm vertical sag, 0.02 m/s slowdown and increased quadriceps cost. The [simulated joint angle check](#3-correction-to-the-earlier-zero-adaptation-interpretation) found that both runners adjusted their movement during the swap. Separate material and mass tests are needed to attribute the power changes.
 
 ---
 
@@ -1223,4 +1223,60 @@ Even removing the entire final 20 ms would leave most of the discrepancy. Recali
 3. **Follow the first missing difference.** If touchdown angle separates by shoe but CoP and external ankle moment barely change, inspect forefoot registration, contact progression, bending resistance and MTP mechanics. If external moment separates but joint work does not, examine angular velocity and controller timing. If joint work separates but metabolic power does not, examine soleus–gastrocnemius sharing, fiber velocity under load and tendon storage and return. Change one mechanism at a time.
 
 **Decision for v44.3.** Report signed interaction error `D_sim − D_measured` alongside both individual errors. Look for smaller individual errors and a more accurate difference that persists across checkpoints, thresholds and credible trial comparisons. Increasing separation alone can move the wrong runner or amplify a measurement artifact. If the mechanical target remains uncertain, report the range supported by the trial checks. Keep PRE outside tuning and judge the eventual metabolic result against both runners’ measured responses (+0.219% and +4.383%, separation 4.164 pp).
+
+## 14 December 2026 · Where does the individual shoe response change?
+
+**Check the movement reference and force-plate processing before tuning the controller to match the current ankle and knee work estimates.** By midstance the right ankle angles supplied to the controller already show much less separation between F06 and F11 than Visual3D does. Separately, the size of F11’s measured CoP shift depends strongly on how we calculate it. Neither finding establishes the cause of the metabolic difference.
+
+![Right ankle shoe contrasts through stance and a comparison of exported CoP with an estimate from the vertical load channels](assets/v441-response-trace.png)
+
+### 1. Follow the same strides from Visual3D to the simulation
+
+The table shows Dev3 minus FR3 right ankle angle in degrees. Positive values mean more dorsiflexion in Dev3. The runner difference D is F11’s shoe contrast minus F06’s. Visual3D and the retargeted input use the same accepted human frames. Live rollouts use their own contact events and the mean of the three v44.1 checkpoints. The primary threshold is 100 N.
+
+| Window and phase | Visual3D | Retargeted input | Live simulation |
+|---|---:|---:|---:|
+| F06 held-out touchdown | +2.52° | −2.67° | −0.72° |
+| F11 held-out touchdown | +3.94° | +2.00° | +1.15° |
+| F06 held-out 50% stance | +0.72° | −1.67° | −1.18° |
+| F11 held-out 50% stance | +3.44° | −1.39° | −0.47° |
+| **D at 50% stance, held-out** | **+2.72°** | **+0.28°** | **+0.71°** |
+| **D at 50% stance, training windows** | **+3.95°** | **−0.28°** | **+0.35°** |
+
+At 200 N the held-out midstance values of D were +3.00°, +0.68° and +0.76°. The earlier left-leg results differ, and F11 lacks enough accepted left FR3 strides in the later window. Keep the conclusions side-specific.
+
+The angle definitions differ between models. To check whether a constant zero offset explains the result, subtract touchdown angle from midstance angle within each shoe. F11’s held-out right **shoe contrast in excursion** was −0.51° in Visual3D, −3.39° in the retargeted input and −1.63° in simulation. A constant offset alone cannot explain the discrepancy. Compare common physical landmarks and segment orientations before deciding which representation to change.
+
+### 2. Check the treadmill signal before fitting a CoP target
+
+For this check, use full recordings, both legs, lab +Y, the same ankle centers and the same samples for both calculations. Weight distance by vertical force within each contact, then take the median across contacts per recording and weight trials equally. The earlier −54.2 mm estimate used a foot-fixed stance mean from the held-out right leg. Treat these as different summaries.
+
+| F11 distance ahead of ankle | Dev3 1 | Dev3 2 | FR3 1 | FR3 2 | Dev3 − FR3 |
+|---|---:|---:|---:|---:|---:|
+| Exported CoP (mm) | 51.0 | 83.1 | 78.8 | 101.9 | −23.3 |
+| Vertical-load estimate (mm) | 62.0 | 60.9 | 69.3 | 65.9 | −6.1 |
+
+**The same-shoe difference between F11’s Dev3 trials falls from 32.1 mm to 1.1 mm.** Restricting the analysis to samples above 1,000 N leaves shoe contrasts of −18.2 and −4.5 mm. F06’s corresponding 100 N contrasts were −0.4 and −2.1 mm.
+
+The diagnostic estimate uses the original Type 6 C3D channel ordering and calibration matrix, four vertical channels, plate geometry and adjacent flight samples for local zeroing. It shares sensors with the export and omits the complete 3D plate transformation and horizontal shear term. The discrepancy warrants an audit. Keep the original CoP and inverse dynamics intact until the full reconstruction is validated.
+
+### 3. Correction to the earlier zero-adaptation interpretation
+
+The normal and swapped v43 archives have matching reference knee and ankle angles. Their simulated `qpos` trajectories differ. At 8k, using both legs, the held-out clips, a 0.5 s startup trim and a 100 N threshold, the Dev3 shoe minus FR3 shoe comparison on the same reference gives the following results.
+
+| Physical shoe swap | F06 | F11 |
+|---|---:|---:|
+| Mean knee flexion change, each rollout’s own stance | +0.18° | +0.85° |
+| Mean knee flexion change, frames loaded in both rollouts | +0.82° | +1.28° |
+| RMS ankle angle difference, frames loaded in both rollouts | 1.11° | 1.26° |
+
+The all-clip 8k mean knee changes using each rollout’s own stance were +0.22° and +0.89°. The choice of stance window matters. RMS describes magnitude only. The controller responds to the swap even with a fixed motion reference. These comparisons do not isolate any one material property or establish that the adaptation matches the human response.
+
+### Revised sequence for Neon after the height-calibration screen
+
+1. **v44.2A — Locate the first change in the motion reference.** In [import_visual3d.py](../src/muscle_supermimic/tasks/tracking/scripts/import_visual3d.py), trace lab-frame shank, calcaneus and outsole pitch through marker reconstruction, static shoe leveling, inverse kinematics, shod projection and live contact. Use matched frames, a common coordinate system and both absolute angles and touchdown-relative excursion. Log joint limits, solver retries and orientation residuals by phase. Plot Δ for each runner and D at every stage, by trial and side.
+2. **v44.2B — Reconstruct the complete plate wrench.** Check raw channel mapping, zero intervals, calibration, origin, coordinate transforms, clocks, filtering, shear and foot assignment against [prepare_grf_reference.py](../scripts/prepare_grf_reference.py) and the original exports. Recompute CoP and inverse dynamics in a separate output folder. Report whether the paired knee and ankle work differences survive those checks.
+3. **v44.2C — Revisit the physical shoe and controller.** Reconcile the swap calculation using actual joint coordinates and both stance definitions. Use the validated signals to select one test of forefoot bending, contact progression or ankle control. Keep the existing v44.3 matched continuation plan and defer v45 calibration until the mechanical comparison is interpretable.
+
+Local evidence at revision `2fad4cf` is in `logs/v441-response-trace/`. See `README.md` for methods, `angles.csv`, `forces.csv` and `swap.csv` for results, and `trace_angles.py`, `plate.py`, `swap.py` and `figure.py` for reproduction.
 
