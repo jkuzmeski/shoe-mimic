@@ -483,9 +483,7 @@ def test_row4_plantarflexor_eps0_synchronized_across_mapper_metabolics_and_physi
             ct.set_plantarflexor_strain_at_fmax(pf_val)
             qpos_wp[0] = torch.as_tensor(qpos_seq[-1], dtype=torch.float32, device="cuda:0")
             act_wp[0].fill_(0.6)
-            mjwarp.kinematics(wm, wd)
-            mjwarp.tendon(wm, wd)
-            ct.reset(torch.tensor([0], device="cuda:0"), sync_tendons=False)
+            ct.reset(torch.tensor([0], device="cuda:0"), sync_tendons=True)
             ct.begin_step()
             for _ in range(10):
                 ct.apply(scoped=False, sync_tendons=False, clear_qfrc=True)
