@@ -105,6 +105,10 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     """Base diagonal QP regularization weight in ``ImpedanceMuscleMapper``."""
     impedance_cocontract_scale: float = 0.0
     """Map excess positive joint stiffness (``raw_kp > 0``) into torque-nullspace agonist+antagonist co-contraction (0: off)."""
+    recruitment_knee_target: float = 0.0
+    """Soft preferred activation target ``k`` in ``[0, 1]`` for bilateral knee muscles in ``ImpedanceMuscleMapper`` (0: off)."""
+    recruitment_bi_multiplier: float = 1.0
+    """Regularization weight multiplier ``b > 0`` for bilateral two-joint muscles in ``ImpedanceMuscleMapper`` (1: off)."""
     grf_warmup_iters: int = 0
     """Hold ``mimic_grf*`` weights at ``grf_init_scale`` for this many iterations before annealing up."""
     grf_curriculum_iters: int = 0

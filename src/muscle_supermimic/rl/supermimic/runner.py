@@ -275,7 +275,8 @@ class SuperMimicRunner:
                   "wm_contact_residual", "wm_contact_drift", "impedance_action", "impedance_tau_act",
                   "impedance_zeta", "impedance_omega_n", "impedance_tau_cap_frac", "impedance_act_aware",
                   "impedance_metabolic_reg", "impedance_metabolic_reg_clip", "impedance_pgd_iters",
-                  "impedance_reg", "impedance_cocontract_scale")  # fmt: skip
+                  "impedance_reg", "impedance_cocontract_scale", "recruitment_knee_target",
+                  "recruitment_bi_multiplier")  # fmt: skip
 
     def _shoe_id(self, f: torch.Tensor) -> torch.Tensor:
         return self._clip_shoe_id[self.motion.clip_id[f]]
@@ -309,7 +310,10 @@ class SuperMimicRunner:
                 tau_act=c.impedance_tau_act, omega_n=c.impedance_omega_n, zeta=c.impedance_zeta,
                 tau_cap_frac=c.impedance_tau_cap_frac, reg=c.impedance_reg, pgd_iters=c.impedance_pgd_iters,
                 metabolic_reg=c.impedance_metabolic_reg, metabolic_reg_clip=c.impedance_metabolic_reg_clip,
-                cocontract_scale=c.impedance_cocontract_scale, passive_joints=self.cmd.passive_joints,
+                cocontract_scale=c.impedance_cocontract_scale,
+                recruitment_knee_target=c.recruitment_knee_target,
+                recruitment_bi_multiplier=c.recruitment_bi_multiplier,
+                passive_joints=self.cmd.passive_joints,
             )
             action_dim = 3 * self.impedance.nq
         self.action_dim = action_dim
@@ -1231,6 +1235,8 @@ class SuperMimicRunner:
         saved.setdefault("impedance_pgd_iters", 8)
         saved.setdefault("impedance_reg", 1e-2)
         saved.setdefault("impedance_cocontract_scale", 0.0)
+        saved.setdefault("recruitment_knee_target", 0.0)
+        saved.setdefault("recruitment_bi_multiplier", 1.0)
         saved.setdefault("wm_shoe_prior", False)
         saved.setdefault("wm_contact_residual", False)
         saved.setdefault("wm_contact_drift", False)
@@ -1278,6 +1284,28 @@ class SuperMimicRunner:
             self.cmd.set_focus(ctrl["focus_q"].to(self.device), ctrl["focus_share"])
         self.probe_fail = ctrl.get("probe_fail", float("nan"))
         return ck
+
+    def apply_recruitment_overrides(
+        self,
+        knee_target: float | None = None,
+        bi_multiplier: float | None = None,
+    ) -> dict:
+        """Apply explicit recruitment preferences after ``load()`` and before graph capture or rollout."""
+        if self.impedance is None:
+            raise ValueError("Recruitment overrides require an impedance-action checkpoint")
+        k = self.impedance.recruitment_knee_target if knee_target is None else float(knee_target)
+        b = self.impedance.recruitment_bi_multiplier if bi_multiplier is None else float(bi_multiplier)
+        self.impedance.set_recruitment_preferences(knee_target=k, bi_multiplier=b)
+        self.cfg.recruitment_knee_target = self.impedance.recruitment_knee_target
+        self.cfg.recruitment_bi_multiplier = self.impedance.recruitment_bi_multiplier
+        return {
+            "recruitment_knee_target": self.impedance.recruitment_knee_target,
+            "recruitment_bi_multiplier": self.impedance.recruitment_bi_multiplier,
+            "knee_mask_count": int(self.impedance.knee_mask.sum().item()),
+            "bi_mask_count": int(self.impedance.bi_mask.sum().item()),
+            "knee_muscles": list(self.impedance.knee_muscle_names),
+            "bi_muscles": list(self.impedance.bi_muscle_names),
+        }
 
     def get_inference_policy(self, device=None):
         pi = self.deployed

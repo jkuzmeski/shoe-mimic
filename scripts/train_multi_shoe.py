@@ -92,6 +92,8 @@ LEGACY_REWARD_DEFAULTS: dict[str, float | bool | None] = {
     "action_noise_tau": None,
     "action_noise_min_frac": None,
     "critic_shoe_info": False,
+    "recruitment_knee_target": None,
+    "recruitment_bi_multiplier": None,
 }
 
 # Named training presets (any explicit CLI flag overrides the preset value).
@@ -352,6 +354,8 @@ def apply_impedance_args(agent_cfg, args: argparse.Namespace) -> None:
         ("impedance_omega_n", float),
         ("impedance_zeta", float),
         ("impedance_tau_act", float),
+        ("recruitment_knee_target", float),
+        ("recruitment_bi_multiplier", float),
     )
     for name, caster in specs:
         val = getattr(args, name, None)
@@ -645,6 +649,8 @@ def evaluate_checkpoint(
     *,
     extra_meta: dict | None = None,
     disable_clip_phase: bool = False,
+    recruitment_knee_target: float | None = None,
+    recruitment_bi_multiplier: float | None = None,
 ) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     env_yaml = checkpoint.resolve().parent / "params" / "env.yaml"
@@ -653,6 +659,29 @@ def evaluate_checkpoint(
     if hasattr(runner.cmd.heads, "include_phase"):
         runner.cmd.heads.include_phase = include_phase
     runner.load(str(checkpoint), load_cfg={"actor": True})
+    rec_info = None
+    if recruitment_knee_target is not None or recruitment_bi_multiplier is not None:
+        rec_info = runner.apply_recruitment_overrides(
+            knee_target=recruitment_knee_target,
+            bi_multiplier=recruitment_bi_multiplier,
+        )
+        print(
+            f"[Recruitment] override applied: knee_target={rec_info['recruitment_knee_target']:.4f} "
+            f"({rec_info['knee_mask_count']} muscles: {rec_info['knee_muscles']}), "
+            f"bi_multiplier={rec_info['recruitment_bi_multiplier']:.4f} "
+            f"({rec_info['bi_mask_count']} muscles: {rec_info['bi_muscles']})",
+            flush=True,
+        )
+    elif runner.impedance is not None:
+        imp = runner.impedance
+        rec_info = {
+            "recruitment_knee_target": imp.recruitment_knee_target,
+            "recruitment_bi_multiplier": imp.recruitment_bi_multiplier,
+            "knee_mask_count": int(imp.knee_mask.sum().item()),
+            "bi_mask_count": int(imp.bi_mask.sum().item()),
+            "knee_muscles": list(imp.knee_muscle_names),
+            "bi_muscles": list(imp.bi_muscle_names),
+        }
     record = out / "holdout-rollout.npz"
     summary = evaluate(env, runner, record=str(record))
     by_shoe = {"FR3": [], "Dev3": []}
@@ -669,6 +698,8 @@ def evaluate_checkpoint(
                 "mean_return": float(np.mean([summary["per_clip"][n] for n, _ in items])),
             }
     report = {"checkpoint": str(checkpoint.resolve()), "evaluation": summary, "by_shoe": shoe_summary}
+    if rec_info is not None:
+        report["recruitment"] = rec_info
     if extra_meta:
         report.update(extra_meta)
     (out / "holdout-metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -686,6 +717,8 @@ def evaluate_checkpoints_multi(
     *,
     extra_meta: dict | None = None,
     disable_clip_phase: bool = False,
+    recruitment_knee_target: float | None = None,
+    recruitment_bi_multiplier: float | None = None,
 ) -> dict:
     """Evaluate multiple checkpoints and average their metabolic reports to reduce checkpoint variance."""
     scripts_dir = str(Path(__file__).resolve().parent)
@@ -708,6 +741,8 @@ def evaluate_checkpoints_multi(
             clip_list,
             extra_meta=extra_meta,
             disable_clip_phase=disable_clip_phase,
+            recruitment_knee_target=recruitment_knee_target,
+            recruitment_bi_multiplier=recruitment_bi_multiplier,
         )
         eval_reports.append(ev)
         metab = analyze_rollout(sub_out / "holdout-rollout.npz", subject_scale=scale, out_dir=sub_out / "metabolics")
@@ -724,6 +759,8 @@ def evaluate_checkpoints_multi(
         ),
         "metabolics": {k: v for k, v in avg_metab.items() if k != "per_clip"},
     }
+    if eval_reports and "recruitment" in eval_reports[-1]:
+        summary["recruitment"] = eval_reports[-1]["recruitment"]
     if extra_meta:
         summary.update(extra_meta)
     (out / "multi-ckpt-metrics.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -960,6 +997,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=sup,
         help="First-order smoothing time constant [s] for impedance parameters (0 disables)",
     )
+    parser.add_argument(
+        "--recruitment-knee-target",
+        type=float,
+        default=sup,
+        help="Soft preferred activation target k in [0, 1] for bilateral knee muscles in ImpedanceMuscleMapper (0: off)",
+    )
+    parser.add_argument(
+        "--recruitment-bi-multiplier",
+        type=float,
+        default=sup,
+        help="Regularization weight multiplier b > 0 for bilateral two-joint muscles in ImpedanceMuscleMapper (1: off)",
+    )
     parser.add_argument("--rigid-tendons", action="store_true", help="Disable compliant series-elastic tendon physics")
     parser.add_argument(
         "--bristle-shear-fraction",
@@ -1067,6 +1116,8 @@ def main():
                 eval_clips,
                 extra_meta=extra_meta,
                 disable_clip_phase=args.disable_clip_phase,
+                recruitment_knee_target=args.recruitment_knee_target,
+                recruitment_bi_multiplier=args.recruitment_bi_multiplier,
             )
         else:
             evaluate_checkpoints_multi(
@@ -1077,6 +1128,8 @@ def main():
                 eval_clips,
                 extra_meta=extra_meta,
                 disable_clip_phase=args.disable_clip_phase,
+                recruitment_knee_target=args.recruitment_knee_target,
+                recruitment_bi_multiplier=args.recruitment_bi_multiplier,
             )
         return
 

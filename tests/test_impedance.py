@@ -581,3 +581,205 @@ def test_v39_compliant_mapper_matches_compliant_tendon_physics_and_preserves_kp0
     u_g.square().sum().backward()
     assert torch.isfinite(theta_g.grad).all() and float(theta_g.grad.abs().max()) > 0.0
     assert torch.isfinite(q_grad.grad).all() and float(q_grad.grad.abs().max()) > 0.0
+
+
+def test_v44_recruitment_masks_soft_targets_bi_multiplier_and_non_compounding():
+    """v44 recruitment rules: 16 knee / 12 bi masks, bit-exact baseline, bounded soft targets, unchanged unrelated weights, non-compounding."""
+    from muscle_supermimic.tasks.tracking.mdp.impedance import (
+        BIARTICULAR_RECRUITMENT_BASES,
+        KNEE_RECRUITMENT_BASES,
+        ImpedanceMuscleMapper,
+    )
+
+    m, kin, geo, muscle, _, passive, control_names, mnames = _build_locomotion_mapper_context()
+    assert len(mnames) == 100
+    S_act = _stance_state(kin, mnames, act=torch.full((1, len(mnames)), 0.05))
+    S_noact = _stance_state(kin, mnames)
+    ref_q = S_act[4].clone()
+    ref_qd = torch.zeros_like(ref_q)
+    f0 = torch.tensor([0], dtype=torch.long)
+
+    v43_kw = dict(
+        ref_qd=ref_qd,
+        omega_n=10.0,
+        zeta=0.9,
+        tau_cap_frac=0.25,
+        reg=1e-2,
+        pgd_iters=16,
+        metabolic_reg=True,
+        metabolic_reg_clip=(0.5, 2.5),
+        cocontract_scale=0.0,
+        passive_joints=passive,
+    )
+    mp_base = ImpedanceMuscleMapper(m, kin, geo, ref_q, 0.01, "cpu", muscle=muscle, **v43_kw)
+    mp_explicit = ImpedanceMuscleMapper(
+        m, kin, geo, ref_q, 0.01, "cpu", muscle=muscle, recruitment_knee_target=0.0, recruitment_bi_multiplier=1.0, **v43_kw
+    )
+
+    # 1. Exact bilateral masks (16 knee, 12 biarticular) derived from kin.info.muscle_names.
+    assert int(mp_base.knee_mask.sum().item()) == 16
+    assert int(mp_base.bi_mask.sum().item()) == 12
+    assert set(mp_base.knee_muscle_names) == {f"{b}_{s}" for b in KNEE_RECRUITMENT_BASES for s in ("r", "l")}
+    assert set(mp_base.bi_muscle_names) == {f"{b}_{s}" for b in BIARTICULAR_RECRUITMENT_BASES for s in ("r", "l")}
+
+    # 2. Baseline parity: (0, 1) matches default bit-for-bit.
+    gen = torch.Generator().manual_seed(11)
+    theta = 0.5 * torch.randn((1, 3 * mp_base.nq), generator=gen)
+    u_base = mp_base(S_act, f0, theta)
+    torch.testing.assert_close(u_base, mp_explicit(S_act, f0, theta), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(mp_base.reg_vec, mp_base.base_reg_vec, atol=0.0, rtol=0.0)
+
+    # 3. knee10 (k=0.10, b=1.0): soft knee activation target, bounded excitations, finite grads, unchanged reg_vec.
+    mp_k10 = ImpedanceMuscleMapper(
+        m, kin, geo, ref_q, 0.01, "cpu", muscle=muscle, recruitment_knee_target=0.10, recruitment_bi_multiplier=1.0, **v43_kw
+    )
+    torch.testing.assert_close(mp_k10.reg_vec, mp_base.base_reg_vec, atol=0.0, rtol=0.0)
+    theta_zero = torch.zeros((1, 3 * mp_k10.nq), dtype=torch.float32, requires_grad=True)
+    u_k10_act = mp_k10(S_act, f0, theta_zero)
+    assert bool(((u_k10_act >= 0.0) & (u_k10_act <= 1.0)).all())
+    knee_idx = mp_k10.knee_mask > 0.5
+    u_base_zero = mp_base(S_act, f0, theta_zero.detach())
+    assert float(u_k10_act[0, knee_idx].mean()) > float(u_base_zero[0, knee_idx].mean()) + 0.02
+    u_k10_act.square().sum().backward()
+    assert torch.isfinite(theta_zero.grad).all()
+
+    # Without activation-box lag, knee10 stays strictly bounded in [0, 1] and shifts knee activations upward softly.
+    mp_k10_noact = ImpedanceMuscleMapper(
+        m, kin, geo, ref_q, 0.01, "cpu", muscle=None, recruitment_knee_target=0.10, recruitment_bi_multiplier=1.0, **v43_kw
+    )
+    mp_base_noact = ImpedanceMuscleMapper(m, kin, geo, ref_q, 0.01, "cpu", muscle=None, **v43_kw)
+    u_k10_na = mp_k10_noact(S_noact, f0, torch.zeros((1, 3 * mp_k10.nq)))
+    u_b_na = mp_base_noact(S_noact, f0, torch.zeros((1, 3 * mp_k10.nq)))
+    assert bool(((u_k10_na >= 0.0) & (u_k10_na <= 1.0)).all())
+    assert float(u_k10_na[0, knee_idx].mean()) > float(u_b_na[0, knee_idx].mean()) + 0.02
+
+    # 4. bi_low (k=0.0, b=2.0): doubles reg_vec ONLY on the 12 two-joint muscles, leaves the other 88 bit-identical,
+    #    and shifts ankle plantarflexion load from gastrocnemius to soleus at matched torque.
+    mp_bi = ImpedanceMuscleMapper(
+        m, kin, geo, ref_q, 0.01, "cpu", muscle=None, recruitment_knee_target=0.0, recruitment_bi_multiplier=2.0, **v43_kw
+    )
+    bi_idx = mp_bi.bi_mask > 0.5
+    torch.testing.assert_close(mp_bi.reg_vec[bi_idx], 2.0 * mp_base.base_reg_vec[bi_idx], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(mp_bi.reg_vec[~bi_idx], mp_base.base_reg_vec[~bi_idx], atol=0.0, rtol=0.0)
+
+    ai = control_names.index("ankle_angle_r")
+    theta_ank = torch.zeros((1, 3 * mp_bi.nq), dtype=torch.float32)
+    theta_ank[0, ai] = -1.0
+    u_b_ank = mp_base_noact(S_noact, f0, theta_ank)
+    u_bi_ank = mp_bi(S_noact, f0, theta_ank)
+    i_sol, i_gm, i_gl = mnames.index("soleus_r"), mnames.index("gasmed_r"), mnames.index("gaslat_r")
+    assert float(u_bi_ank[0, i_gm] + u_bi_ank[0, i_gl]) < float(u_b_ank[0, i_gm] + u_b_ank[0, i_gl])
+    assert float(u_bi_ank[0, i_sol]) > float(u_b_ank[0, i_sol])
+    assert abs(_achieved_torque(mp_bi, S_noact, u_bi_ank)[0, ai].item() - _achieved_torque(mp_base_noact, S_noact, u_b_ank)[0, ai].item()) < 3.0
+
+    # 5. Repeatable switching & non-compounding back to baseline.
+    mp_base.set_recruitment_preferences(knee_target=0.10, bi_multiplier=2.0)
+    reg_once = mp_base.reg_vec.clone()
+    u_once = mp_base(S_act, f0, theta)
+    mp_base.set_recruitment_preferences(knee_target=0.10, bi_multiplier=2.0)
+    torch.testing.assert_close(mp_base.reg_vec, reg_once, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(mp_base(S_act, f0, theta), u_once, atol=0.0, rtol=0.0)
+    mp_base.set_recruitment_preferences(knee_target=0.0, bi_multiplier=1.0)
+    torch.testing.assert_close(mp_base.reg_vec, mp_base.base_reg_vec, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(mp_base(S_act, f0, theta), u_base, atol=0.0, rtol=0.0)
+
+    # 6. Validation on out-of-range preferences.
+    with pytest.raises(ValueError):
+        mp_base.set_recruitment_preferences(knee_target=-0.01, bi_multiplier=1.0)
+    with pytest.raises(ValueError):
+        mp_base.set_recruitment_preferences(knee_target=1.1, bi_multiplier=1.0)
+    with pytest.raises(ValueError):
+        mp_base.set_recruitment_preferences(knee_target=0.0, bi_multiplier=0.0)
+
+
+def test_v44_recruitment_checkpoint_reload_override_and_cli_precedence(tmp_path):
+    """v44 recruitment fields round-trip in checkpoints, default to (0, 1) on legacy ckpts, override cleanly post-load, and parse via CLI."""
+    from pathlib import Path
+    import sys
+
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.rl import RslRlVecEnvWrapper
+
+    from muscle_supermimic.assets.robots.model_info import ModelInfo
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import get_spec
+    from muscle_supermimic.rl.supermimic.config import SuperMimicRunnerCfg
+    from muscle_supermimic.rl.supermimic.runner import SuperMimicRunner
+    from muscle_supermimic.tasks.tracking.config.mshuman700.env_cfgs import mshuman700_flat_tracking_env_cfg
+    from test_mtp_physics import _write_periodic_treadmill_clip
+
+    m_bare = get_spec(locomotion=True).compile()
+    clip = tmp_path / "run.npz"
+    _write_periodic_treadmill_clip(clip, 30, list(ModelInfo(m_bare).indep_names))
+    env_cfg = mshuman700_flat_tracking_env_cfg(locomotion=True, digital_shoes=False, passive_mtp=False, muscle_obs=False)
+    env_cfg.scene.num_envs = 2
+    env_cfg.commands["motion"].motion_file = str(clip)
+    env_cfg.commands["motion"].compile = False
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=env_cfg, device="cpu"))
+    try:
+        rl_v44 = asdict(SuperMimicRunnerCfg(
+            wm_hidden=(32,), enc_hidden=(32,), dec_hidden=(32,), critic_hidden=(16,),
+            compile=False, amp="none",
+            impedance_action=True, impedance_tau_act=0.02, impedance_omega_n=10.0, impedance_zeta=0.9,
+            impedance_tau_cap_frac=0.25, impedance_act_aware=True,
+            impedance_metabolic_reg=True, impedance_metabolic_reg_clip=(0.5, 2.5),
+            impedance_pgd_iters=16, impedance_reg=1e-2, impedance_cocontract_scale=0.0,
+            recruitment_knee_target=0.10, recruitment_bi_multiplier=2.0,
+        ))
+        r_v44 = SuperMimicRunner(env, rl_v44, device="cpu")
+        assert r_v44.impedance.recruitment_knee_target == pytest.approx(0.10)
+        assert r_v44.impedance.recruitment_bi_multiplier == pytest.approx(2.0)
+        ck_v44 = tmp_path / "v44.pt"
+        r_v44.save(str(ck_v44))
+
+        # Reload into default runner -> restores (0.10, 2.0).
+        r_eval = SuperMimicRunner(
+            env,
+            asdict(SuperMimicRunnerCfg(wm_hidden=(32,), enc_hidden=(32,), dec_hidden=(32,), critic_hidden=(16,), compile=False, amp="none")),
+            device="cpu",
+        )
+        r_eval.load(str(ck_v44), load_cfg={"actor": True})
+        assert r_eval.impedance.recruitment_knee_target == pytest.approx(0.10)
+        assert r_eval.impedance.recruitment_bi_multiplier == pytest.approx(2.0)
+
+        # Legacy v43 checkpoint without recruitment keys defaults cleanly to (0.0, 1.0).
+        ck_raw = torch.load(str(ck_v44), map_location="cpu", weights_only=False)
+        ck_raw["cfg"].pop("recruitment_knee_target", None)
+        ck_raw["cfg"].pop("recruitment_bi_multiplier", None)
+        ck_legacy = tmp_path / "v43_legacy.pt"
+        torch.save(ck_raw, str(ck_legacy))
+        r_eval.load(str(ck_legacy), load_cfg={"actor": True})
+        assert r_eval.impedance.recruitment_knee_target == pytest.approx(0.0)
+        assert r_eval.impedance.recruitment_bi_multiplier == pytest.approx(1.0)
+
+        # Post-load explicit eval override applies cleanly and does not compound across repeated calls.
+        info1 = r_eval.apply_recruitment_overrides(knee_target=0.10, bi_multiplier=1.0)
+        assert info1["recruitment_knee_target"] == pytest.approx(0.10)
+        assert info1["recruitment_bi_multiplier"] == pytest.approx(1.0)
+        assert info1["knee_mask_count"] == 16 and info1["bi_mask_count"] == 12
+        info2 = r_eval.apply_recruitment_overrides(knee_target=0.0, bi_multiplier=2.0)
+        assert info2["recruitment_knee_target"] == pytest.approx(0.0)
+        assert info2["recruitment_bi_multiplier"] == pytest.approx(2.0)
+        torch.testing.assert_close(
+            r_eval.impedance.reg_vec[r_eval.impedance.bi_mask > 0.5],
+            2.0 * r_eval.impedance.base_reg_vec[r_eval.impedance.bi_mask > 0.5],
+            atol=0.0, rtol=0.0,
+        )
+    finally:
+        env.close()
+
+    # CLI precedence in train_multi_shoe.py.
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import train_multi_shoe as tms
+
+    args_default = tms.parse_args(["--out", "tmp_out", "--preset", "v43_corridor"])
+    assert args_default.recruitment_knee_target is None
+    assert args_default.recruitment_bi_multiplier is None
+    args_k10 = tms.parse_args(["--out", "tmp_out", "--eval-checkpoint", "ckpt.pt", "--recruitment-knee-target", "0.10", "--recruitment-bi-multiplier", "1.0"])
+    assert args_k10.recruitment_knee_target == pytest.approx(0.10)
+    assert args_k10.recruitment_bi_multiplier == pytest.approx(1.0)
+    args_bi = tms.parse_args(["--out", "tmp_out", "--eval-checkpoint", "ckpt.pt", "--recruitment-bi-multiplier", "2.0"])
+    assert args_bi.recruitment_knee_target is None
+    assert args_bi.recruitment_bi_multiplier == pytest.approx(2.0)
+

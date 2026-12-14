@@ -19,6 +19,31 @@ from muscle_supermimic.tasks.tracking.mdp.muscle import MuscleActivation
 from muscle_supermimic.tasks.tracking.mdp.muscle_geometry import MuscleGeometry
 
 
+KNEE_RECRUITMENT_BASES: tuple[str, ...] = (
+    "vasint",
+    "vaslat",
+    "vasmed",
+    "recfem",
+    "bflh",
+    "bfsh",
+    "semimem",
+    "semiten",
+)
+BIARTICULAR_RECRUITMENT_BASES: tuple[str, ...] = (
+    "bflh",
+    "semimem",
+    "semiten",
+    "recfem",
+    "gasmed",
+    "gaslat",
+)
+
+
+def _strip_side_suffix(name: str) -> str:
+    """Remove only a trailing bilateral side suffix (``_r`` or ``_l``)."""
+    return name[:-2] if name.endswith(("_r", "_l")) else name
+
+
 def _fl_curve(ln: torch.Tensor) -> torch.Tensor:
     """Smooth active force-length curve matching ``CompliantTendonPhysics._fl_curve`` (lmin=0.5, lmax=1.6)."""
     x1 = (ln - 0.5) / 0.25
@@ -90,6 +115,8 @@ class ImpedanceMuscleMapper:
         metabolic_reg: bool = False,
         metabolic_reg_clip: tuple[float, float] = (0.2, 6.0),
         cocontract_scale: float = 0.0,
+        recruitment_knee_target: float = 0.0,
+        recruitment_bi_multiplier: float = 1.0,
         passive_joints: tuple[str, ...] = (),
         compliant_tendons: bool = True,
     ):
@@ -196,8 +223,32 @@ class ImpedanceMuscleMapper:
         else:
             reg_weights = torch.ones(self.nm, dtype=torch.float32, device=device)
         self.reg_weights = reg_weights
-        self.reg_vec = float(reg) * reg_weights
+        self.base_reg_vec = float(reg) * reg_weights
+        self.muscle_names = tuple(kin.info.muscle_names)
+        bases = tuple(_strip_side_suffix(name) for name in self.muscle_names)
+        knee_set = set(KNEE_RECRUITMENT_BASES)
+        bi_set = set(BIARTICULAR_RECRUITMENT_BASES)
+        self.knee_mask = torch.tensor([1.0 if b in knee_set else 0.0 for b in bases], dtype=torch.float32, device=device)
+        self.bi_mask = torch.tensor([1.0 if b in bi_set else 0.0 for b in bases], dtype=torch.float32, device=device)
+        self.knee_muscle_names = tuple(n for n, b in zip(self.muscle_names, bases, strict=True) if b in knee_set)
+        self.bi_muscle_names = tuple(n for n, b in zip(self.muscle_names, bases, strict=True) if b in bi_set)
+        self.set_recruitment_preferences(
+            knee_target=recruitment_knee_target,
+            bi_multiplier=recruitment_bi_multiplier,
+        )
+
+    def set_recruitment_preferences(self, knee_target: float = 0.0, bi_multiplier: float = 1.0) -> None:
+        """Apply soft knee activation target ``k`` and two-joint weight multiplier ``b`` from immutable base weights."""
+        k, b = float(knee_target), float(bi_multiplier)
+        if not (np.isfinite(k) and 0.0 <= k <= 1.0):
+            raise ValueError(f"recruitment_knee_target must be finite and in [0, 1], got {knee_target}")
+        if not (np.isfinite(b) and b > 0.0):
+            raise ValueError(f"recruitment_bi_multiplier must be finite and > 0, got {bi_multiplier}")
+        self.recruitment_knee_target = k
+        self.recruitment_bi_multiplier = b
+        self.reg_vec = self.base_reg_vec if b == 1.0 else self.base_reg_vec * (1.0 + (b - 1.0) * self.bi_mask)
         self.register_eye = torch.diag(self.reg_vec)
+        self.a_pref = k * self.knee_mask
 
     def hill_gains(
         self, L: torch.Tensor, Ld: torch.Tensor, act: torch.Tensor | None = None
@@ -295,6 +346,8 @@ class ImpedanceMuscleMapper:
         Bt = Bn.transpose(-1, -2)
         H = torch.matmul(Bt, Bn) + self.register_eye
         g = torch.matmul(Bt, tn.unsqueeze(-1)).squeeze(-1)
+        if self.recruitment_knee_target > 0.0:
+            g = g + self.reg_vec * self.a_pref
         u_co = None
         if self.cocontract_scale > 0.0:
             excess_kp = torch.relu(torch.tanh(raw_kp))
