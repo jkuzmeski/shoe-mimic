@@ -259,3 +259,14 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     max_hours: float = 0.0
     """Stop after this much training wall-clock (the runner's clock: compilation, graph capture and checkpoints
     included, process start-up and data loading excluded), saving a final checkpoint. 0: no limit."""
+
+    # Optional Stage-2 resume / paired continuation controls (all default off; preserves v43 continuation behavior)
+    resume_overrides: dict[str, object] = field(default_factory=dict)
+    """Explicit config overrides to re-apply after ``runner.load()`` restores checkpoint ``NET_FIELDS`` and before
+    ``torch.compile`` or CUDA graph capture."""
+    resume_wm_warmup_iters: int = 0
+    """Additional world-model-only warmup iterations immediately after a training resume (0: off)."""
+    resume_pi_lr_mult: float | None = None
+    """Optional policy learning-rate multiplier override applied after resume (None: keep checkpoint/configured schedule)."""
+    resume_reset_pi_opt: bool = False
+    """Reinitialize the policy optimizer state on training resume instead of restoring ``ck['opt_pi']`` (False: keep)."""

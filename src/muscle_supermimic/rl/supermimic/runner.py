@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import copy
 import csv
+import hashlib
+import json
 import math
 import os
 import time
@@ -235,6 +237,11 @@ class SuperMimicRunner:
         self._build_networks()
         self.it, self.wall_offset, self.sim_steps = 0, 0.0, 0
         self._decay_at = None  # lr_decay_ret: the iteration the policy learning-rate decay was triggered at
+        self._resume_start_it: int | None = None
+        self._resume_wm_warmup_until: int | None = None
+        self.resume_provenance: dict | None = None
+        self.graphs = None
+        self._compiled = False
         self.mirror = None  # wm_mirror: the model's left-right maps (validated on the model here)
         if cfg.wm_mirror > 0:
             self.mirror = Mirror(self.cmd.kin, self.cmd.geo, tuple(self.cmd.touch_sensor.cfg.primary.pattern), device)
@@ -247,9 +254,54 @@ class SuperMimicRunner:
         # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
         f = lambda n, v: torch.full((n,), v)  # noqa: E731
         self.err_floor = torch.cat((f(3, 3e-3), f(3, 5e-3), f(3, 2e-2), f(3, 5e-2), f(self.nq, 3e-3), f(self.nq, 5e-2))).to(device)
-        comp = cfg.compile and str(device).startswith("cuda")
-        c = torch.compile if comp else (lambda fn: fn)
-        if comp and self.wm_shoe is not None:
+        # Defer torch.compile when resuming so load() + explicit overrides apply before compilation or graph capture.
+        self._setup_compiled(compile_enabled=False if cfg.resume else None)
+
+    NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "critic_shoe_info",
+                  "wm_structured", "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_shoe_material",
+                  "wm_contact_residual", "wm_contact_drift", "impedance_action", "impedance_tau_act",
+                  "impedance_zeta", "impedance_omega_n", "impedance_tau_cap_frac", "impedance_act_aware",
+                  "impedance_metabolic_reg", "impedance_metabolic_reg_clip", "impedance_pgd_iters",
+                  "impedance_reg", "impedance_cocontract_scale", "recruitment_knee_target",
+                  "recruitment_bi_multiplier")  # fmt: skip
+    ARCH_NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "critic_shoe_info",
+                       "wm_structured", "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_shoe_material",
+                       "wm_contact_residual", "wm_contact_drift", "impedance_action")  # fmt: skip
+    IMPEDANCE_NET_FIELDS = ("impedance_tau_act", "impedance_zeta", "impedance_omega_n", "impedance_tau_cap_frac",
+                            "impedance_act_aware", "impedance_metabolic_reg", "impedance_metabolic_reg_clip",
+                            "impedance_pgd_iters", "impedance_reg", "impedance_cocontract_scale",
+                            "recruitment_knee_target", "recruitment_bi_multiplier")  # fmt: skip
+    LEGACY_NET_DEFAULTS = {
+        "impedance_action": False,  # checkpoints before impedance used direct muscle excitation
+        "impedance_tau_act": 0.0,
+        "impedance_zeta": 0.7,
+        "impedance_omega_n": 15.0,
+        "impedance_tau_cap_frac": 0.35,
+        "impedance_act_aware": False,
+        "impedance_metabolic_reg": False,
+        "impedance_metabolic_reg_clip": (0.2, 6.0),
+        "impedance_pgd_iters": 8,
+        "impedance_reg": 1e-2,
+        "impedance_cocontract_scale": 0.0,
+        "recruitment_knee_target": 0.0,
+        "recruitment_bi_multiplier": 1.0,
+        "wm_shoe_prior": False,
+        "wm_contact_residual": False,
+        "wm_contact_drift": False,
+        "critic_shoe_info": False,
+    }
+
+    def _setup_compiled(self, compile_enabled: bool | None = None) -> None:
+        """Bind compiled or eager rollout/imagination callables (always called after resume overrides)."""
+        comp = (self.cfg.compile and str(self.device).startswith("cuda")) if compile_enabled is None else bool(compile_enabled)
+        self._compiled = comp
+        self._imp_call = None
+        if not comp:
+            self.wm_rollout = self._wm_rollout
+            self.imag_step = self._imag_step
+            self.wm_err, self.reward_term, self.critic_input = self._wm_err, self._reward_term, self._critic_input
+            return
+        if self.wm_shoe is not None:
             self.wm_shoe.contact_step = torch.compiler.disable(self.wm_shoe.contact_step)
             self.wm_shoe.advance_impulse = torch.compiler.disable(self.wm_shoe.advance_impulse)
             self.heads.kin.forward = torch.compiler.disable(self.heads.kin.forward)
@@ -266,17 +318,46 @@ class SuperMimicRunner:
                 self.impedance.geo.kin.forward_jacobian = torch.compiler.disable(self.impedance.geo.kin.forward_jacobian)
                 self._imp_call = torch.compile(self.impedance.__call__)
         else:
-            self.wm_rollout = c(self._wm_rollout)
-            self.imag_step = c(self._imag_step)
-        self.wm_err, self.reward_term, self.critic_input = c(self._wm_err), c(self._reward_term), c(self._critic_input)
+            self.wm_rollout = torch.compile(self._wm_rollout)
+            self.imag_step = torch.compile(self._imag_step)
+        self.wm_err = torch.compile(self._wm_err)
+        self.reward_term = torch.compile(self._reward_term)
+        self.critic_input = torch.compile(self._critic_input)
 
-    NET_FIELDS = ("wm_hidden", "enc_hidden", "dec_hidden", "latent_dim", "critic_hidden", "critic_shoe_info",
-                  "wm_structured", "wm_contact_head", "contact_head_hidden", "wm_shoe_prior", "wm_shoe_material",
-                  "wm_contact_residual", "wm_contact_drift", "impedance_action", "impedance_tau_act",
-                  "impedance_zeta", "impedance_omega_n", "impedance_tau_cap_frac", "impedance_act_aware",
-                  "impedance_metabolic_reg", "impedance_metabolic_reg_clip", "impedance_pgd_iters",
-                  "impedance_reg", "impedance_cocontract_scale", "recruitment_knee_target",
-                  "recruitment_bi_multiplier")  # fmt: skip
+    def _sync_noise_schedule(self) -> None:
+        tau_n = float(self.cfg.action_noise_tau)
+        if tau_n < 0.0:
+            raise ValueError(f"action_noise_tau must be >= 0, got {tau_n}")
+        self._noise_rho = math.exp(-self.uenv.step_dt / tau_n) if tau_n > 0.0 else 0.0
+        self._noise_innov = math.sqrt(max(0.0, 1.0 - self._noise_rho * self._noise_rho))
+        self._env_noise_scale = self._build_env_noise_scale()
+
+    def _make_adam(self, params, **kw):
+        c, dev = self.cfg, self.device
+        if c.cuda_graph:  # the learning rate a device tensor (filled every iteration), the step count on the GPU
+            return torch.optim.Adam(params, lr=torch.tensor(c.lr, device=dev), fused=True, capturable=True, **kw)
+        return torch.optim.Adam(params, lr=c.lr, **({"fused": True} if c.fused_adam else {}), **kw)
+
+    def _build_pi_optimizer(self):
+        c = self.cfg
+        if c.pi_opt == "muon":
+            return MuonAdam(
+                self.pi, [self.pi.enc, self.pi.dec], lr=c.lr, betas=(c.pi_beta1, 0.95),
+                fused=c.fused_adam, capturable=c.cuda_graph, momentum=c.muon_momentum,
+            )
+        return self._make_adam(self.pi.parameters(), betas=(c.pi_beta1, 0.95))
+
+    def _policy_update_enabled(self, it: int) -> bool:
+        if it < self.cfg.wm_only_iters:
+            return False
+        return self._resume_wm_warmup_until is None or it >= self._resume_wm_warmup_until
+
+    def _current_pi_lr_mult(self, it: int) -> float:
+        c = self.cfg
+        if self._decay_at is None:
+            return float(c.pi_lr_mult)
+        frac = min(1.0, max(0.0, (it - self._decay_at) / max(c.lr_decay_len, 1)))
+        return float(c.pi_lr_mult + (1.0 - c.pi_lr_mult) * frac)
 
     def _shoe_id(self, f: torch.Tensor) -> torch.Tensor:
         return self._clip_shoe_id[self.motion.clip_id[f]]
@@ -317,12 +398,7 @@ class SuperMimicRunner:
             )
             action_dim = 3 * self.impedance.nq
         self.action_dim = action_dim
-        tau_n = float(c.action_noise_tau)
-        if tau_n < 0.0:
-            raise ValueError(f"action_noise_tau must be >= 0, got {tau_n}")
-        self._noise_rho = math.exp(-self.uenv.step_dt / tau_n) if tau_n > 0.0 else 0.0
-        self._noise_innov = math.sqrt(max(0.0, 1.0 - self._noise_rho * self._noise_rho))
-        self._env_noise_scale = self._build_env_noise_scale()
+        self._sync_noise_schedule()
         self.imp_state_dim = action_dim if c.impedance_action and c.impedance_tau_act > 0 else 0
         foot_kin, shoe_prior, contact_dyn = None, None, None
         if c.wm_contact_head:
@@ -378,22 +454,13 @@ class SuperMimicRunner:
                 if isinstance(m, RunningNorm):
                     m.no_sync = c.no_sync
 
-        def adam(params, **kw):
-            if graph:  # the learning rate a device tensor (filled every iteration), the step count on the GPU
-                return torch.optim.Adam(params, lr=torch.tensor(c.lr, device=dev), fused=True, capturable=True, **kw)
-            return torch.optim.Adam(params, lr=c.lr, **({"fused": True} if c.fused_adam else {}), **kw)
-
         if c.wm_opt == "muon":
             self.opt_wm = MuonAdam(self.wm, [self.wm.net], lr=c.lr, betas=(0.9, 0.999), fused=c.fused_adam, capturable=graph,
                                    momentum=c.muon_momentum)  # fmt: skip
         else:
-            self.opt_wm = adam(self.wm.parameters())
-        if c.pi_opt == "muon":
-            self.opt_pi = MuonAdam(self.pi, [self.pi.enc, self.pi.dec], lr=c.lr, betas=(c.pi_beta1, 0.95), fused=c.fused_adam,
-                                   capturable=graph, momentum=c.muon_momentum)  # fmt: skip
-        else:
-            self.opt_pi = adam(self.pi.parameters(), betas=(c.pi_beta1, 0.95))
-        self.opt_v = adam(self.critic.parameters())
+            self.opt_wm = self._make_adam(self.wm.parameters())
+        self.opt_pi = self._build_pi_optimizer()
+        self.opt_v = self._make_adam(self.critic.parameters())
         # pi_ema: Polyak average of the policy (parameters and normalizer buffers), the deployed policy
         self.pi_avg, self._ema_n = None, 0
         if c.pi_ema > 0:  # device=dev: the update counter on the GPU too, so a captured EMA step advances it on replay
@@ -847,7 +914,7 @@ class SuperMimicRunner:
             c = self.cfg
             for _ in range(n_steps):
                 if self.collector.dep is not None:  # DEP alone until the policy's first update (or dep_init_steps)
-                    init = self.it < c.wm_only_iters if c.dep_init_steps < 0 else self.sim_steps < c.dep_init_steps * N
+                    init = (not self._policy_update_enabled(self.it)) if c.dep_init_steps < 0 else self.sim_steps < c.dep_init_steps * N
                     self.collector.dep_init.fill_(bool(init))
                 out = self.collector.step()
                 self.sim_steps += N
@@ -1052,7 +1119,7 @@ class SuperMimicRunner:
     def can_overlap_wm(self, it: int) -> bool:
         """overlap_wm: both update graphs are captured and the policy updates this iteration."""
         g = self.graphs
-        return (self.cfg.overlap_wm and it >= self.cfg.wm_only_iters and g is not None and g["wm"].graph is not None
+        return (self.cfg.overlap_wm and self._policy_update_enabled(it) and g is not None and g["wm"].graph is not None
                 and g["policy"].graph is not None)  # fmt: skip
 
     def _updates(self, it: int, agg: dict, wm_update, policy_update):
@@ -1073,7 +1140,7 @@ class SuperMimicRunner:
             for _ in range(c.wm_batches):
                 l, e8, et = wm_update()
         agg["wm"].append(l), agg["wm8"].append(e8), agg["wmt"].append(et)
-        if it >= c.wm_only_iters:
+        if self._policy_update_enabled(it):
             pl, vl, ir, gn, surv, clip = policy_update()
             if c.empty_cache and str(self.device).startswith("cuda"):
                 # hand the update's cached blocks back: MuJoCo-Warp allocates outside torch's pool when it steps
@@ -1088,7 +1155,7 @@ class SuperMimicRunner:
         col, g = self.collector, self.graphs
         if col is None or not col.overlap or col.graph is None or g is None or g["wm"].graph is None:
             return False
-        return it < self.cfg.wm_only_iters or g["policy"].graph is not None
+        return (not self._policy_update_enabled(it)) or g["policy"].graph is not None
 
     def iterate(self, it: int, n: int, stats: dict, agg: dict, wm_update, policy_update):
         """Collect n simulator steps, then the world-model and policy updates; with overlap_collect (once every graph
@@ -1120,6 +1187,8 @@ class SuperMimicRunner:
         del init_at_random_ep_len  # episodes already start at sampled reference frames
         c, u = self.cfg, self.uenv
         assert not u.cfg.auto_reset, "SuperMimic records terminal states: the training env needs auto_reset=False"
+        if c.compile and str(self.device).startswith("cuda") and not self._compiled:
+            self._setup_compiled(True)
         self.init_collection()
         self.update_reward_curriculum(self.it)
         logger = self._make_logger()
@@ -1142,9 +1211,7 @@ class SuperMimicRunner:
         for it in range(start_it, start_it + num_learning_iterations):
             self.update_reward_curriculum(it)
             lr = self.lr_at(it)
-            pi_mult = c.pi_lr_mult  # lr_decay_ret: ramps to 1 after the trigger
-            if self._decay_at is not None:
-                pi_mult = c.pi_lr_mult + (1.0 - c.pi_lr_mult) * min(1.0, (it - self._decay_at) / max(c.lr_decay_len, 1))
+            pi_mult = self._current_pi_lr_mult(it)
             for o, k in ((self.opt_wm, 1.0), (self.opt_pi, pi_mult), (self.opt_v, 1.0)):
                 set_lr(o, lr * k)
             step_acc += 1.0 / c.utd
@@ -1218,38 +1285,159 @@ class SuperMimicRunner:
               "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
         if self.critic_targ is not self.critic:
             ck["critic_targ"] = self.critic_targ.state_dict()
+        if self.resume_provenance is not None:
+            ck["resume_provenance"] = self.resume_provenance
         torch.save(ck, path + ".tmp")
         os.replace(path + ".tmp", path)
 
-    def load(self, path: str, load_cfg: dict | None = None, strict: bool = True, map_location=None):
+    def _recruitment_summary(self) -> dict | None:
+        if self.impedance is None:
+            return None
+        imp = self.impedance
+        return {
+            "recruitment_knee_target": imp.recruitment_knee_target,
+            "recruitment_bi_multiplier": imp.recruitment_bi_multiplier,
+            "knee_mask_count": int(imp.knee_mask.sum().item()),
+            "bi_mask_count": int(imp.bi_mask.sum().item()),
+            "knee_muscles": list(imp.knee_muscle_names),
+            "bi_muscles": list(imp.bi_muscle_names),
+        }
+
+    def _record_resume_provenance(
+        self,
+        ckpt_path: str,
+        ckpt_sha256: str,
+        ck: dict,
+        eff_overrides: dict[str, object],
+    ) -> dict:
+        saved_cfg = dict(ck.get("cfg") or {})
+        effective_cfg = asdict(self.cfg)
+        defaults_cfg = asdict(SuperMimicRunnerCfg())
+        diff = _compute_config_diff(saved_cfg, effective_cfg, defaults_cfg, self.LEGACY_NET_DEFAULTS)
+        provenance = {
+            "source_checkpoint": ckpt_path,
+            "source_checkpoint_sha256": ckpt_sha256,
+            "source_iteration": int(ck["iteration"]),
+            "source_sim_steps": int(ck["sim_steps"]),
+            "source_wall_time": float(ck["wall_time"]),
+            "resumed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "resume_overrides": {k: _norm_cfg_value(v) for k, v in sorted(eff_overrides.items())},
+            "stage2_controls": {
+                "resume_wm_warmup_iters": int(self.cfg.resume_wm_warmup_iters),
+                "resume_wm_warmup_until": self._resume_wm_warmup_until,
+                "resume_pi_lr_mult": None if self.cfg.resume_pi_lr_mult is None else float(self.cfg.resume_pi_lr_mult),
+                "resume_reset_pi_opt": bool(self.cfg.resume_reset_pi_opt),
+            },
+            "config_diff": diff,
+            "effective_recruitment": self._recruitment_summary(),
+            "effective_lr": {
+                "base_lr": float(self.lr_at(self.it)),
+                "opt_wm_lr": float(self.opt_wm.param_groups[0]["lr"]),
+                "opt_pi_lr": float(self.opt_pi.param_groups[0]["lr"]),
+                "opt_v_lr": float(self.opt_v.param_groups[0]["lr"]),
+                "pi_lr_mult": float(self._current_pi_lr_mult(self.it)),
+            },
+        }
+        self.resume_provenance = provenance
+        print(
+            f"[Resume] source={ckpt_path} sha256={ckpt_sha256} "
+            f"it={provenance['source_iteration']} sim_steps={provenance['source_sim_steps']}",
+            flush=True,
+        )
+        if eff_overrides:
+            print(f"[Resume] overrides={json.dumps(provenance['resume_overrides'], sort_keys=True)}", flush=True)
+        diff_items = ", ".join(f"{k}: {v['saved']!r} -> {v['effective']!r}" for k, v in diff.items())
+        print(f"[Resume] config_diff ({len(diff)} keys): {diff_items or 'none'}", flush=True)
+        if self.log_dir:
+            os.makedirs(self.log_dir, exist_ok=True)
+            prov_path = os.path.join(self.log_dir, "resume-provenance.json")
+            with open(prov_path, "w", encoding="utf-8") as fh:
+                json.dump(provenance, fh, indent=2)
+                fh.write("\n")
+        return provenance
+
+    def load(
+        self,
+        path: str,
+        load_cfg: dict | None = None,
+        strict: bool = True,
+        map_location=None,
+        overrides: dict[str, object] | None = None,
+    ):
+        ckpt_path = os.path.abspath(str(path))
+        ckpt_sha256 = sha256_file(ckpt_path)
         ck = torch.load(path, map_location=map_location or self.device, weights_only=False)
         saved = {k: tuple(v) if isinstance(v, list) else v for k, v in ck["cfg"].items() if k in self.NET_FIELDS}
-        saved.setdefault("impedance_action", False)  # checkpoints before impedance used direct muscle excitation
-        saved.setdefault("impedance_tau_act", 0.0)
-        saved.setdefault("impedance_zeta", 0.7)
-        saved.setdefault("impedance_omega_n", 15.0)
-        saved.setdefault("impedance_tau_cap_frac", 0.35)
-        saved.setdefault("impedance_act_aware", False)
-        saved.setdefault("impedance_metabolic_reg", False)
-        saved.setdefault("impedance_metabolic_reg_clip", (0.2, 6.0))
-        saved.setdefault("impedance_pgd_iters", 8)
-        saved.setdefault("impedance_reg", 1e-2)
-        saved.setdefault("impedance_cocontract_scale", 0.0)
-        saved.setdefault("recruitment_knee_target", 0.0)
-        saved.setdefault("recruitment_bi_multiplier", 1.0)
-        saved.setdefault("wm_shoe_prior", False)
-        saved.setdefault("wm_contact_residual", False)
-        saved.setdefault("wm_contact_drift", False)
-        saved.setdefault("critic_shoe_info", False)
-        if any(saved[k] != getattr(self.cfg, k) for k in saved):  # e.g. play/eval with the registered default cfg
-            for k, v in saved.items():
-                setattr(self.cfg, k, v)
-            self._build_networks()
-        if load_cfg is not None and set(load_cfg) <= {"actor"}:  # ms-eval, play: the deployed policy only
+        for k, v in self.LEGACY_NET_DEFAULTS.items():
+            saved.setdefault(k, v)
+        actor_only = load_cfg is not None and set(load_cfg) <= {"actor"}
+        if actor_only:  # ms-eval, play: the deployed policy only
+            if any(saved[k] != getattr(self.cfg, k) for k in saved):
+                for k, v in saved.items():
+                    setattr(self.cfg, k, v)
+                self._build_networks()
             self.deployed.load_state_dict(ck["pi"], strict=strict)
+            if overrides:
+                k_ov = overrides.get("recruitment_knee_target")
+                b_ov = overrides.get("recruitment_bi_multiplier")
+                if k_ov is not None or b_ov is not None:
+                    self.apply_recruitment_overrides(knee_target=k_ov, bi_multiplier=b_ov)
             return ck
+
         if any(bool(ck["cfg"].get(key)) != getattr(self.cfg, key) for key in ("wm_shoe_contact", "wm_shoe_impulse", "wm_contact_head")):
             raise ValueError("Resuming training requires matching the checkpoint's shoe contact mode")
+
+        cfg_names = {f.name for f in fields(SuperMimicRunnerCfg)}
+        raw_overrides = {**dict(self.cfg.resume_overrides or {}), **dict(overrides or {})}
+        eff_overrides: dict[str, object] = {}
+        for k, v in raw_overrides.items():
+            if k not in cfg_names:
+                raise ValueError(f"Unknown resume override field: {k!r}")
+            eff_overrides[k] = tuple(v) if isinstance(v, list) else v
+
+        target_net = dict(saved)
+        for k, v in eff_overrides.items():
+            if k in self.ARCH_NET_FIELDS and _norm_cfg_value(v) != _norm_cfg_value(saved[k]):
+                raise ValueError(
+                    f"Cannot override architectural checkpoint field {k!r} on resume: saved={saved[k]!r}, override={v!r}"
+                )
+            if k == "impedance_tau_act" and saved["critic_shoe_info"] and (float(v) > 0.0) != (float(saved["impedance_tau_act"]) > 0.0):
+                raise ValueError(
+                    f"Cannot toggle impedance_tau_act across 0 with critic_shoe_info=True: saved={saved[k]!r}, override={v!r}"
+                )
+            if k in self.IMPEDANCE_NET_FIELDS and not saved["impedance_action"]:
+                raise ValueError(f"Resume override {k!r} requires an impedance-action checkpoint")
+            if k in target_net:
+                target_net[k] = v
+
+        diff_net = [k for k in target_net if target_net[k] != getattr(self.cfg, k)]
+        rec_keys = {"recruitment_knee_target", "recruitment_bi_multiplier"}
+        if diff_net and set(diff_net) <= rec_keys and self.impedance is not None:
+            self.impedance.set_recruitment_preferences(
+                knee_target=float(target_net["recruitment_knee_target"]),
+                bi_multiplier=float(target_net["recruitment_bi_multiplier"]),
+            )
+            self.cfg.recruitment_knee_target = self.impedance.recruitment_knee_target
+            self.cfg.recruitment_bi_multiplier = self.impedance.recruitment_bi_multiplier
+        elif diff_net:
+            for k, v in target_net.items():
+                setattr(self.cfg, k, v)
+            self._build_networks()
+        elif self.impedance is not None and (
+            self.impedance.recruitment_knee_target != float(target_net["recruitment_knee_target"])
+            or self.impedance.recruitment_bi_multiplier != float(target_net["recruitment_bi_multiplier"])
+        ):
+            self.impedance.set_recruitment_preferences(
+                knee_target=float(target_net["recruitment_knee_target"]),
+                bi_multiplier=float(target_net["recruitment_bi_multiplier"]),
+            )
+
+        for k, v in eff_overrides.items():
+            if k not in self.NET_FIELDS:
+                setattr(self.cfg, k, v)
+        self.cfg.resume_overrides = dict(eff_overrides)
+        self._sync_noise_schedule()
+
         self.pi.load_state_dict(ck.get("pi_live", ck["pi"]), strict=strict)
         if self.pi_avg is not None:
             if ck.get("pi_avg") is not None:
@@ -1262,11 +1450,15 @@ class SuperMimicRunner:
         if "inc_norm.mean" not in wm_sd:  # a checkpoint of the code before inc_norm: its out_norm is the increments' normalizer
             wm_sd = {**wm_sd, **{f"inc_norm.{k}": wm_sd[f"out_norm.{k}"] for k in ("mean", "var", "count")}}
         self.wm.load_state_dict(wm_sd, strict=strict)
+        self._wm_sync = None
+        self.sync_wm_imag()
         self.critic.load_state_dict(ck["critic"], strict=strict)
         if self.critic_targ is not self.critic:
             self.critic_targ.load_state_dict(ck.get("critic_targ", ck["critic"]), strict=strict)
         self.graphs = None  # cuda_graph: the optimizer states below are new tensors, so a captured update would be stale
-        for k in ("opt_wm", "opt_pi", "opt_v"):
+        self.collector = None
+        opt_keys = ("opt_wm", "opt_v") if self.cfg.resume_reset_pi_opt else ("opt_wm", "opt_pi", "opt_v")
+        for k in opt_keys:
             o = getattr(self, k)
             lr_t = [g["lr"] for g in o.param_groups]
             o.load_state_dict(ck[k])
@@ -1274,6 +1466,9 @@ class SuperMimicRunner:
                 if torch.is_tensor(lr0) and g["lr"] is not lr0:
                     lr0.fill_(float(g["lr"]))
                     g["lr"] = lr0
+        if self.cfg.resume_reset_pi_opt:
+            self.opt_pi = self._build_pi_optimizer()
+
         self.it, self.wall_offset, self.sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
         ctrl = ck.get("ctrl") or {}
         self._decay_at = ctrl.get("decay_at")
@@ -1283,6 +1478,26 @@ class SuperMimicRunner:
         if ctrl.get("focus_q") is not None:
             self.cmd.set_focus(ctrl["focus_q"].to(self.device), ctrl["focus_share"])
         self.probe_fail = ctrl.get("probe_fail", float("nan"))
+
+        # Optional Stage-2 resume controls (all default off -> exact v43 continuation behavior).
+        self._resume_start_it = int(self.it)
+        warmup_iters = int(self.cfg.resume_wm_warmup_iters)
+        if warmup_iters < 0:
+            raise ValueError(f"resume_wm_warmup_iters must be >= 0, got {warmup_iters}")
+        self._resume_wm_warmup_until = (self._resume_start_it + warmup_iters) if warmup_iters > 0 else None
+        if self.cfg.resume_pi_lr_mult is not None:
+            pi_mult_ov = float(self.cfg.resume_pi_lr_mult)
+            if not (math.isfinite(pi_mult_ov) and pi_mult_ov > 0.0):
+                raise ValueError(f"resume_pi_lr_mult must be finite and > 0, got {self.cfg.resume_pi_lr_mult}")
+            self.cfg.pi_lr_mult = pi_mult_ov
+            if self.cfg.lr_decay_ret <= 0.0:
+                self._decay_at = None
+            set_lr(self.opt_pi, self.lr_at(self.it) * self._current_pi_lr_mult(self.it))
+        elif self.cfg.resume_reset_pi_opt:
+            set_lr(self.opt_pi, self.lr_at(self.it) * self._current_pi_lr_mult(self.it))
+
+        self._setup_compiled()
+        self._record_resume_provenance(ckpt_path, ckpt_sha256, ck, eff_overrides)
         return ck
 
     def apply_recruitment_overrides(
@@ -1298,14 +1513,11 @@ class SuperMimicRunner:
         self.impedance.set_recruitment_preferences(knee_target=k, bi_multiplier=b)
         self.cfg.recruitment_knee_target = self.impedance.recruitment_knee_target
         self.cfg.recruitment_bi_multiplier = self.impedance.recruitment_bi_multiplier
-        return {
-            "recruitment_knee_target": self.impedance.recruitment_knee_target,
-            "recruitment_bi_multiplier": self.impedance.recruitment_bi_multiplier,
-            "knee_mask_count": int(self.impedance.knee_mask.sum().item()),
-            "bi_mask_count": int(self.impedance.bi_mask.sum().item()),
-            "knee_muscles": list(self.impedance.knee_muscle_names),
-            "bi_muscles": list(self.impedance.bi_muscle_names),
-        }
+        self.graphs = None
+        self.collector = None
+        if self._compiled:
+            self._setup_compiled(True)
+        return self._recruitment_summary()
 
     def get_inference_policy(self, device=None):
         pi = self.deployed
@@ -1370,6 +1582,48 @@ class SuperMimicRunner:
                 wb.log({f"train/{k}": v for k, v in row.items()}, step=row["iteration"])
 
         return log
+
+
+def sha256_file(path: str | os.PathLike[str]) -> str:
+    """Return lowercase SHA256 hex digest of a file using streaming reads."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _norm_cfg_value(v):
+    if isinstance(v, tuple):
+        return [_norm_cfg_value(x) for x in v]
+    if isinstance(v, list):
+        return [_norm_cfg_value(x) for x in v]
+    if isinstance(v, dict):
+        return {str(k): _norm_cfg_value(val) for k, val in sorted(v.items())}
+    return v
+
+
+def _compute_config_diff(
+    saved_cfg: dict,
+    effective_cfg: dict,
+    defaults_cfg: dict,
+    legacy_net_defaults: dict,
+) -> dict[str, dict[str, object]]:
+    """Compute exact saved-vs-effective config diff, ignoring new default-off fields absent from legacy checkpoints."""
+    saved = dict(saved_cfg)
+    for k, v in legacy_net_defaults.items():
+        saved.setdefault(k, v)
+    diff: dict[str, dict[str, object]] = {}
+    for k in sorted(set(saved) | set(effective_cfg)):
+        in_saved = k in saved
+        s_val = _norm_cfg_value(saved.get(k))
+        e_val = _norm_cfg_value(effective_cfg.get(k))
+        if not in_saved and e_val == _norm_cfg_value(defaults_cfg.get(k)):
+            continue
+        if s_val == e_val:
+            continue
+        diff[k] = {"saved": s_val, "effective": e_val}
+    return diff
 
 
 def _nanmean(x: list[float]) -> float:

@@ -342,6 +342,27 @@ TRAINING_PRESETS["v43_corridor"] = {
 }
 
 
+RESUME_OVERRIDABLE_FIELDS: tuple[str, ...] = (
+    "impedance_metabolic_reg",
+    "impedance_metabolic_reg_clip",
+    "impedance_pgd_iters",
+    "impedance_reg",
+    "impedance_cocontract_scale",
+    "impedance_tau_cap_frac",
+    "impedance_omega_n",
+    "impedance_zeta",
+    "impedance_tau_act",
+    "recruitment_knee_target",
+    "recruitment_bi_multiplier",
+    "critic_shoe_info",
+    "action_noise",
+    "action_noise_tau",
+    "action_noise_min_frac",
+    "wm_batch",
+    "pi_batch",
+)
+
+
 def apply_impedance_args(agent_cfg, args: argparse.Namespace) -> None:
     """Apply explicit/preset physiological impedance overrides onto ``SuperMimicRunnerCfg``."""
     specs = (
@@ -361,6 +382,29 @@ def apply_impedance_args(agent_cfg, args: argparse.Namespace) -> None:
         val = getattr(args, name, None)
         if val is not None:
             setattr(agent_cfg, name, caster(val))
+
+
+def collect_resume_overrides(args: argparse.Namespace, agent_cfg) -> dict[str, object]:
+    """Collect explicit CLI overrides to preserve across ``runner.load()`` during training resume."""
+    explicit = getattr(args, "_explicit_cli_keys", frozenset())
+    overrides: dict[str, object] = {}
+    for key in RESUME_OVERRIDABLE_FIELDS:
+        if key in explicit and getattr(args, key, None) is not None and hasattr(agent_cfg, key):
+            overrides[key] = getattr(agent_cfg, key)
+    return overrides
+
+
+def apply_resume_args(agent_cfg, args: argparse.Namespace) -> dict[str, object]:
+    """Apply seed, Stage-2 resume controls, and explicit post-load overrides onto ``SuperMimicRunnerCfg``."""
+    seed = getattr(args, "seed", None)
+    if seed is not None:
+        agent_cfg.seed = int(seed)
+    agent_cfg.resume_wm_warmup_iters = int(getattr(args, "resume_wm_warmup_iters", 0))
+    pi_lr_mult = getattr(args, "resume_pi_lr_mult", None)
+    agent_cfg.resume_pi_lr_mult = None if pi_lr_mult is None else float(pi_lr_mult)
+    agent_cfg.resume_reset_pi_opt = bool(getattr(args, "resume_reset_pi_opt", False))
+    agent_cfg.resume_overrides = collect_resume_overrides(args, agent_cfg) if agent_cfg.resume else {}
+    return agent_cfg.resume_overrides
 
 
 def combined_mount(fr3_cal: dict, dev3_cal: dict) -> dict:
@@ -842,6 +886,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--motion-file", type=Path, default=None, help="Optional explicit clip list for evaluation")
     parser.add_argument("--resume-checkpoint", type=Path, default=None)
+    parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed override (default: keep agent.yaml seed)")
+    parser.add_argument(
+        "--resume-wm-warmup-iters",
+        type=int,
+        default=0,
+        help="Optional Stage-2 world-model-only warmup iterations immediately after resume (0: off)",
+    )
+    parser.add_argument(
+        "--resume-pi-lr-mult",
+        type=float,
+        default=None,
+        help="Optional Stage-2 policy LR multiplier override on resume (default: keep checkpoint schedule)",
+    )
+    parser.add_argument(
+        "--resume-reset-pi-opt",
+        action="store_true",
+        default=False,
+        help="Optional Stage-2 policy optimizer state reset on resume (default: keep checkpoint optimizer state)",
+    )
     parser.add_argument("--stress-steps", type=int, default=0)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--no-material", action="store_true", help="Disable per-shoe 14D material descriptor ablation")
@@ -1025,6 +1088,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_arg_parser()
     ns = parser.parse_args(argv)
+    explicit_keys = frozenset(vars(ns).keys())
     resolved = dict(LEGACY_REWARD_DEFAULTS)
     if ns.preset is not None:
         resolved.update(TRAINING_PRESETS[ns.preset])
@@ -1032,6 +1096,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     for key, val in resolved.items():
         if key not in explicit:
             setattr(ns, key, val)
+    ns._explicit_cli_keys = explicit_keys
     return ns
 
 
@@ -1040,6 +1105,17 @@ def main():
     args = parse_args()
 
     checkpoint = None
+    has_stage2_resume_flag = (
+        args.resume_wm_warmup_iters > 0
+        or args.resume_pi_lr_mult is not None
+        or args.resume_reset_pi_opt
+    )
+    if has_stage2_resume_flag and not args.resume_checkpoint:
+        parser.error("Stage-2 resume flags require --resume-checkpoint")
+    if args.resume_wm_warmup_iters < 0:
+        parser.error("--resume-wm-warmup-iters must be >= 0")
+    if args.resume_pi_lr_mult is not None and not (np.isfinite(args.resume_pi_lr_mult) and args.resume_pi_lr_mult > 0.0):
+        parser.error("--resume-pi-lr-mult must be finite and > 0")
     if args.resume_checkpoint:
         checkpoint = args.resume_checkpoint.resolve()
         if args.eval_checkpoint or args.eval_checkpoints or args.smoke or args.stress_steps:
@@ -1271,6 +1347,7 @@ def main():
     if cfg.agent.resume:
         cfg.agent.load_run = re.escape(checkpoint.parent.name) + r"\Z"
         cfg.agent.load_checkpoint = re.escape(checkpoint.name) + r"\Z"
+    apply_resume_args(cfg.agent, args)
     cfg.agent.upload_model = False
     cfg.agent.max_iterations = args.iterations
     cfg.agent.run_name = args.out.name
