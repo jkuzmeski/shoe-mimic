@@ -682,3 +682,364 @@ While absolute pooled WM accuracy is high on vertical/AP GRF (`R_Jz` `r = 0.995�
    - *Stale bare COM in world-model contact/dynamics:* `WorldModelShoeContact.com` (`shoe_contact.py:1411`) and `ShoeImpulseDynamics` (`kinematics.py:279-282`) read un-updated `mj_model.body_ipos` rather than combined shoe-mass `c_tot` (`13.5–15.8 mm` COM error → `13.5–15.7 N·m` torque error at `1000 N Fz`); `WorldModelShoeContact` also binds only `contact.feet` (group 0).
    - *Unmatched `inv_cos` in WM shoe prior:* `_shoe_prior_fwd_chunk` (`shoe_contact.py:1663,1719,1736`) and `networks.py:318,326,340` multiply both `pen` and `fn` by `1 / max(up_z, 0.45)` even though live `ColumnBed` does not, producing a **4.03× Fz blow-up** (`1360.9` vs. `337.3 N`) at `65°` pitch.
 3. **Repo hygiene:** `D:\Biomotions\digital-shoe\outputs\v41-friction-review\` is untracked and preserved intact; `D:\Biomotions\digital-shoe` remains uncommitted alongside the pre-existing `digital_instron` refactor pending commit instructions.
+
+## 12 December 2026 · Codex review of v42 and recommendation for Neon
+
+**Final matched score from the completed held-out-only evaluation.** Use each run's `audit_summary.json` field `power_delta_pct.ho_uu`, the contrast of the mean shoe powers across the last three checkpoints. Both runners favor FR3. Mean absolute error rose from 1.68 to 1.73 percentage points. The two-runner pilot does not establish a reliable difference between versions.
+
+| Runner | Same-day PRE | v41 | v42 | v42 error |
+|---|---:|---:|---:|---:|
+| F06 | +0.219% | +1.557% | +1.054% | +0.835 pp |
+| F11 | +4.383% | +2.365% | +1.752% | −2.631 pp |
+
+F06 is close to the boundary. At 8k the separate held-out batch gives +1.181% versus +1.252% when evaluated alongside training clips. Use the same preselected batching and checkpoint rule across versions. The remaining analysis cross-checks the held-out clips in the all-clip batch.
+
+**Use matched tests as the primary score per John.** Compare each shoe on its own measured motion. Keep swaps for diagnosing the mechanism. The matched test includes shoe-specific motion and calibration, so successful prediction here would still require both shoe trials as inputs. A prospective recommendation from one baseline run needs separate validation.
+
+I used the same held-out clip keys from each run's all-clip evaluations. For each checkpoint, average gross power within each shoe, calculate 100 × (Dev3 − FR3) / FR3, then average the three percentages. Positive favors FR3. These numbers can differ slightly from the separate held-out-only batch and from reference-speed CoT. The target is an absolute error of at most 1 percentage point against same-day PRE gross power.
+
+| Runner | PRE | v41 mean | v42 7k | v42 7.5k | v42 8k | v42 mean | Mean error |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| F06 | +0.219% | +1.521% | +0.800% | +1.158% | +1.252% | +1.070% | +0.851 pp |
+| F11 | +4.383% | +2.453% | +1.687% | +1.464% | +1.838% | +1.663% | −2.720 pp |
+
+The model favors FR3 for both runners and ranks F11 higher. The measured separation is 4.164 pp. The model separation shrank from 0.932 to 0.593 pp. Mean absolute error increased from 1.62 to 1.79 pp. F06 passes on the average and narrowly misses at 8k in this batch. F11 misses at all three checkpoints. Two runners cannot establish a useful correlation. All held-out clips finished. One F11 Dev3 training clip failed in the 7k evaluation.
+
+**What changed on F11.** The only held-out FR3 recording is trial 2. Against that same reference, the three-checkpoint Dev3 trial 1 contrast fell from +3.28% to +1.38%, while trial 2 rose from +1.63% to +1.94%. Both v42 estimates still fall short of the overall PRE result. Do not exclude either trial. The mean Dev3 minus FR3 gross power difference fell from 412 to 294 mW/kg. The quadriceps term fell from 220 to 146 mW/kg. This identifies where to look without proving a muscular cause.
+
+**Friction and registration.** This supersedes the implementation status above. Digital Shoe 8e3111d includes the friction state, toe replay and pivot changes. ShoeMimic 2b6c00d and 00b3131 wire the transverse compliance option, revise the contact prior and change registration and height fitting. Both shoe profiles enable the option in the v42 run files. The earlier frozen v41 experiment improved lateral force on prescribed motion but worsened live held-out lateral RMSE when the policy could adapt. At 8k after retraining, held-out mean per-clip vertical RMSE improved from 214 to 171 N on F06 and 217 to 184 N on F11. Lateral RMSE improved from 56.6 to 53.7 N and 91.5 to 84.5 N respectively. Multiple changes landed together. None of these comparisons isolates friction.
+
+### Next work for Neon
+
+1. Fix timing alignment in scripts/ingest_subject.py before recalibrating. Lines 1834, 1872 and 1927 compare an instantaneous reference sample to the mean of the following 20 physics samples. An identical synthetic ramp through the timing function returned −4.75 ms at both touchdown and toe-off and zero duration error. Compare equivalent windows or interpolate the measured force onto the simulation time grid. Check the resulting height shifts before claiming an explanation for the metabolic error. Count limited and invalid steps inside the replay loop. Lines 1925–1926 only inspect the final substep. Remove the fallback to held-out clips at line 1944 for evaluation runs. All four current fit lists used training clips.
+2. With frozen policies, align the F11 trial windows and compare knee moment, knee work, quadriceps cost, contact timing and speed by trial against v41. Keep all trials in the main result. Show trial 2 against trial 2 as a sensitivity check. Check whether the measured knee changes support the simulated loss in quadriceps cost.
+3. Keep the v42 geometry as a candidate. If a training comparison is warranted, isolate transverse compliance on versus off with identical registration, calibration files, seed, transitions and evaluation windows. Defer the rigid-bed change until this comparison is interpretable. Report per-runner matched errors, direction and trial spread.
+
+Evidence is in logs/subjects/{F06,F11}/{v41-fix12-knee-8k,v42-anat-dynz-tfc-8k}/eval_all/model_{007000,007500,008000}/metabolics/metabolics.json under per_clip and umberger2010_uchida2016.gross_power_w_kg, alongside holdout-metrics.json. Earlier friction experiments are in D:/Biomotions/digital-shoe/outputs/v41-friction-review/.
+
+## 12 December 2026 · What the v42 controller optimizes
+
+**Recommendation for John and Neon.** Check the critic against live running before changing reward weights or shoe geometry. The actor optimizes a weighted combination of tracking, effort, metabolic economy and expected future reward. A better score can coexist with a worse individual shoe prediction. Keep the matched, held-out gross power difference against same-day PRE as the primary endpoint. Keep PRE outside training and checkpoint selection.
+
+### What the optimizer can change
+
+- The policy adjusts equilibrium joint angles, stiffness and damping around the next reference frame. A 16-iteration constrained solver allocates muscle activity to approximate those joint torques. It penalizes squared activation with fixed muscle-specific weights derived from mass and fibre type. The weights are clipped before renormalization. The explicit co-contraction command is disabled. Co-contraction can still occur. Recruitment alternatives for the same torque are constrained by this inner solver. See [impedance.py](../src/muscle_supermimic/tasks/tracking/mdp/impedance.py#L189) and [allocation](../src/muscle_supermimic/tasks/tracking/mdp/impedance.py#L271).
+- The actor differentiates through 16 predicted steps of 10 ms each. Each step rewards matching the motion and forces, small squared activation and low instantaneous energy per metre. It uses gross power divided by instantaneous projected speed with a 1 m/s floor, then applies an exponential with scale 4.5 J/kg/m. The metabolic weight is 2.2 of 29.2 total. The critic estimates subsequent return, discounted by 0.99^16 ≈ 0.851. It learns from imagined transitions. See [metabolic reward](../src/muscle_supermimic/tasks/tracking/mdp/heads.py#L450) and [actor and critic updates](../src/muscle_supermimic/rl/supermimic/runner.py#L676).
+- The learned contact model gets the shoe ID. The critic gets the policy observations, goal and reference errors. It lacks an explicit shoe identity and the filtered impedance command carried into the next simulated step. Motion and touch provide indirect cues. Test whether those cues suffice before adding inputs.
+- The energy term acts separately on every step. It never compares FR3 and Dev3. The exponential gives a smaller marginal incentive to reduce a costly burst than an equivalent energy saving during an inexpensive phase, at equal speed. The critic can compensate across phases. That possibility motivates a direct test.
+
+### Same matched strides, different scoring
+
+From the saved held-out-only rollouts at 7k, 7.5k and 8k, I reconstructed the training power estimate and compared it with the evaluator using recorded compliant-tendon states. I averaged within each shoe and took the percentage difference of mean powers. These 42 clip/checkpoint observations come from seven held-out recordings across two versions. Excitations and velocities were reconstructed from saved activations and poses. The proxy is a diagnostic approximation to the training computation.
+
+| Runner | Version | Evaluator FR3 / Dev3 (W/kg) | Evaluator contrast | Training power proxy contrast | PRE |
+|---|---|---:|---:|---:|---:|
+| F06 | v41 | 12.987 / 13.189 | +1.56% | +1.68% | +0.22% |
+| F06 | v42 | 12.967 / 13.103 | +1.05% | +1.08% | +0.22% |
+| F11 | v41 | 16.782 / 17.179 | +2.37% | +2.23% | +4.38% |
+| F11 | v42 | 17.640 / 17.949 | +1.75% | +1.58% | +4.38% |
+
+F11's simulated FR3 cost rose by 0.858 W/kg and Dev3 by 0.770 W/kg. That eroded the contrast. The reconstructed v42 power proxy ran roughly 11–13% high in absolute terms, but substituting the evaluator changed the two contrasts by just 0.03 and 0.17 pp. A scoring substitution alone looks unlikely to recover the missing F11 effect. This check cannot validate the proxy's gradients.
+
+In F11's training log, comparing the 500-iteration windows ending at 6k and 8k, mean normalized simulator reward increased from 0.6748 to 0.6869 while its metabolic contribution fell from 0.02750 to 0.02712 and effort fell from 0.02157 to 0.02123. The training states vary, so these are descriptive trends. The standard [evaluation loader](../src/muscle_supermimic/tasks/tracking/scripts/evaluate.py#L79) only updates existing reward terms. In the v42 evaluation build I counted 13 terms with a maximum of 0.255 versus 15 and 0.292 during training. Metabolic cost and passive MTP tracking were missing from evaluation return. The separate matched power computation is unaffected. Restore those two terms and assert weight and parameter parity before comparing returns.
+
+### Which terms drive the policy gradient?
+
+I rebuilt the 15-term objective and differentiated the frozen v42 policy and world model without updating parameters. Each checkpoint uses 75 starts per held-out clip, sampled every 30 ms from about 1.0 to 3.25 seconds. Each start produces a 16-step prediction. These are overlapping windows, 300 starts for F06 and 225 for F11. The table reports each component's signed projection onto the total return gradient, 100 × dot(component, total) / dot(total, total). Negative means an infinitesimal step along the total gradient would locally reduce that component. The last column compares the energy and critic directions directly.
+
+| Runner | Iteration | Motion and speed | GRF | Effort | Direct energy | Critic | Energy vs critic cosine |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| F06 | 7000* | 10.4% | 2.9% | 0.5% | −0.2% | 86.5% | −0.26 |
+| F06 | 7500 | 19.0% | 5.2% | −0.1% | −0.4% | 76.3% | −0.18 |
+| F06 | 8000 | 10.5% | 13.0% | 0.1% | −0.02% | 76.5% | −0.24 |
+| F11 | 7000 | 13.8% | 5.2% | −0.9% | −3.7% | 85.5% | −0.43 |
+| F11 | 7500 | 3.9% | 1.7% | −0.4% | −0.7% | 95.6% | −0.22 |
+| F11 | 8000 | 18.6% | 10.9% | 1.4% | +4.0% | 65.1% | +0.08 |
+
+*F06 at 7k reached an early termination in the unaveraged rollout probe. I collected its starting states with the deployed averaged policy and then used the unaveraged policy for differentiation. Other probes used the unaveraged policy throughout. Standard held-out evaluations use the averaged policy.
+
+The critic term dominated all six probes. It represents future tracking, energy and survival together. It can legitimately sacrifice immediate energy to save more later. The table measures local gradients before state and parameter clipping, optimizer transformations and policy averaging. It cannot assign a percentage of the actual training update to economy or prove the critic is wrong. A separate linear gross-power penalty divided by reference speed had a cosine of 0.92–0.94 with the current direct energy gradient. Changing this formula also changes magnitude substantially, so match the slope before comparing.
+
+### Test the critic first
+
+1. **Verify the return calculation.** Restore the full saved training reward specification in the evaluator. Log separate component sums for motion, forces, effort and metabolism. Check that replaying identical states and actions gives the same per-step values in collection, imagination scoring and evaluation. Keep the separately scored gross-power endpoint.
+2. **Check the critic on real simulator continuations.** On matched training clips at fixed stance and swing phases, save complete live states including the shoe, tendon and filtered impedance histories. Apply small positive and negative perturbations along the energy and critic gradient directions, scaled to the same RMS change in excitation. Run the frozen controller from each snapshot through the next complete stride. Compare predicted versus realized differences in discounted return, gross power, speed, foot placement and GRFs. Report results by runner, shoe and phase. Use repeated initial states and common perturbations, and verify the unperturbed reset reproduces the original continuation. Separate world-model errors over the first 16 steps from errors in the predicted continuation.
+3. **Choose one intervention from that evidence.** If the model predicts the first 16 steps well but the critic repeatedly ranks the continuations incorrectly, test giving the critic the shoe profile and filtered control state while preserving the actor and physics. If the first steps already disagree, fix the world model before lengthening the horizon. If both are accurate but energy incentives remain too weak, compare a slope-matched linear gross-power cost at reference speed against the present reward. Keep the speed constraint, identical initialization, matched simulator transitions, checkpoints and calibration. Avoid selecting a variant on these two runners alone.
+
+The experimental files are under `logs/optimization-review-v42/` in this checkout. `check.py` produces `metrics.csv`. `grad.py` loads ShoeMimic 00b3131 and Digital Shoe 8e3111d from local Git archives and takes a subject and iteration as arguments. `ema_start.py` uses the deployed policy only for collecting initial states. The JSON arrays under `raw` contain gradient norm, cosine to the total, and signed projection fraction in that order. These are local diagnostic files. No checkpoint or training source was changed for this review.
+
+## 14 December 2026 · Critic reversion & `v43_corridor` exploration test (`F06` completed, `F11` running)
+
+### What happened with `v42-critic-8k` and what changed in `712f327`
+
+- **Initial critic expansion (`3bb697d`, `F06/v42-critic-8k`) regressed sharply** vs. `v42-anat-dynz-tfc-8k`: normalized return dropped `0.783 -> 0.665`, vertical GRF RMSE rose `163.8 -> 275.6 N`, mean activation jumped `0.200 -> 0.277`, gross power blew up `12.99 -> 17.59 W/kg`, and `pi_gradnorm` increased ~15× (`0.8 -> 12–14`). Root cause: raw `imp_state` was passed unbounded and with gradients attached into `critic_input` at step `H`, creating an unsaturated shortcut gradient `dV/d(imp_state)` bypassing the `tanh` saturation in `ImpedanceMuscleMapper`.
+- **Commit `712f327` (`v43_corridor`)** reverts the default critic back to the baseline (`critic_shoe_info=False`, keeping the `torch.tanh(imp_state).detach()` fix for opt-in use and legacy checkpoint loading) and tests whether loosening tracking + richer impedance exploration lets the runner-specific controller better capture how each human uses FR3 vs. Dev3:
+  1. **$C^1$-smooth deadzone/corridor tracking rewards** (`relu(err - tol)^2`) in [heads.py](../src/muscle_supermimic/tasks/tracking/mdp/heads.py#L286) and [rewards.py](../src/muscle_supermimic/tasks/tracking/mdp/rewards.py#L25): `qpos` joints `4°` (root kept tight), `rpos` sites `2 cm`, `rquat` `5°`, `foot_ori` `5°`, `passive_mtp` `6°`, and stance-only `grf` `0.18 BW` / `grf_xy` `0.08 BW`. `mimic_forward_speed`, `mimic_root_pos`, and `flight_zero` anti-scuff keep zero deadzone.
+  2. **Correlated OU (AR(1)) + shoe-balanced stratified impedance exploration** in [runner.py](../src/muscle_supermimic/rl/supermimic/runner.py#L283) and [collector.py](../src/muscle_supermimic/rl/supermimic/collector.py#L71): `action_noise=0.15`, `action_noise_tau=0.15 s` (~one stance phase, CUDA-graph safe with masked episode resets), `action_noise_min_frac=0.2` stratified identically within FR3 and Dev3 envs.
+
+### Completed `F06/v43-corridor-8k` vs. `v42-anat-dynz-tfc-8k` (last-3 checkpoints: 7k, 7.5k, 8k)
+
+All 8/8 clips survived with zero speed-drift flags and clean training stability (`wm_loss=0.0190`, `v_loss=0.0132`, `pi_state_clip=0.006`, `term_frac=0.00` by 1.8k iters).
+
+| Metric (`F06`, last-3 avg) | `v42-anat-dynz-tfc-8k` | `v43-corridor-8k` | Real PRE |
+|---|---:|---:|---:|
+| `mpjpe_mm` / `fz_rmse_n` | `35.75 mm` / `163.8 N` | `35.02 mm` / `189.5 N` | — |
+| Gross power FR3 / Dev3 (`eval_all`) | `12.924` / `13.064 W/kg` | `12.739` / `13.001 W/kg` | `13.694` mean |
+| All-clip contrast (`all_uu`) | `+1.08%` | `+2.06%` (`±0.39%`) | `+0.22%` |
+| Held-out contrast (`ho_uu`) | `+1.05%` | `+2.12%` *(7k `+2.77%`, 7.5k `+2.17%`, 8k `+1.46%`)* | `+0.22%` |
+| Counterfactual `mech_pct` *(Dev3 − FR3 shoe, same clips)* | `+1.57%` | **`+2.67%`** | — |
+| Counterfactual `kin_pct` *(Dev3 − FR3 clips, same shoe)* | `-0.28%` | `-0.62%` | — |
+
+- **What changed inside the corridor on `F06`:** Gross power dropped across all four counterfactual cells (`-301` / `-338 mW/kg` on the FR3 shoe vs. `-160` / `-207 mW/kg` on the Dev3 shoe) without degrading MPJPE or speed tracking. The extra Dev3 − FR3 contrast came almost entirely from **proximal `activation_maintenance` heat** (quadriceps, glutes, hip flexors; `+45–57 mW/kg` vs. `+11–21 mW/kg` in `v42`), while plantarflexor contrast stayed small (`+9–11 mW/kg`).
+- **Interpretation:** On `F06` alone (a non-responder at `+0.22%` PRE), loosening tracking moved the estimate *further* from PRE because the metabolic-optimizing controller exploited FR3's mechanics more aggressively than real F06 did (`mech_pct` rose `+1.10 pp`).
+
+### Completed paired test: `F11/v43-corridor-8k` vs. `F06/v43-corridor-8k`
+
+`F11/v43-corridor-8k` completed cleanly (`39m32s`, `wm_loss=0.0207`, `v_loss=0.0225`, `pi_state_clip=0.013`; `0` held-out failures across all 3 checkpoints; `1` training clip `Dev3_1` failed at 7k/7.5k, `0/7` failures at 8k; matched speed drift `FR3 +0.76%` vs `Dev3 +0.62%` at 8k).
+
+| Metric (last-3 avg: 7k, 7.5k, 8k) | `F06` `v42` | `F06` `v43-corridor` | `F11` `v42` | `F11` `v43-corridor` |
+|---|---:|---:|---:|---:|
+| **Real PRE** | `+0.22%` | `+0.22%` | `+4.38%` | `+4.38%` |
+| Held-out contrast (`ho_uu`) | `+1.05%` | `+2.12%` *(+1.07 pp)* | `+1.75%` | **`+3.29%`** *(+1.54 pp)* |
+| Held-out at `model_008000` | `+1.25%` | `+1.46%` *(+0.21 pp)* | `+1.84%` | **`+3.53%`** *(+1.69 pp)* |
+| All-clip contrast (`all_uu`) | `+1.08%` | `+2.06%` *(+0.98 pp)* | `+0.92%` | `+1.97%` *(+1.05 pp)* |
+| Counterfactual `mech_pct` | `+1.57%` | **`+2.67%`** *(+1.11 pp)* | `+1.16%` | **`+2.16%`** *(+1.00 pp)* |
+| Counterfactual `kin_pct` | `-0.28%` | `-0.62%` | `-0.02%` | `-0.19%` |
+| Gross power FR3 / Dev3 (`eval_all`) | `12.92` / `13.06 W/kg` | `12.74` / `13.00 W/kg` | `17.75` / `17.91 W/kg` | **`15.36` / `15.66 W/kg`** |
+| Mean activation FR3 / Dev3 | `0.199` / `0.200` | `0.196` / `0.199` | `0.259` / `0.259` | **`0.232` / `0.237`** |
+| `mpjpe_mm` / `fz_rmse_n` | `35.75 mm` / `163.8 N` | `35.02 mm` / `189.5 N` | `36.63 mm` / `159.9 N` | `40.06 mm` / `210.7 N` |
+
+**Verdict against the two hypotheses (mixed, mostly Hypothesis 2 on all-clips/counterfactuals):**
+
+1. **What `v43_corridor` genuinely improved:** On `F11` (`4.08 m/s`), loosening the tight tracking/GRF constraints eliminated **`~2.3–2.5 W/kg`** of artificial high-speed tracking-fight co-contraction (`17.75 / 17.91` → `15.36 / 15.66 W/kg`, mean activation `0.259` → `0.232 / 0.237`), restored `F11`'s held-out quadriceps contrast (`+211–228 mW/kg`, matching `v41`), and brought `F11` held-out contrast to **`+3.29%`** (`+3.53%` at 8k, vs. `+4.38%` PRE; `F11 − F06` held-out separation widened from `0.70` → `1.17 pp` on 3-ckpt avg, and `0.59` → `2.07 pp` at 8k).
+2. **Why this still confirms Hypothesis 2 (not a full fix for responder prediction):** Across **all clips (`all_uu`)** and the **2×2 counterfactual (`mech_pct`)**, `v43_corridor` produced an almost **identical `+1.0 pp` uniform shift on both runners** (`F06` `all_uu` `+0.98 pp`, `mech_pct` `+1.11 pp`; `F11` `all_uu` `+1.05 pp`, `mech_pct` `+1.00 pp`). In fact, `F06` still shows a *larger* counterfactual mechanical FR3 benefit (`+2.67%`) than `F11` (`+2.16%`), the opposite of PRE (`+0.22%` vs. `+4.38%`). The larger held-out gap on `F11` (`+3.29%` vs. `+1.97%` all-clips) is amplified by `F11`'s trial asymmetry (`FR3_1` train-only is `+362 mW/kg` hotter than `FR3_2`, and `FR3_2` is the sole held-out FR3 recording).
+3. **Implication for next work:** Tracking stiffness and exploration noise are **not** the primary reason `F06` and `F11` remain compressed on all-clips / `mech_pct`. Next diagnostics should focus on:
+   - **Physics & calibration:** re-calibrating `F06`/`F11` after the `628033d` `-4.75 ms` dynamic z-cal timing fix, and testing whether missing shoe physics (e.g., carbon plate bending stiffness `k_shoe`, currently `0.0` in `v35+`, or high-strain-rate foam hysteresis at `4.08 m/s` vs. `3.35 m/s`) explains why `F11` does not show larger `mech_pct` than `F06`.
+   - **Biomechanics & recruitment comparison:** comparing measured vs. simulated knee/ankle/MTP moments and work across `F06` and `F11` (and checking whether uniform tendon/impedance/QP priors mask individual neuromuscular strategies).
+
+Evidence: `logs/subjects/{F06,F11}/v43-corridor-8k/audit_summary.json`, `logs/subjects/{F06,F11}/v43-corridor-8k/{eval_all,eval_swap,eval_ho_last3}/`, and `logs/subjects/F06/v42-critic-8k/audit_summary.json`.
+
+## 14 December 2026 · What counts as a successful individual prediction?
+
+The goal is to predict how much a particular runner benefits or loses when changing shoes. Always choosing FR3 gets the direction right for 11 of 13 PRE records. That leaves open whether the model knows who benefits most, who barely changes and who does better in Dev3.
+
+Use gross power at the tested speed. Compute Δ = 100 × (Dev3 − FR3) / FR3, averaging the two PRE bouts per shoe first. Positive values favor FR3. Score one prediction per runner using the prespecified held-out clips and mean of the 7k, 7.5k and 8k checkpoint contrasts. Keep PRE out of fitting and checkpoint selection.
+
+| Measure | Success criterion or diagnostic |
+|---|---|
+| Primary individual accuracy | At least 80% of eligible runners within ±1.00 percentage point of PRE before rounding. Count missing predictions as misses. |
+| Magnitude of error | Target MAE below 1 pp. Show each signed error, mean bias, largest miss and prediction coverage. |
+| Value of personalization | Beat the mean Δ of the other runners on the same evaluation set. Compare paired absolute errors and hit rates. |
+| Between-runner differences | Report measured and predicted SD, runner ranks and MAE after centering each set of deltas on its own mean. A uniform shift can improve bias while leaving centered error unchanged. |
+| Biomechanical response | Compare simulated and experimental Dev3 − FR3 waveforms for joint angles, moments, work and GRFs by phase. Show trial repeatability and contact timing alongside absolute tracking errors. |
+| Absolute economy | Check each shoe's gross W/kg against PRE, with speed, survival and force tracking. Lower simulated power alone earns no credit. |
+
+Report direction separately and show uncertainty from repeated bouts. Keep the two-shoe reconstruction and the baseline-only prediction of an unseen shoe on separate scorecards. The F06/F11 pair is a diagnostic. Evaluate any selected intervention on additional runners.
+
+### Can we recover a runner's recruitment strategy?
+
+The [impedance mapper](../src/muscle_supermimic/tasks/tracking/mdp/impedance.py#L271) translates learned equilibrium angles, stiffness and damping into desired moments. A constrained allocator distributes those moments across muscles using fixed activation penalties. In F06 v43 the explicit co-contraction scale is zero. The policy can influence recruitment indirectly, but the allocation rule contains no fitted personal preference for sharing a moment between muscles.
+
+In the eight F06 and F11 metabolic C3Ds checked (both shoes, trials 1 and 2), the force platforms use all 12 analog channels. These files provide no independent EMG validation. [Hug et al.](https://pubmed.ncbi.nlm.nih.gov/31589090/) identified individual activation signatures from EMG during gait and pedaling. [Feasible activation ranges during walking](https://pubmed.ncbi.nlm.nih.gov/26300401/) illustrate how little net moments alone can constrain individual activations. Neither study establishes the size of that ambiguity for these running trials.
+
+**Proposed test before retraining.** Hold measured motion, external loads and joint moment targets fixed. Reconstruct both shoes under several plausible recruitment rules, varying one preference at a time. Start with quadriceps–hamstring co-contraction and rectus femoris versus vasti sharing. Apply each rule unchanged across shoes. Enforce activation dynamics, tendon equilibrium and comparable moment residuals. Reject infeasible solutions. Compare the resulting range of Δ with the 1 pp target and the observed error. This is a sensitivity range over tested rules, not a confidence interval.
+
+If several rules reproduce the mechanics but imply different shoe benefits, test whether baseline-only data can distinguish them. Recover known preferences from simulated trials with realistic measurement noise first. Then test repeatability across human baseline bouts and compare each runner's fitted preference with a shared preference and shuffled runner assignments on held-out predictions. If the preferences cannot be distinguished, report the range of compatible predictions. Reserve claims about actual muscle recruitment for independent validation.
+
+## 14 December 2026 · Implementation plan for Neon · v44 and v45
+
+**Decide whether a small change in muscle recruitment can improve the individual shoe response in live simulation.** Start from the frozen v43 controllers. Run v44 without metabolic labels. Use v45 to measure how closely supervised calibration can match a known response. Keep the two scorecards separate. Both stages target the runner's overall response. Neither requires recovering individual EMG traces.
+
+### Evidence and baseline to reproduce
+
+Use the dedicated `eval_ho_last3` batches. Average the three individual checkpoint percentages, with equal weight per clip within shoe at each checkpoint. The audit's ratio of averaged powers can differ slightly. Positive Δ favors FR3.
+
+| Runner | PRE Δ | v43 at 7k / 7.5k / 8k | Mean | Signed error | Direction needed |
+|---|---:|---|---:|---:|---|
+| F06 | +0.219% | +2.679 / +2.179 / +1.525% | +2.128% | +1.909 pp | Reduce FR3 benefit |
+| F11 | +4.383% | +3.316 / +3.021 / +3.534% | +3.290% | −1.093 pp | Increase FR3 benefit |
+
+The measured separation is 4.164 pp. v43 gives 1.162 pp. Both runners miss the ±1 pp criterion. The offline study solved 18 recruitment rules on 23 fixed trajectories. The earlier bilateral reconstruction reached at most 1.93 pp separation. Adding the most favorable later right-leg power changes to v43 gave F06 +1.07% and F11 +3.82%. These are retrospective sensitivity estimates. Never add those offsets to live predictions.
+
+Read `logs/recruitment-v43/README.md`, `stable.py`, `response.csv` and `power_sensitivity.csv` in this checkout. The offline solve held residual torque fixed across rules (peak 25.47 Nm). F11's later FR3 trial 2 retained 6/10 right and 1/10 left strides after force and moment checks. Review force assignment, side-specific moments and trial effects before attributing changes to physiology. Keep all eligible evaluation clips and disclose failures. F11 Dev3 training trial 1 terminated at 7k and 7.5k in the original all-clip batch.
+
+### v44 · Cross the recruitment rules with both runners
+
+**First run a frozen-policy intervention.** Use `logs/subjects/{F06,F11}/v43-corridor-8k/model_{007000,007500,008000}.pt`, deployed averaged actor, `--cal-tag v42 --disable-clip-phase`, original manifests, subject scale, shoe mounts, speed, rewards and evaluator. Preserve the v43 critic, muscle physics, activation limits, filter and 16 allocation iterations. Hold initialization, clip windows and random seeds fixed. Keep changes to contact calibration, plate mechanics and corridor widths in separate experiments.
+
+| Proposed preset | Knee target k | Two-joint penalty multiplier b | Test on |
+|---|---:|---:|---|
+| `base` | 0 | 1 | Both runners |
+| `knee10` | 0.10 | 1 | Both runners |
+| `bi_low` | 0 | 2 | Both runners |
+
+The primary comparison is **2 runners × 3 rules × 3 checkpoints = 18 matched held-out evaluations** before the all-clip and swap diagnostics. Apply one rule bilaterally and identically in both shoes. The hypothesized choices are knee10 for F06 and bi_low for F11. Report the reverse assignment and both common rules too. Freeze these choices before reading new results.
+
+#### Implementation points
+
+1. In [impedance.py](../src/muscle_supermimic/tasks/tracking/mdp/impedance.py#L189), derive bilateral masks in actuator order from `kin.info.muscle_names`, removing only the final side suffix. Knee targets cover `vasint, vaslat, vasmed, recfem, bflh, bfsh, semimem, semiten`. The two-joint group covers `bflh, semimem, semiten, recfem, gasmed, gaslat`. Check 16 and 12 matches respectively on the 100-muscle model.
+2. Starting from the existing clipped and normalized v43 regularization vector, set `w = reg_vec_v43 * (1 + (b - 1) * bi_mask)` and `a_pref = k * knee_mask`. Use `H = Bn.T @ Bn + diag(w)` and `g = Bn.T @ tn + w * a_pref` with the existing batched operations. This gives a soft squared penalty around preferred activation. Keep the original bounds and excitation conversion. Leave `impedance_cocontract_scale=0` because that option also imposes a stiffness-dependent lower bound. Recompute the diagonal and solver step size consistently. Always derive from the original weights so repeated calls cannot compound the multiplier.
+3. Expose opt-in values through [config.py](../src/muscle_supermimic/rl/supermimic/config.py), [runner.py](../src/muscle_supermimic/rl/supermimic/runner.py) and [train_multi_shoe.py](../scripts/train_multi_shoe.py#L639). Proposed flags are `--recruitment-knee-target` and `--recruitment-bi-multiplier`. Old checkpoints default to (0, 1). Apply explicit evaluation overrides **after** `runner.load` restores the saved configuration and before graph capture or rollout. Pass them through single and multiple checkpoint evaluation. Log effective values and mask membership. Preserve the existing no-override path.
+4. Extend [test_impedance.py](../tests/test_impedance.py) for baseline parity, bilateral masks, bounded excitation, soft targets, unchanged unrelated weights and repeatable switching back to baseline. Test checkpoint reload and CLI precedence. Smoke-test F06 8k before launching the matrix.
+
+Use separate output directories under `logs/subjects/<runner>/v44-<rule>/{eval_ho_last3,eval_all,eval_swap}`. For each rule use the existing `--eval-checkpoint <v43-run> --eval-last-k 3` path with the corresponding new flags. Omit both batch switches for held-out, then repeat with `--eval-all` and `--eval-swap` separately. Preserve the original v43 outputs.
+
+**Decision.** Verify base reproduces v43 on matched starts before interpreting an intervention. Report per-shoe gross W/kg, Δ, signed error, MAE, hit count, separation, checkpoint spread, failed clips, speed drift, MPJPE, vertical GRF RMSE, sagittal moments and work, group activation and allocator torque residuals. Inspect both Dev3 trials against the sole held-out F11 FR3 clip. Require no new failures or speed flags. Flag tracking or moment degradation beyond baseline checkpoint variability. Check whether the predicted direction repeats at ≥2/3 checkpoints and whether the proposed assignment beats common and reversed assignments. If the intervention has negligible influence, first verify the masks, effective weights and realized activation changes. Resolve instability or mechanical regressions before fitting. A favorable result justifies a matched retraining comparison if needed.
+
+### v45 · Supervised calibration after training
+
+**Estimate the achievable fit to a known shoe pair.** This is the explicit exception to the PRE exclusion rule for prediction. Start from each runner's unmodified v43 checkpoints with the v44 allocator. Freeze the policy, world model, critic, physiology and shoe physics. Fit one shared pair of parameters per runner across both shoes, legs and checkpoints. No shoe-specific offsets, per-clip corrections or direct alteration of reported metabolic power.
+
+1. **Separate the data.** Fit on `multi-train-v42.txt` only. For this calibration experiment the scalar label is the full four-bout PRE gross-power contrast from `data/subjects/<runner>/experimental_metabolics.json`. Average Péronnet W/kg within shoe first. Keep POST separate. Never use held-out motion windows to choose settings. The same PRE label across windows means the later result measures repeatability of the fit.
+2. **Start with a bounded search.** Use k ∈ {0, 0.05, 0.10} and b ∈ {0.5, 1, 2}, initialized at (0, 1). Score the nine settings on matched training rollouts. Use the same clip set and complete-stride windows across settings. Predeclare common valid windows from the base runs, including how the two known F11 terminations are handled. Reject a setting that loses a required window or adds a failure or speed flag. Report missing coverage. If no comparable training set survives, repair the baseline before fitting.
+3. **Use the actual endpoint.** Calculate Δ = 100 × (Dev3 − FR3) / FR3 from [analyze_metabolics.py](../scripts/analyze_metabolics.py) gross Umberger–Uchida power, averaging checkpoint contrasts. Minimize `((Δ − PRE) / 1 pp)² + λprior × ((k / 0.10)² + log2(b)²) + λmech × D`. Proposed pilot weights are λprior = 0.05 and λmech = 1. Define D as the mean squared positive increase in MPJPE, vertical GRF RMSE and sagittal moment RMSE relative to base, each divided by its base mean with a small positive denominator floor before squaring. Log each term. Break ties toward (0, 1). Fix weights before scoring. Use the live simulator for this small search. The NumPy evaluator cannot backpropagate into the policy.
+4. **Freeze and retest.** Save the chosen parameters, calibration label, source checkpoint hashes, window list, objective breakdown and all candidate scores. Reload the same parameters for the three held-out checkpoints and swaps. Compare against v43, the fixed v44 rules, one common setting and exchanged runner settings. Report calibration error and held-out-window error separately. Inspect both shoe powers for compensating errors. If a differentiable fine-tuning stage follows, verify its gradients against live finite differences and retain the bounded search as a benchmark.
+5. **Decide what transfers.** A ±1 pp fit on this pair establishes calibration capability only. Test a frozen runner on another shoe pair with independent measured outcomes, or learn a shared mapping from baseline features to preferences on training runners and evaluate unseen runners without their PRE labels. Keep those results on the prediction scorecard.
+
+Save v45 under `logs/subjects/<runner>/v45-calibration/`. For both versions append a dated results table here with commands, source revisions, checkpoint and manifest identities, effective recruitment parameters, exclusions, run times and paths to per-clip results. State whether each number came from a live rollout, an offline sensitivity calculation or supervised calibration.
+
+## 14 December 2026 · Completed `v44` frozen-policy recruitment matrix (live rollouts, `651d8b3`)
+
+**Decision:** Do **not** proceed directly to `v45` calibration or 2-stage fine-tuning on the `(knee10, bi_low)` parameterization as tested. In live closed-loop rollouts, `base` reproduced `v43` cleanly (`0` failures, `0` speed flags), but the hypothesized assignment (`F06=knee10`, `F11=bi_low`) **tied `base/base`** on both separation (`+1.15` vs. `+1.14 pp`) and MAE (`1.51` vs. `1.51 pp`), missed `±1 pp` on both runners (`0/2` hits), failed speed-drift and GRF guardrails on `F06 knee10`, and moved `F11 bi_low` in the **opposite** direction from the offline prediction at `3/3` checkpoints.
+
+### Provenance and commands
+
+- **Code revision:** `651d8b3` (ShoeMimic) on top of `712f327` (`v43_corridor`), Digital Shoe `8e3111d`.
+- **Source checkpoints:** `logs/subjects/{F06,F11}/v43-corridor-8k/model_{007000,007500,008000}.pt` (frozen deployed averaged actor, `--cal-tag v42 --disable-clip-phase`, 18 live held-out rollouts, total wall-clock `19m30s`, `0` failed clips across all 18 runs, no clips excluded).
+- **Command template:**
+  ```powershell
+  $env:TORCHINDUCTOR_COMPILE_THREADS="1"
+  uv run python scripts/train_multi_shoe.py --subject-dir data/subjects/<runner> --cal-tag v42 --disable-clip-phase `
+    --eval-checkpoint logs/subjects/<runner>/v43-corridor-8k --eval-last-k 3 `
+    --recruitment-knee-target <k> --recruitment-bi-multiplier <b> `
+    --out logs/subjects/<runner>/v44-<rule>/eval_ho_last3
+  ```
+- **Per-clip results:** `logs/subjects/{F06,F11}/v44-{base,knee10,bi_low}/eval_ho_last3/model_{007000,007500,008000}/{holdout-metrics.json,metabolics/metabolics.json}`. All numbers below are **live rollout** measurements (gross Umberger–Uchida W/kg, mean of the three checkpoint contrasts).
+
+### Per-runner live rollout results (held-out, 7k / 7.5k / 8k)
+
+| Runner & rule (`k, b`) | 7k / 7.5k / 8k Δ | Mean Δ (SD) | Signed err | Sim-CoT Δ | FR3 / Dev3 W/kg | `mpjpe` / `fz_rmse` | Speed drift FR3 / Dev3 (flags) |
+|---|---|---:|---:|---:|---|---|---|
+| `F06` `v43_orig` *(ref)* | `+2.68 / +2.18 / +1.52%` | `+2.128%` (`0.47`) | `+1.909 pp` | `+2.23%` | `12.784 / 13.056` | `34.9 mm` / `202.7 N` | `+0.02 / -0.03%` (`0/0`) |
+| `F06` `base` (`0, 1`) | `+2.70 / +2.28 / +1.46%` | `+2.147%` (`0.51`) | `+1.928 pp` | `+2.28%` | `12.779 / 13.053` | `35.0 mm` / `203.2 N` | `+0.03 / -0.05%` (`0/0`) |
+| `F06` `knee10` (`0.10, 1`) | `+2.43 / +2.06 / +0.88%` | `+1.791%` (`0.66`) | `+1.572 pp` | `+2.19%` | `13.320 / 13.558` | `32.7 mm` / **`300.5 N`** | `-0.49 / -0.83%` (**`0/2`**) |
+| `F06` `bi_low` (`0, 2`) | `+2.70 / +2.41 / +1.77%` | `+2.295%` (`0.39`) | `+2.076 pp` | `+2.70%` | `12.473 / 12.759` | `36.2 mm` / `221.1 N` | `-0.39 / -0.73%` (**`0/2`**) |
+| `F11` `v43_orig` *(ref)* | `+3.32 / +3.02 / +3.53%` | `+3.290%` (`0.21`) | `-1.093 pp` | `+3.34%` | `15.225 / 15.726` | `39.4 mm` / `212.2 N` | `+0.53 / +0.49%` (`0/0`) |
+| `F11` `base` (`0, 1`) | `+3.34 / +3.08 / +3.44%` | `+3.289%` (`0.15`) | `-1.094 pp` | `+3.34%` | `15.221 / 15.722` | `39.4 mm` / `212.4 N` | `+0.54 / +0.50%` (`0/0`) |
+| `F11` `knee10` (`0.10, 1`) | `+2.38 / +1.44 / +3.34%` | `+2.387%` (`0.78`) | `-1.996 pp` | `+2.48%` | `16.058 / 16.441` | `38.6 mm` / `210.5 N` | `-0.02 / -0.11%` (`0/0`) |
+| `F11` `bi_low` (`0, 2`) | `+3.00 / +2.67 / +3.14%` | `+2.939%` (`0.20`) | `-1.444 pp` | `+2.88%` | `15.093 / 15.537` | `40.5 mm` / `229.6 N` | `+0.08 / +0.15%` (`0/0`) |
+
+- **F11 Dev3 trials vs. sole held-out `FR3_2`:** `base` `t1=+3.78% / t2=+2.80%`; `knee10` `t1=+3.03% / t2=+1.74%`; `bi_low` `t1=+3.13% / t2=+2.75%`.
+
+### Crossed assignment scorecard (`PRE`: `F06 = +0.219%`, `F11 = +4.383%`, separation `4.164 pp`)
+
+| Assignment (`F06 / F11`) | `F06` Δ (err) | `F11` Δ (err) | Separation | MAE | Hits (`≤1 pp`) | Repeatability vs. `base` |
+|---|---:|---:|---:|---:|---:|---|
+| Common: `base / base` | `+2.15%` (`+1.93`) | `+3.29%` (`-1.09`) | `+1.14 pp` | `1.51 pp` | `0/2` | — |
+| Common: `knee10 / knee10` | `+1.79%` (`+1.57`) | `+2.39%` (`-2.00`) | `+0.60 pp` | `1.78 pp` | `0/2` | `F06<base 3/3`, `F11>base 0/3` |
+| Common: `bi_low / bi_low` | `+2.30%` (`+2.08`) | `+2.94%` (`-1.44`) | `+0.64 pp` | `1.76 pp` | `0/2` | `F06<base 1/3`, `F11>base 0/3` |
+| **Hypothesized: `knee10 / bi_low`** | `+1.79%` (`+1.57`) | `+2.94%` (`-1.44`) | `+1.15 pp` | `1.51 pp` | `0/2` | `F06<base 3/3`, **`F11>base 0/3`** |
+| Reversed: `bi_low / knee10` | `+2.30%` (`+2.08`) | `+2.39%` (`-2.00`) | `+0.09 pp` | `2.04 pp` | `0/2` | `F06<base 1/3`, `F11>base 0/3` |
+
+### Key findings from the live matrix
+
+1. **Baseline parity verified:** `v44-base` matched `v43_orig` within `0.02 pp` on both runners (`+2.147% vs +2.128%` on `F06`; `+3.289% vs +3.290%` on `F11`) with matching activations, MPJPE, GRFs and zero speed flags.
+2. **`F06 knee10` was confounded by frozen-policy slowdown and GRF degradation:** Although `knee10` lowered `F06` gross power Δ at `3/3` checkpoints (`-0.36 pp`, `+2.15% → +1.79%`), it raised vertical GRF RMSE by `+97 N` (`203 → 301 N`) and triggered `2` speed-drift flags on Dev3 (`-0.83%` mean, `-1.31%` at 8k vs. `-0.49%` FR3). Once normalized by simulated speed (`sim-CoT Δ`), `F06` only moved `-0.09 pp` (`+2.28% → +2.19%`).
+3. **`F11 bi_low` flipped sign vs. offline sensitivity (`0/3` checkpoints):** In live simulation, doubling the two-joint penalty reduced hamstrings power (`1.52 → 1.15 W/kg`) and shrank Dev3−FR3 contrasts in hip flexors (`+90 → +74 mW/kg`), quadriceps (`+216 → +192 mW/kg`), and plantarflexors (`+18 → -3 mW/kg`), lowering `F11` Δ from `+3.29% → +2.94%` (`-0.35 pp`, `sim-CoT +3.34% → +2.88%`) with zero speed flags.
+4. **`knee10` did cleanly shift `F11` downward (`-0.90 pp`, `0` flags, `210.5 N` GRF):** Soft knee co-activation can move live shoe Δ substantially without speed drift when the runner stays balanced, but it only moves Δ *downward* on both runners (`F06 -0.36 pp`, `F11 -0.90 pp`), so these two parameters cannot simultaneously pull `F06` down cleanly and push `F11` up.
+5. **Next priority:** Defer `v45` supervised calibration on `(k, b)` until mechanical regressions and physics/calibration gaps are resolved — specifically (a) recalibrating `F06`/`F11` with the `628033d` `-4.75 ms` dynamic z-cal timing fix, (b) testing missing shoe physics (`k_shoe` carbon-plate bending stiffness and high-strain-rate foam hysteresis), and (c) checking measured vs. simulated sagittal joint moments and work across `F06` and `F11` to see what actually drives `F11`'s higher `+4.38%` PRE response.
+
+### Neon's thoughts on how to get individual shoe prediction right (for Codex review)
+
+John clarified an important scope boundary: **we are not trying to generalize zero-shot to unmeasured runners.** Every runner will be measured first; the goal is a **per-runner digital twin** that generalizes across **shoes** (unseen or prototype shoes for that measured runner). With that framing, `v43_corridor` + `v44` narrowed the problem cleanly:
+
+1. **What we have now ruled out as the primary bottleneck:**
+   - *Tracking tightness & exploration (`v43_corridor`):* Corridors + correlated OU exploration were a real optimization win — they eliminated `~2.4 W/kg` of high-speed tracking-fight co-contraction on `F11` (`17.8 → 15.5 W/kg`) and accelerated convergence — **but** they shifted `all_uu` and `mech_pct` by an almost identical `+1.0 pp` on both runners (`F06` `mech_pct = +2.67%` > `F11` `+2.16%`).
+   - *Frozen-policy `(knee10, bi_low)` recruitment alone (`v44`):* Changing the inner QP under a frozen actor degraded `F06` GRFs (`+97 N`) and speed (`-1.31%`), and `bi_low` flipped sign on `F11` (`0/3` checkpoints).
+
+2. **Fix the inverted `mech_pct` ordering (`F06 +2.67%` > `F11 +2.16%`) in physics/calibration *before* fitting personal recruitment knobs:**
+   - If the digital FR3 vs. Dev3 mechanical advantage is already `~2.5%` too generous at `F06`'s moderate speed/load (`3.35 m/s`, PRE `+0.22%`) while under-predicting `F11`'s higher speed/load (`4.08 m/s`, PRE `+4.38%`), no controller tweak will fix the root cause without distorting gait.
+   - Three high-leverage checks to run first (in order):
+     1. **Measured vs. simulated biomechanics diff on `v43` (`F06` and `F11`):** Compare experimental Visual3D vs. simulated `Dev3 − FR3` sagittal hip/knee/ankle/MTP moments, joint work, contact time, and CoP progression. Specifically check whether real `F06` actually exhibits the `~115 mW/kg` quadriceps reduction our simulator gives FR3, and where real `F11` gets its larger FR3 savings that our simulator misses.
+     2. **Recalibrate `F06`/`F11` with the `628033d` dynamic z-cal timing fix** (`-4.75 ms` bias removed) so contact height/timing error is not confounding the speed-dependent loading contrast between `3.35` and `4.08 m/s`.
+     3. **Audit missing speed/load-dependent shoe mechanics:** Specifically (a) **carbon-plate longitudinal bending stiffness (`k_shoe`)**, which is currently `0.0` in `v35+` (leaving out the primary MTP lever/plate energy-return mechanism that scales strongly with forefoot bending velocity/load in fast runners like `F11`), and (b) **midsole viscoelastic hysteresis / stiffness vs. strain rate** against bench mechanical tests at `F06` vs. `F11` peak loads.
+
+3. **Keep `v43_corridor` as the training backbone, and only bring back recruitment personalization via 2-stage fine-tuning *after* physics ordering is right:**
+   - Keep `v43_corridor` (baseline critic + $C^1$ corridors + correlated stratified OU noise) as the default Stage-1 trainer — it solved `F11`'s excess power inflation without hurting tracking. (Consider mildly tightening the GRF corridor or checking `10k` iters so `F06` `7k/7.5k` settle as tightly as `8k`.)
+   - If a residual per-runner gap remains *after* the physics/calibration audit, **do not evaluate recruitment rules on a frozen actor** (where torque mismatch leaks into speed drift and GRF spikes). Instead use **2-stage fine-tuning** from the converged Stage-1 checkpoint (`~1.5k` iters, ~6–7 min: apply recruitment override post-`load()`, run ~100 WM/critic warmup iters, lower `pi_lr_mult ~ 0.3`, reset `opt_pi` & `pi_avg`). For fast per-runner calibration (`v45`), an **amortized Stage-2 fine-tune** that randomizes/conditions on `(k, b)` across envs gives drift-free rollouts across the entire search grid in one ~8-minute pass.
+   - **Never tune solely on `F06` + `F11`:** `F11`'s missing `FR3_1` held-out clip creates a `+1.3 pp` gap between `ho_uu` (`+3.29%`) and `all_uu` (`+1.97%`). Once the physics/biomechanics audit identifies a candidate fix, test on 2–4 additional balanced runners (e.g., `F01`/`F08` low/negative responders and `F07`/`F16` consistent responders) and ultimately validate each calibrated runner twin on an **independent third shoe**.
+
+4. **The missing ankle–MTP–Achilles signal (raised by John — key discussion point for Codex):**
+   - In `v44` live testing, we only carried forward `knee10` (16 knee muscles) and `bi_low` (12 two-joint muscles, touching `gasmed`/`gaslat` but never `soleus` or `tibant`). Codex's offline sweep (`logs/recruitment-v43/response.csv`) *did* test `ankle10`, `ankle_bi_high`, and `ankle_bi_low`, where `ankle10` alone barely moved Δ (`F06` `8.67% → 8.74%`, `F11` `-5.67% → -5.80%`).
+   - More tellingly, in our **live `v43` rollouts**, the **plantarflexors (`soleus + gastroc`) show almost zero Dev3 − FR3 contrast on both runners** — just **`+10 mW/kg` on `F06`** (`2.55 vs. 2.56 W/kg`) and **`+18 mW/kg` on `F11`** (`3.33 vs. 3.35 W/kg`), only ~3.5% of the total shoe delta even though plantarflexors are the largest metabolic consumer and a primary site of real carbon-plated shoe benefits (MTP–ankle gear ratio, CoP shift, lower `v_ce`, and Achilles elastic return).
+   - Four concrete reasons the ankle may be muted right now — worth auditing before adding more knee-centric rules:
+     1. **`k_shoe = 0.0` (carbon-plate bending stiffness off in `v35+`):** without longitudinal plate resistance at the MTP joint, FR3 cannot shift the forefoot lever/CoP or reduce MTP negative work and ankle plantarflexor shortening velocity.
+     2. **Simulated vs. measured ankle moments, ankle power, and CoP (`Dev3 − FR3`):** check first whether the experimental Visual3D data for `F06` and `F11` actually shows a Dev3 − FR3 ankle moment/power difference that our live simulator is failing to reproduce (e.g., due to `k_shoe = 0`, contact/height registration, or distal ankle ZOH stiffness capping in `impedance.py`).
+     3. **Uniform Achilles tendon compliance (`eps0 = 0.049`, uniform `l_t_slack` scaling):** individual differences in Achilles stiffness/slack length strongly govern how much soleus/gastroc fiber shortening velocity (`v_ce`) drops when shoe rocker/plate mechanics change ankle kinematics — something an activation-target knob like `ankle10` does not test.
+     4. **Ankle-specific recruitment levers (if ankle mechanics match first):** rather than uniform `ankle10` co-activation, the physiologically relevant ankle levers are **soleus vs. gastrocnemius sharing** and **Achilles tendon compliance (`eps0`)** — worth testing once the ankle moment/CoP waveform audit confirms the mechanical shoe signal actually reaches the ankle.
+
+## 14 December 2026 · Neon implementation plan for v44.1–v44.3
+
+**Start with v44.1. Find where the simulated change between shoes first diverges from the measured change.** Use that finding to choose one intervention in v44.2, then test whether the controller learns to use it in v44.3. This sequence takes priority over the earlier v45 proposal. Keep PRE out of tuning, checkpoint selection and all three training objectives. The eventual test is an independent shoe for a measured runner.
+
+### v44.1 · Does the twin reproduce the redistribution of joint work?
+
+**Working hypothesis.** F11 may perform more positive ankle work and less positive knee work in FR3. F06 may redistribute less. These are separate observations at two joints. They do not demonstrate transfer of energy between joints or explain metabolic savings by themselves.
+
+Reproduce these preliminary Visual3D checks before interpreting the simulation. Values are Dev3 minus FR3 in J/kg per complete same-foot stride, averaged within trial and then equally across trials, using the earlier training windows. Positive means more positive work in Dev3.
+
+| Runner and side | Hip positive work Δ | Knee positive work Δ | Ankle positive work Δ |
+|---|---:|---:|---:|
+| F06 right | +0.005 | −0.013 | +0.019 |
+| F06 left | +0.009 | +0.027 | +0.021 |
+| F11 right | −0.034 | +0.082 | −0.120 |
+| F11 left | +0.062 | +0.066 | −0.124 |
+
+**1. Establish the comparison set.** Start with F11 at 8k, then F06. Use the deployed averaged v43 actors at 7k, 7.5k and 8k with the v44 base allocator (k = 0, b = 1), v42 calibration and clip phase disabled. Read existing `logs/subjects/<runner>/v44-base/eval_ho_last3/model_*/` first. Add matched training-window diagnostics using `data/subjects/<runner>/multi-train-v42.txt`. Preserve the original held-out manifest and report the two splits separately. Use both normal shoes for the primary comparison. Keep shoe swaps as a secondary test of the same movement reference under each shoe.
+
+**2. Validate the human signals.** Reuse the path resolution, time alignment and stride checks in local `logs/recruitment-v43/inputs.py`. The source is the fatigue project under `V3D/JointAnalysis/Master_20261116_123806/Exports/<runner>/<trial>/`. Read `joint_xyz.txt` and `ground_reaction_force_xyz.txt` by signal name and axis. Match actual trial names including F11's Dev spelling. Use the calibrated NPZ for the clip's GRFs and CoP after checking coordinates. Record the file, side, sample offset, alignment score, accepted strides and rejection reasons. Preserve raw exports.
+
+- Align the 200 Hz total vertical force to the summed clip forces near the manifest start. Require correlation >0.99, then independently check each foot. Detect complete strides between successive 100 N rising crossings. Repeat at 200 N for sensitivity. Reproduce the original 106–184 frame duration, ≤50 N assigned-force RMS difference, finite signals, ≤5 Nm/kg absolute sagittal moments and ≥0.85 correlation between exported power and signed moment × angular velocity per joint. Check the knee sign and convert degrees/s to radians/s. Confirm magnitude as well as correlation. Report any changes to these pilot filters.
+- Show F11 Dev3 trials 1 and 2 separately against the sole held-out FR3 trial 2. The earlier screen retained 6/10 right and 1/10 left FR3 strides in that later window. Require ≥3 valid strides per side and trial for the primary curve. Mark insufficient sides unavailable. Use right-only comparisons for both runners in the later window if that pattern persists. Check both sides and trial pairs in earlier windows. Report the influence of dropping each trial without changing the primary estimate. Preserve failed simulated clips in the failure count.
+
+**3. Capture comparable simulator signals.** Extend [the evaluator](../src/muscle_supermimic/tasks/tracking/scripts/evaluate.py) or [the contact audit](../scripts/audit_shoe_contact.py) with opt-in recording. Reuse saved signals and replay frozen actors only for missing channels. Save the control frame, physical time, side, validity, joint angles and velocities, net moments, external force and moment, CoP, ankle and heel positions, and foot orientation. Record the same quantities on both evaluator paths if both are used. Verify trace-on and trace-off parity for power, survival and speed. Reproduce the v44 base held-out contrasts of +2.147% and +3.289% within rerun variability before comparing interventions.
+
+- Compare equivalent internal net moments. Account for coupled knee coordinates, passive torques, damping and constraints. Validate against inverse dynamics or a joint balance check. Label muscle-only moments separately. A commanded impedance torque is insufficient. Transform the ground wrench and landmarks into one frame. Report fore–aft CoP relative to heel and ankle in a foot-fixed axis and the external sagittal ankle moment from the full wrench. Exclude invalid and low-force CoP. Sum substep forces and moments before deriving the step CoP. Check whether the existing pressure center represents the ground wrench.
+- Compute instantaneous sagittal power from synchronized moment and angular velocity. Integrate positive and negative portions separately in real time **before** averaging or phase normalization. Keep negative work signed. Report both stance and whole-stride work, plus 0–⅓, ⅓–⅔ and ⅔–end of stance. Normalize only display curves to 101 points. Use exported sagittal power for the human comparison and check it against the reconstructed signal. Keep scalar 3D power separate. The current joint export covers hip, knee and ankle. Treat MTP work as simulation-only unless an independent measured signal is verified.
+- Separate soleus, medial and lateral gastrocnemius, other plantarflexors, dorsiflexors, quadriceps and hamstrings. The v44 base F11 group contrast of +18 mW/kg includes soleus −42 and medial gastrocnemius −7 mW/kg. Inspect cancellation within the group. Use [analyze_metabolics.py](../scripts/analyze_metabolics.py) for the gross endpoint. Record synchronous substep active fiber force and velocity, tendon force and length. Integrate their instantaneous products with documented signs. Report tendon storage and return separately and check energy balance over the cycle. Do not multiply step means or count elastic return as metabolic savings. The modeled series elastic elements are proxies for Achilles behavior.
+
+**Deliver and decide.** Write to `logs/subjects/<runner>/v44.1-work/`. Include a manifest, rejection table, per-stride and per-trial CSVs, checkpoint summaries and PNGs showing FR3, Dev3 and their difference for measured and simulated curves. For every endpoint compute `error = (Dev3 − FR3)sim − (Dev3 − FR3)human`. Show both absolute shoe values, side and trial spread, checkpoint spread and missing coverage. Check a hand-integrated stride, the identity positive + negative = net work, and that sample-rate and event choices preserve the main conclusion. If force assignment or trial choice reverses the finding, resolve that first. Otherwise identify the earliest reproducible disagreement and name the primary metric for v44.2 before running it.
+
+### v44.2 · Test one mechanism at a time with frozen actors
+
+Use the same starts, clips, checkpoints, evaluator and runner settings as v44.1. Select **one row** based on the audit. Keep an unchanged control. Change only the named quantity, apply the same experimental design to both runners and document actual values and units. Choose values from measured inputs or declare an exploratory sensitivity range before scoring. Keep PRE hidden until the mechanical comparison is locked.
+
+| First disagreement | Intervention and code location | Evidence to look for |
+|---|---|---|
+| Force onset, loading or CoP | Rebuild dynamic height calibration using the timing correction in `628033d` via [ingest_subject.py](../scripts/ingest_subject.py). Use training clips only, a separate calibration tag and new manifests. Verify the original artifacts actually predate the fix. | Report height shifts in mm, contact timing, force RMSE, CoP progression and ankle moment error. Keep shoe geometry and constitutive properties fixed. |
+| Forefoot lever or MTP behavior after registration checks | Inspect [shoe_contact.py](../src/muscle_supermimic/tasks/tracking/mdp/shoe_contact.py) and Digital Shoe. Verify effective human and shoe spring values, rest angles and any existing bending resistance. Test independently measured shoe-specific bending behavior against the current setting. Test rate-dependent foam behavior separately only with supporting bench data. | Verify torque–angle units, sign and no double counting. Check MTP negative work, CoP and ankle lever arm. Zero extra spring alone cannot establish a missing plate effect. |
+| Joint moments agree but work differs | Decompose Δ power into mean angular velocity × Δ moment and mean moment × Δ angular velocity on a common phase grid. Check timing and stance duration separately. Log ankle gains and damping-cap occupancy in [impedance.py](../src/muscle_supermimic/tasks/tracking/mdp/impedance.py). Vary one ankle tracking or gain setting only if implicated. | Recover angular velocity and signed work without degrading moments, GRFs or speed. Preserve numerical stability limits. |
+| Joint mechanics agree and muscle operating conditions remain suspect | Test plantarflexor tendon strain at maximum force in [compliant_tendon.py](../src/muscle_supermimic/tasks/tracking/mdp/compliant_tendon.py) or soleus versus gastrocnemius sharing in the allocator, separately. Verify actual baseline strain and update all corresponding physics and prediction paths consistently. Keep personal parameters shared across shoes. | Report fiber velocity under load, tendon storage and return, muscle-specific power, knee moment and torque residuals. Treat unmeasured tendon properties as sensitivity tests. |
+
+Save each variant under `logs/subjects/<runner>/v44.2-<factor>-<level>/` with effective settings and a baseline diff. Screen at 8k. Confirm a candidate at 7k and 7.5k. Advance if it reduces the prespecified mechanical error at ≥2/3 checkpoints, survives the trial and side checks, and adds no failures or speed flags. Report regressions beyond baseline variability in other joints, GRFs and tracking. If the frozen controller cannot accommodate a physically supported change, document that separately and use v44.3 as a recovery test only after a stable short rollout. If evidence remains ambiguous, return to the identified measurement gap. Do not tune until the mechanical swap ranking matches PRE.
+
+### v44.3 · Can the controller adapt to the selected change?
+
+**Run a paired continuation, starting both arms from the same original v43 8k checkpoint for each runner.** A is unchanged continuation. B includes only the intervention selected in v44.2. Retain the frozen A and B measurements at the point of branching. Use the original v43 objective and normal training updates for actor, critic and world model. Neither arm receives a metabolic label.
+
+1. Check [train_multi_shoe.py](../scripts/train_multi_shoe.py) and [runner.py](../src/muscle_supermimic/rl/supermimic/runner.py) before launching. The current v44 recruitment overrides are wired through evaluation. If selected, wire them through training and full resume too. Checkpoint loading can restore old configuration and rebuild networks. Confirm the intended setting in collection, imagination, evaluation and the reloaded checkpoint. Apply changes before compilation or graph capture. Verify source checkpoint hashes and print the effective config diff.
+2. Use a short disposable resume-and-reload pilot for both arms. Verify live and averaged policy weights, critic, world model, optimizer states, learning rates, iteration and transition counters. Match replay refill and reset behavior because the checkpoint does not contain a complete running simulator or replay buffer. Confirm nonzero learning, valid gradients and no stale graph state. Verify only the intended intervention differs.
+3. Proposed first budget is **1,000 additional iterations per arm**, saving every 250. Use seed 42, the original balanced training set, batch sizes, exploration and learning-rate schedule. Compare actual additional simulator transitions from `sim_steps` relative to the source. Match those counts across arms and report elapsed time. Use new sibling directories under each subject because the resume CLI requires a common parent. Verify the pilot advances from 8,000 and that the requested save cadence survives resume.
+
+Control template, after checking the effective source configuration. Repeat for F11. For B use a new output name and only the selected change.
+
+```powershell
+$subject = "F06"
+$root = "logs/subjects/$subject"
+uv run python scripts/train_multi_shoe.py --subject-dir "data/subjects/$subject" --cal-tag v42 --disable-clip-phase --balance-shoes --preset v43_corridor --resume-checkpoint "$root/v43-corridor-8k/model_008000.pt" --iterations 1000 --save-every 250 --out "$root/v44.3-control"
+```
+
+4. Evaluate the deployed averaged actors at 8k, 8.25k, 8.5k, 8.75k and 9k on the same held-out, all-clip and swapped batches. Use the last three matched checkpoints for the primary summary. Show each trajectory. For each endpoint report the final B − A difference and the adaptation effect `(B_after − B_frozen) − (A_after − A_frozen)`. For errors, lower is better. Compare each runner with their own control.
+5. Report whether the mechanical improvement survived adaptation, whether speed and force tracking recovered and whether individual Δ errors decreased. Use the existing ±1 pp, MAE and separation scorecard. Include both shoe powers and sign, clip failures, trial sensitivity and checkpoint spread. Keep all-clip and matched held-out conclusions separate. Only consider v45 after a stable mechanism survives these checks. Before claiming transfer, freeze the runner settings and test an independent shoe.
+
+**Return to the shared review after each stage** with the decision, commands, source revisions, data and checkpoint identities, output links, exclusions and the next justified experiment. Label measured quantities, simulated quantities and hypotheses separately.
