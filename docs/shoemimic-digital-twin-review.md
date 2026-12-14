@@ -1108,3 +1108,119 @@ python scripts/audit_v44_1_work.py --subject F06 --replay-missing
 - **Primary mechanical metrics for Row 1:** Prescribed-replay toe-off / contact-time error (`to_err_ms`, `fz_rmse_after_n`), inter-shoe `motion_root_z_shift_mm`, stance ankle `t2`/`t3` positive work & peak ankle power (against baseline `v44-base` and measured curves), plus CoP progression, clip failures, and speed tracking.
 - **Next after Row 1 screen (`8k` on F06 & F11):** If Row 1 clears/reduces contact-timing and ankle push-off error, confirm on `7k` + `7.5k`; otherwise inspect Row 3 (`ankle_gain_mult` + damping-cap telemetry) for the `+6°` dorsiflexion collapse and Row 4 (`pf_eps0` / `soleus_mult`) for plantarflexor sharing.
 
+---
+
+## 14 December 2026 · v44.2 Row 1 (`zcal`) Screen & Deep-Dive: Why F06 and F11 Respond Almost Identically (Neon)
+
+### 1. `v44.2` Row 1 (`rebuild-zcal` → `v44_2_zcal`, `8k` screen) — Null result, do not advance
+**Commands run (`6cd542c`):**
+```powershell
+python scripts/run_v44_2_interventions.py rebuild-zcal --subject-dir data/subjects/<F11|F06> --source-tag v42 --new-tag v44_2_zcal
+python scripts/run_v44_2_interventions.py run --subject-dir data/subjects/<F11|F06> --run-dir logs/subjects/<F11|F06>/v43-corridor-8k --factor zcal --level v44_2_zcal --cal-tag v44_2_zcal --stage screen --baseline-dir logs/subjects/<F11|F06>/v44-base/eval_ho_last3
+python scripts/audit_v44_1_work.py --subject <F11|F06> --cal-tag v44_2_zcal --splits held-out --checkpoints logs/subjects/<F11|F06>/v43-corridor-8k/model_008000.pt --replay-missing --out logs/subjects/<F11|F06>/v44.2-zcal-v44_2_zcal/bio_audit_8k
+```
+**Outputs:** `logs/subjects/{F11,F06}/v44.2-zcal-v44_2_zcal/` and `data/subjects/{F11,F06}/shoe_calibrations_v44_2_zcal/` (`v42` untouched, `0` failed clips, `0` speed flags).
+
+- **Height-shift & prescribed-replay timing:** `motion_root_z_shift_mm` moved only `-0.45` to `-1.28 mm` (`F11`: FR3 `-8.13→-8.72 mm`, Dev3 `-4.75→-5.25 mm`; `F06`: FR3 `-10.91→-11.36 mm`, Dev3 `-6.81→-8.09 mm`). Prescribed-replay toe-off on F11 remained late (`+18.8` / `+23.5 ms` right, `+12.1` / `+20.8 ms` left).
+- **8k held-out mechanical & metabolic impact (simulated):**
+  - **F11:** `norm_return 0.7627→0.7631`, `fz_rmse 208.8→214.4 N`, gross metabolic Δ `+3.444% → +3.390%` (`15.356/15.884 → 15.362/15.883 W/kg`), ankle pos work Δ `-0.0137 → -0.0018 J/kg` (`ankle t3` err `+0.143 → +0.148`), knee pos work Δ `+0.0528 → +0.0485 J/kg`, CoP AP Δ `-1.5 → -1.3 mm`.
+  - **F06:** `norm_return 0.8176→0.818`, gross metabolic Δ `+1.462% → +1.728%` (`12.937/13.126 → 12.869/13.091 W/kg`), ankle pos work Δ `-0.0244 → -0.0207 J/kg` (`ankle t3` err `-0.044 → -0.032`), knee pos work Δ `+0.0052 → +0.0222 J/kg`, CoP AP Δ `-1.1 → -2.2 mm`.
+- **Decision:** Row 1 (`zcal` timing weight) is **ruled out** as the driver of either the late-stance ankle push-off error or the runner-invariant shoe response. Do not spend `7k/7.5k` confirm runs on Row 1.
+
+---
+
+### 2. Why `F06 sim` and `F11 sim` produce nearly identical shoe responses (`Ankle −0.02`, `Knee +0.02–0.03`, `CoP −1.3 mm`)
+
+#### A. Phase-grid stance work decomposition: `ΔP = mean_ω · ΔM + mean_M · Δω` (`held-out` right, `8k`, `100 N`)
+
+| Positive-phase stance work Δ (`Dev3 − FR3`, J/kg) | Measured Total | Measured from `ΔM` | Measured from `Δω` | Simulated Total | Simulated from `ΔM` | Simulated from `Δω` |
+|---|---:|---:|---:|---:|---:|---:|
+| **F11 Ankle** | `−0.1453` | **`−0.1466` (101%)** | `+0.0013` | `−0.0225` | **`−0.0001` (0%)** | `−0.0224` |
+| **F11 Knee** | `+0.1365` | **`+0.1351` (99%)** | `+0.0014` | `+0.0567` | `+0.0562` | `+0.0005` |
+| **F06 Ankle** | `+0.0211` | **`+0.0472`** | `−0.0261` | `−0.0318` | **`−0.0237`** *(wrong sign)* | `−0.0081` |
+| **F06 Knee** | `−0.0288` | `+0.0070` | `−0.0358` | `+0.0030` | `−0.0188` | `+0.0219` |
+
+- In the simulator, **F11 ankle `ΔM` is zero (`-0.0001 J/kg`)** and **F06 ankle `ΔM` has the wrong sign (`-0.0237` vs `+0.0472 J/kg`)**.
+- Both simulated runners have virtually identical stance CoP progression across shoes (`F06: -1.3 mm`, `F11: -1.3 mm`) because in the column-bed shoe model CoP AP is dictated by outsole rocker (`baked_pitch_deg = 3.79°` FR3 vs `3.62°` Dev3; `toe_rest_deg = -21.0°` vs `-19.25°`), forefoot bending stiffness, and foot orientation (`sim_td_pitch = +10.2°–14.6°`, `sim_mtp_p5 = -33.0° to -35.2°` on both runners).
+
+#### B. Exact `2×2` factorial (`eval_all` + `eval_swap`, `8k`): a runner-invariant `+0.35 W/kg` foam-dissipation → quadriceps tax
+Splitting `logs/subjects/{F06,F11}/v43-corridor-8k/eval_{all,swap}/model_008000/` into **pure shoe effect** (`Dev3_shoe − FR3_shoe` on identical motion) vs **pure motion effect** (`Dev3_motion − FR3_motion` on the same shoe):
+
+| Simulated quantity (`8k`, all clips) | **F06** (`3.35 m/s`, `12.89 W/kg`) | **F11** (`4.08 m/s`, `15.50 W/kg`) |
+|---|---:|---:|
+| **Pure Shoe Effect** (`Dev3 − FR3` shoe, same motion) | **`+0.3385 W/kg` (`+2.64%`)** *(all 8 clips `+0.28` to `+0.38`)* | **`+0.3590 W/kg` (`+2.28%`)** *(all 7 clips `+0.30` to `+0.43`)* |
+| **Pure Motion Effect** (`Dev3 − FR3` motion, same shoe) | `−0.1385 W/kg` (`−1.07%`) | `−0.0177 W/kg` (`−0.11%`) |
+| Pure Shoe `qpos − ref_qpos` `root_z` sag | **`−5.51 mm`** *(abs `root_z −1.43 mm`)* | **`−6.21 mm`** *(abs `root_z −2.96 mm`)* |
+| Pure Shoe forward speed shift | `−0.017 m/s` | `−0.022 m/s` |
+| Pure Shoe stance knee / ankle angle adaptation | **`−0.00°` / `+0.00°`** | **`+0.00°` / `+0.00°`** |
+| Pure Shoe **`quadriceps`** metabolic Δ | **`+0.1612 W/kg`** *(48% of total)* | **`+0.3033 W/kg`** *(84% of total)* |
+| Pure Shoe `gluteals` + `hip_flexors` metabolic Δ | `+0.0883 W/kg` | `+0.1004 W/kg` |
+| Pure Shoe **`plantarflexors`** metabolic Δ | **`+0.0485 W/kg`** | **`−0.0666 W/kg`** *(opposite sign)* |
+
+- **100-muscle activation Δ similarity between F06 and F11 on pure shoe swap:** **Pearson `r = 0.7144`, cosine = `0.7761`**.
+- **Why `%` separation inverts on `eval_swap`:** Both runners pay essentially the same **`+0.35 W/kg`** pure-shoe quad/hip penalty. Dividing `+0.35 W/kg` by F06's lower baseline power (`12.9` vs `15.5 W/kg`) mechanically forces F06's `%` change (`+2.64%`) above F11's (`+2.28%`).
+
+#### C. Physical shoe-model audit (`shoe_calibrations_v42` + `data/canonical_shoes/{FR3,Dev3}_right.json`)
+- **Longitudinal bending / carbon-plate stiffness is `0.0 Nm/rad` for BOTH shoes:** `right_shoe_bending_stiffness_nm_rad = 0.0`, `left_shoe_bending_stiffness_nm_rad = 0.0`, `measured_bending_stiffness_nm_rad = 0.0` (`mtp_tot = 15.0 Nm/rad` human passive spring only for both `FR3` and `Dev3`). The forefoot bending-stiffness mechanism that should interact differently with each runner's footstrike and ankle leverage is completely turned off.
+- **What actually differs between `FR3` and `Dev3` right now:**
+  - `Dev3` has **`2.57×` higher viscoelastic `slider_modulus_pa`** (`607.3 kPa` vs `236.1 kPa`), `+14%` stiffer `equilibrium_shear_modulus_pa` (`435.0` vs `380.6 kPa`), lower `bristle_shear_fraction` (`0.839` vs `0.959`), `+31 g` mass (`204 g` vs `173 g`), and `toe_rest_deg` (`-19.25°` vs `-21.0°`).
+- *Hypothesis:* That uniform viscoelastic dissipation difference + `+31 g` mass drives the `-5.5 to -6.2 mm` vertical sag and `-0.02 m/s` slowdown on both runners; with `0.00°` stance kinematic adaptation on swap and `k_shoe = 0.0` on both shoes, both policies simply burn `+0.16` / `+0.30 W/kg` of quadriceps to hold the reference trajectory, masking runner-specific mechanics.
+
+---
+
+### 3. Treadmill CoP noise & V3D caveat on F11's measured `-54.2 mm` / `-0.137` / `+0.135`
+- Per-trial F11 `train` V3D (`100 N`) shows `Dev3_1` vs `Dev3_2` have virtually identical sagittal touchdown and peak kinematics (`TD_ank -7.9°` vs `-8.5°`, `TD_knee +15.4°` vs `+16.2°`, `max_knee +40.1°` vs `+43.2°`), yet `cop_ank` jumps **`+55 mm` bilaterally** (`+46.9→+102.3 mm` R, `+49.7→+93.8 mm` L), driving `ank_pos` from `0.187→0.384` and `knee_pos` from `0.430→0.271` within the same shoe (`FR3_1→FR3_2` similarly jumps `+35 mm` bilaterally from `+92→+127 mm`).
+- **Lab context (JK):** Instrumented treadmill force-plate recordings carry substantial low-force CoP noise / baseline drift across trials, which likely accounts for the large trial-to-trial CoP jumps on F11 and their downstream propagation into V3D ankle/knee inverse-dynamics moments.
+- **Implication:** Treat F11's aggregate V3D `−54.2 mm` CoP shift and `−0.137 / +0.135 J/kg` ankle/knee work shifts as **upper-bound / noise-confounded** targets rather than exact numbers to fit, while keeping **F11's consistent touchdown ankle-angle separation** (`FR3 −14.9°/−13.2°` vs `Dev3 −7.9°/−8.5°`) and **clean F06 V3D** (`cop_ank` stable within `77–91 mm`, yet sim ankle `ΔM` has the wrong sign `-0.024` vs `+0.047 J/kg`) as firm mechanical constraints.
+
+### 4. Next justified experiments (`v44.2` single-factor `8k` screens)
+1. **Row 2 (`k_shoe`):** Verify independently measured longitudinal bending stiffness for `FR3` vs `Dev3` (currently `0.0` vs `0.0` in `v42`) and screen on `8k` for both runners (with `bio_audit_8k`) to test whether turning on actual forefoot plate stiffness restores runner-specific CoP / ankle `ΔM` / MTP negative-work separation.
+2. **Row 3 (`ankle_gain_mult` + ankle telemetry):** Screen ankle gain/damping-cap occupancy to test whether ankle impedance tuning addresses the `2×` sim ankle push-off power (`+14.5–17.6` vs `+7.5–9.5 W/kg`) and `+6°` ankle dorsiflexion collapse over IK.
+3. **Row 4 (`pf_eps0` / `soleus_mult`):** Screen plantarflexor tendon strain / soleus-vs-gastroc sharing if joint mechanics improve while plantarflexors remain flat/inverted (`F11` pure-shoe `plantarflexors = −0.067 W/kg`).
+
+
+## v44.1 follow-up · Why do the simulated runners respond so similarly?
+
+**The priority for v44.2 is to find where the difference between runners disappears.** Changing shoes produces nearly identical simulated changes in ankle work and center of pressure (CoP) for F06 and F11. An intervention could reduce excess ankle work in both runners and still leave this problem untouched.
+
+### Measure the runner-by-shoe interaction
+
+Calculate **Δ = Dev3 − FR3** separately for each runner. Then calculate **D = ΔF11 − ΔF06** for the human data and again for the simulation. A common shift in both predicted responses cancels out of D.
+
+| Outcome | F06 measured Δ | F06 simulated Δ | F11 measured Δ | F11 simulated Δ | Measured D | Simulated D |
+|---|---:|---:|---:|---:|---:|---:|
+| Ankle positive work, stance (J/kg) | +0.035 | −0.019 | −0.137 | −0.022 | **−0.171** | **−0.003** |
+| Ankle positive work, final third (J/kg) | +0.033 | +0.002 | −0.122 | +0.007 | **−0.155** | **+0.006** |
+| Knee positive work, stance (J/kg) | −0.013 | +0.022 | +0.135 | +0.034 | **+0.148** | **+0.012** |
+| Mean fore–aft CoP relative to ankle (mm) | −2.2 | −1.3 | −54.2 | −1.3 | **−51.9** | **≈0.0** |
+
+Source is `logs/subjects/{F06,F11}/v44.1-work/checkpoint_summary.csv`, held-out right leg, 100 N, human and three-checkpoint mean rows. Differences use unrounded values. Simulated stance ankle work D was −0.016, −0.004 and +0.011 J/kg at 7k, 7.5k and 8k. Even its sign changes across checkpoints.
+
+The measured pattern suggests F11 does more positive ankle work and less positive knee work in FR3. F06 shows smaller changes in the opposite direction. The simulation gives both runners the same direction of change at both joints. Joint work alone cannot establish energy transfer between joints or explain the metabolic savings.
+
+### How much of the measured difference can we trust?
+
+The earlier F11 right-leg windows give these comparisons when matching trial numbers within each shoe. Keep them separate from the held-out estimates above.
+
+| F11 Dev3 − FR3 | Trial 1 pair | Trial 2 pair |
+|---|---:|---:|
+| Ankle positive stance work (J/kg) | −0.107 | −0.042 |
+| Knee positive stance work (J/kg) | +0.128 | +0.042 |
+| Mean fore–aft CoP relative to ankle (mm) | −44.9 | −24.4 |
+
+Both pairs support the same direction, but removing Dev3_1 while retaining both FR3 trials reverses the ankle contrast. Right-leg CoP shifts about 55 mm between Dev3 trials. Check plate registration, foot assignment, heel and ankle landmarks, and trial order before treating the aggregate F11 difference as a quantitative target. Keep the more consistent F11 touchdown angle difference (about 6° more plantarflexion in FR3) as a separate check. Report matched pairs, all eligible trials, leave-one-trial-out results and both legs wherever coverage permits.
+
+### Does late toe-off explain the excess ankle work?
+
+Across accepted right-leg strides in the held-out `bio-rollout.npz` files at 100 N, peak positive ankle power occurred roughly 64 ms before simulated toe-off in F06 and 50 ms before toe-off in F11. The final 20 ms contributed about 0.052 and 0.067 J/kg of positive work, respectively. Excess positive stance work was 0.22–0.28 J/kg in F06 and 0.49–0.61 J/kg in F11 across shoes.
+
+Even removing the entire final 20 ms would leave most of the discrepancy. Recalibration could still change loading throughout stance. Inspect the middle third first. F11 already produces 0.174–0.203 J/kg of simulated positive ankle work there, compared with 0.004–0.010 J/kg measured.
+
+### What Neon should test in v44.2
+
+1. **Recalibrate and repeat the comparison.** Keep the planned training-only height calibration and unchanged v42 control. Report contact timing, dorsiflexion excursion, plantarflexion velocity, midstance and push-off work, and CoP progression. Reproduce the interaction table for each arm. Score a shared reduction in excess ankle work separately from improvement in each runner’s Δ and the difference D.
+2. **Trace ankle control in both arms, even if toe-off improves.** Plot synchronized reference and simulated angles and velocities, equilibrium angle, learned stiffness and damping, damping-cap occupancy, desired and realized muscle moments, passive and external moments, GRF and ankle power. Plot both shoes and their difference, then overlay F06 and F11. Identify the first phase where the measured responses separate but the simulated responses converge. Test whether the 4° tracking corridor permits excessive dorsiflexion before correction. Keep gain and corridor changes separate from calibration.
+3. **Follow the first missing difference.** If touchdown angle separates by shoe but CoP and external ankle moment barely change, inspect forefoot registration, contact progression, bending resistance and MTP mechanics. If external moment separates but joint work does not, examine angular velocity and controller timing. If joint work separates but metabolic power does not, examine soleus–gastrocnemius sharing, fiber velocity under load and tendon storage and return. Change one mechanism at a time.
+
+**Decision for v44.3.** Report signed interaction error `D_sim − D_measured` alongside both individual errors. Look for smaller individual errors and a more accurate difference that persists across checkpoints, thresholds and credible trial comparisons. Increasing separation alone can move the wrong runner or amplify a measurement artifact. If the mechanical target remains uncertain, report the range supported by the trial checks. Keep PRE outside tuning and judge the eventual metabolic result against both runners’ measured responses (+0.219% and +4.383%, separation 4.164 pp).
+
