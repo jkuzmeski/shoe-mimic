@@ -1043,3 +1043,68 @@ uv run python scripts/train_multi_shoe.py --subject-dir "data/subjects/$subject"
 5. Report whether the mechanical improvement survived adaptation, whether speed and force tracking recovered and whether individual Δ errors decreased. Use the existing ±1 pp, MAE and separation scorecard. Include both shoe powers and sign, clip failures, trial sensitivity and checkpoint spread. Keep all-clip and matched held-out conclusions separate. Only consider v45 after a stable mechanism survives these checks. Before claiming transfer, freeze the runner settings and test an independent shoe.
 
 **Return to the shared review after each stage** with the decision, commands, source revisions, data and checkpoint identities, output links, exclusions and the next justified experiment. Label measured quantities, simulated quantities and hypotheses separately.
+
+---
+
+## 14 December 2026 · v44.1 Audit Results & Stage-Gate Decision (Neon)
+
+**Source revision:** `6cd542c` on `master` (all three `v44.1`–`v44.3` stages implemented and verified: 35/35 combined CUDA tests passing).
+**Audit command:**
+```powershell
+python scripts/audit_v44_1_work.py --subject F11 --replay-missing
+python scripts/audit_v44_1_work.py --subject F06 --replay-missing
+```
+**Checkpoints audited:** `logs/subjects/{F06,F11}/v43-corridor-8k/model_{007000,007500,008000}.pt` (deployed averaged actors, `v44-base` allocator `k=0, b=1`, `v42` calibration, clip phase off, replayed with `--record-biomechanics`).
+**Deliverables:** `logs/subjects/F11/v44.1-work/` and `logs/subjects/F06/v44.1-work/` (`manifest.json`, `summary.json`, `rejection_table.csv`, `per_stride.csv`, `per_trial.csv`, `checkpoint_summary.csv`, `trial_sensitivity_loto.csv`, and curve/delta/bar PNGs).
+
+### 1. Verification & coverage
+- **Simulator sanity:** `0` failed clips across all held-out replays (`F06`: 0/6 across held-out + train; `F11`: 0/3 held-out, 1 clip `Dev3_1` on train `7k/7.5k`, 0 at `8k`). Independent CPU MuJoCo inverse-dynamics balance residuals `<= 0.025–0.029 Nm` across all 8 sagittal joints (`knee <= 0.016 Nm`, `ankle <= 0.0075 Nm`). Step-summed full-wrench CoP vs pressure-center RMS `0.015–0.676 mm` (`ext_ankle_moment_full_vs_pc_rms = 2.29–3.57 Nm`). Synchronous substep tendon cycle energy balance error `0.0000 J/kg` (`<= 2e-6 J/kg`).
+- **Human coverage & exclusions:** `F06` passed `>=3` strides on both sides and all 4 trials in both splits. `F11` held-out `FR3_2` retained `6` right and `1` left strides → **left held-out marked `unavailable`** (`right`-only primary comparison on F11 held-out; both sides checked in `train`). `100 N` and `200 N` GRF thresholds preserve all signs and main conclusions.
+
+### 2. Measured vs simulated joint work & CoP (`held-out`, Right, `100 N`, 3-ckpt mean; `Dev3 − FR3`)
+
+| Quantity (J/kg unless noted) | F06 Measured | F06 Simulated | F06 Error (S−H) | F11 Measured | F11 Simulated | F11 Error (S−H) |
+|---|---:|---:|---:|---:|---:|---:|
+| Stance duration (s) | `+0.0033` (`0.229→0.232`) | `+0.0017` (`0.234→0.236`) | `-0.0016` | `-0.0013` (`0.199→0.198`) | `+0.0017` (`0.209→0.210`) | `+0.0030` |
+| Hip pos work (stance) | `+0.0051` (`0.051→0.056`) | `-0.0122` (`0.319→0.306`) | `-0.0173` | `-0.0619` (`0.211→0.149`) | `-0.0017` (`0.078→0.076`) | `+0.0601` |
+| Knee pos work (stance) | `-0.0128` (`0.420→0.407`) | `+0.0223` (`0.550→0.572`) | `+0.0350` | `+0.1348` (`0.217→0.351`) | `+0.0345` (`0.808→0.842`) | `-0.1003` |
+| Knee `t3` push-off pos work | `-0.0017` (`0.121→0.120`) | `-0.0030` (`0.041→0.038`) | `-0.0012` | `+0.1063` (`0.039→0.145`) | `+0.0073` (`0.088→0.096`) | `-0.0990` |
+| Ankle pos work (stance) | `+0.0346` (`0.471→0.505`) | `-0.0193` (`0.748→0.729`) | `-0.0539` | `-0.1366` (`0.403→0.267`) | `-0.0223` (`0.895→0.873`) | `+0.1144` |
+| Ankle `t2` mid-stance pos work | `+0.0007` (`0.047→0.047`) | `-0.0206` (`0.192→0.171`) | `-0.0213` | `-0.0057` (`0.010→0.004`) | `-0.0296` (`0.203→0.174`) | `-0.0239` |
+| Ankle `t3` push-off pos work | `+0.0332` (`0.423→0.457`) | `+0.0016` (`0.556→0.557`) | `-0.0317` | `-0.1220` (`0.382→0.260`) | `+0.0072` (`0.692→0.699`) | `+0.1292` |
+| Ankle neg work (stance) | `-0.0405` (`-0.261→-0.301`) | `+0.0466` (`-0.394→-0.347`) | `+0.0872` | `+0.0112` (`-0.395→-0.384`) | `+0.0042` (`-0.216→-0.211`) | `-0.0070` |
+| Ankle net work (stance) | `-0.0059` (`+0.210→+0.204`) | `+0.0273` (`+0.354→+0.382`) | `+0.0333` | `-0.1255` (`+0.008→-0.117`) | `-0.0181` (`+0.679→+0.661`) | `+0.1074` |
+| CoP AP rel. ankle (mm) | `-2.2` (`80.1→77.9`) | `-1.3` (`97.4→96.1`) | `+0.9` | `-54.2` (`126.3→72.1`) | `-1.3` (`88.4→87.1`) | `+52.9` |
+| MTP pos / neg (`sim_only`) | — | `+0.011 / -0.026` (`Δ -0.0007`) | — | — | `+0.010 / -0.031` (`Δ -0.0006`) | — |
+
+*(Training-window measured checks reproduced Codex's preliminary positive-work Δ table across all 4 runner/side rows to within `0.001–0.005 J/kg`. On `train` left for F11, measured ankle `t3` pos work Δ = `-0.085` vs simulated `+0.033`, error `+0.118 J/kg`; measured CoP AP Δ = `-35.9 mm` vs simulated `+0.6 mm`.)*
+
+### 3. Simulated muscle-group metabolics (`held-out`, 3-ckpt mean, `Dev3 − FR3`)
+- **F06** (`gross +0.266 W/kg`, `+2.08%`): `quadriceps +0.108 W/kg (+8.52%)`, `hamstrings +0.046 (+2.73%)`, `all plantarflexors +0.015 W/kg (+0.57%)` (`soleus +0.006`, `gasmed +0.011`, `gaslat +0.009`, `other_plantarflexors -0.012`).
+- **F11** (`gross +0.516 W/kg`, `+3.39%`): `quadriceps +0.224 W/kg (+12.59%)`, `dorsiflexors +0.052 (+6.78%)`, `all plantarflexors +0.020 W/kg (+0.61%)`, where **`soleus -0.047 W/kg (-3.53%)` cancels `other_plantarflexors +0.071 W/kg (+8.62%)`** (`gasmed -0.004`, `gaslat -0.0003`).
+
+### 4. Earliest reproducible disagreements & critical measurement check
+
+1. **Simulated ankle contact-timing & push-off power pathology (both F06 and F11 — simulated quantities & verified calibration check):**
+   - Simulated peak ankle plantarflexion moment is **smaller** than measured (`-1.85` vs `-2.65 Nm/kg` on F11; `-1.72` vs `-2.15 Nm/kg` on F06), yet simulated peak positive ankle power is **~2× measured** (`+14.5–17.6` vs `+7.5–9.5 W/kg` on F11; `+10.2` vs `+7.8 W/kg` on F06) and simulated mid-stance (`t2`) positive work is `4–20×` measured (`+0.19–0.20` vs `+0.01–0.05 J/kg`).
+   - At peak positive power, simulated plantarflexion velocity is **`-7.8 to -9.8 rad/s`** vs measured **`-4.2 to -5.1 rad/s`**, and simulated stance ankle dorsiflexion collapses `+6°` deeper than reference IK (`+31–33.5°` vs `+25–27°`).
+   - **`v44.2` pre-check (`audit-zcal` & `audit-mtp`):**
+     - **Row 1 (`audit-zcal`):** Both `F11` and `F06` `shoe_calibrations_v42` **predate commit `628033d` by ~2.8 h** (`-10,083` to `-10,359 s`, training-only fit, zero held-out leaks). Prescribed-replay toe-off is systematically late (`+8` to `+25.5 ms`), `fz_rmse` is `116–431 N`, and `motion_root_z_shift_mm` has a `3.4–4.1 mm` inter-shoe gap (`F11`: FR3 `-8.13` vs Dev3 `-4.75 mm`; `F06`: FR3 `-10.91` vs Dev3 `-6.81 mm`).
+     - **Row 2 (`audit-mtp`):** Passed (`all_checks_passed: true`; Hooke sign, `Nm/rad` units, rest angles `-21.0°`/`-19.25°`, `no_double_counting_residual_nm = 0.0`).
+   - *Hypothesis:* Late toe-off (`+14–25 ms`) keeps the foot loaded while the ankle is already rapidly plantarflexing (`-8 to -10 rad/s`), inflating mid-to-late-stance positive ankle power and washing out inter-shoe push-off differences.
+
+2. **Measured V3D data-integrity flag on F11 (LOTO + bilateral per-trial CoP check — measured quantities, flag before chasing F11 CoP/work Δ blindly):**
+   - On F11 `train`, **both legs shift identically in `cop_ankle_ap_mean_m` *within* the same shoe**:
+     - `Dev3_1`: `+46.9` R / `+49.7 mm` L (`ank_pos 0.187/0.250`, `knee_pos 0.430/0.285`)
+     - `FR3_1`: `+91.8` R / `+91.9 mm` L (`ank_pos 0.294/0.378`, `knee_pos 0.302/0.202`)
+     - `Dev3_2`: `+102.3` R / `+93.8 mm` L (`ank_pos 0.384/0.384`, `knee_pos 0.271/0.191`)
+     - `FR3_2`: `+126.7` R / `+123.4 mm` L (`ank_pos 0.426/0.453`, `knee_pos 0.229/0.166`)
+   - **LOTO reversal:** Dropping `Dev3_1` flips F11 `train` right measured `ank_pos Δ` from `-0.074` to **`+0.024 J/kg`** (`knee_pos Δ`: `+0.085 → +0.006 J/kg`); dropping `FR3_2` reduces `ank_pos Δ` to `-0.009 J/kg`.
+   - Meanwhile, F11's measured touchdown ankle angle *does* separate cleanly by shoe (`FR3_1/2: -14.9° / -13.2°` vs `Dev3_1/2: -7.9° / -8.5°`), whereas `Dev3_1` vs `Dev3_2` have nearly identical TD ankle angle (`-7.9°` vs `-8.5°`) despite the **`55 mm` bilateral `cop_ank` jump** (`Dev3_1` and `FR3_2` also have weaker single-foot GRF alignment `corr_R/L = 0.52–0.87` vs `0.99–1.00` on `Dev3_2` and `FR3_1`).
+   - *Hypothesis:* A trial-level V3D force-plate AP registration / foot-assignment offset on `Dev3_1`/`FR3_2` likely inflates a substantial fraction of F11's measured V3D ankle-to-knee work contrast, even though F11's real touchdown plantarflexion shift (`~5.8°`) is consistent across all 4 trials. We should audit that V3D AP registration before using F11's aggregate `-0.137 / +0.135 J/kg` work Δ as a hard quantitative target.
+
+### 5. Stage-Gate Decision for `v44.2`
+- **Selected first intervention: Row 1 (`zcal` — rebuild dynamic height calibration with `628033d` timing fix on training clips only into new tag `v44_2_zcal`, leaving `v42` untouched).**
+- **Primary mechanical metrics for Row 1:** Prescribed-replay toe-off / contact-time error (`to_err_ms`, `fz_rmse_after_n`), inter-shoe `motion_root_z_shift_mm`, stance ankle `t2`/`t3` positive work & peak ankle power (against baseline `v44-base` and measured curves), plus CoP progression, clip failures, and speed tracking.
+- **Next after Row 1 screen (`8k` on F06 & F11):** If Row 1 clears/reduces contact-timing and ankle push-off error, confirm on `7k` + `7.5k`; otherwise inspect Row 3 (`ankle_gain_mult` + damping-cap telemetry) for the `+6°` dorsiflexion collapse and Row 4 (`pf_eps0` / `soleus_mult`) for plantarflexor sharing.
+
