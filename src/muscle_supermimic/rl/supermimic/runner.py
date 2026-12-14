@@ -280,6 +280,19 @@ class SuperMimicRunner:
     def _shoe_id(self, f: torch.Tensor) -> torch.Tensor:
         return self._clip_shoe_id[self.motion.clip_id[f]]
 
+    def _build_env_noise_scale(self) -> torch.Tensor:
+        N, dev = self.uenv.num_envs, self.device
+        lo = float(self.cfg.action_noise_min_frac)
+        if not (0.0 <= lo <= 1.0):
+            raise ValueError(f"action_noise_min_frac must be in [0, 1], got {lo}")
+        if lo >= 1.0 or N <= 1:
+            return torch.ones((N, 1), dtype=torch.float32, device=dev)
+        scale = torch.ones(N, dtype=torch.float32, device=dev)
+        for sid in torch.unique(self._env_shoe_id).tolist():
+            idx = (self._env_shoe_id == int(sid)).nonzero(as_tuple=False).squeeze(-1)
+            scale[idx] = 1.0 if idx.numel() <= 1 else torch.linspace(lo, 1.0, idx.numel(), device=dev)
+        return scale.unsqueeze(-1)
+
     def _build_networks(self):
         c, dev = self.cfg, self.device
         self._clip_shoe_id = getattr(
@@ -299,6 +312,13 @@ class SuperMimicRunner:
                 cocontract_scale=c.impedance_cocontract_scale, passive_joints=self.cmd.passive_joints,
             )
             action_dim = 3 * self.impedance.nq
+        self.action_dim = action_dim
+        tau_n = float(c.action_noise_tau)
+        if tau_n < 0.0:
+            raise ValueError(f"action_noise_tau must be >= 0, got {tau_n}")
+        self._noise_rho = math.exp(-self.uenv.step_dt / tau_n) if tau_n > 0.0 else 0.0
+        self._noise_innov = math.sqrt(max(0.0, 1.0 - self._noise_rho * self._noise_rho))
+        self._env_noise_scale = self._build_env_noise_scale()
         self.imp_state_dim = action_dim if c.impedance_action and c.impedance_tau_act > 0 else 0
         foot_kin, shoe_prior, contact_dyn = None, None, None
         if c.wm_contact_head:
@@ -411,15 +431,31 @@ class SuperMimicRunner:
                 if self._grf_mask[i]:
                     rc.weight = float(self.reward_w[i].item() / self.reward_scale)
 
+    def step_explore_noise(self, noise_state: torch.Tensor | None) -> torch.Tensor | None:
+        """Next per-env impedance exploration noise (correlated AR(1) and/or shoe-balanced stratified)."""
+        c = self.cfg
+        if not c.impedance_action or c.action_noise <= 0.0:
+            return None
+        if noise_state is not None:
+            sigma = c.action_noise * self._env_noise_scale
+            return self._noise_rho * noise_state + (self._noise_innov * sigma) * torch.randn_like(noise_state)
+        if c.action_noise_min_frac < 1.0:
+            sigma = c.action_noise * self._env_noise_scale
+            return sigma * torch.randn((self.uenv.num_envs, self.action_dim), device=self.device)
+        return None
+
     def map_action(self, pi_mod: Policy, obs: torch.Tensor, goal: torch.Tensor, S, f: torch.Tensor, *,
-                   noise: float = 0.0, imp_state: torch.Tensor | None = None, return_imp_state: bool = False):
+                   noise: float = 0.0, imp_state: torch.Tensor | None = None, return_imp_state: bool = False,
+                   raw_noise: torch.Tensor | None = None):
         """Evaluate ``pi_mod`` and map impedance parameters (when enabled) to bounded muscle excitations ``[0, 1]^nm``."""
         raw = pi_mod(obs, goal)
         if not pi_mod.raw_output:
             u = networks.explore(raw, noise, self.cfg.action_noise_dist).to(raw.dtype) if noise > 0 else raw
             return (u, None) if return_imp_state else u
         assert self.impedance is not None
-        if noise > 0:
+        if raw_noise is not None:
+            raw = raw + raw_noise
+        elif noise > 0:
             raw = raw + noise * torch.randn_like(raw)
         next_imp = self.impedance.filter_theta(raw, imp_state) if self.imp_state_dim else raw
         m = self.motion
@@ -484,7 +520,7 @@ class SuperMimicRunner:
             feats.append(self._critic_shoe_feats[self._shoe_id(f)])
         if self._critic_use_imp:
             feats.append(
-                imp_state
+                torch.tanh(imp_state).detach()
                 if imp_state is not None
                 else torch.zeros((f.shape[0], self.imp_state_dim), dtype=torch.float32, device=f.device)
             )
@@ -785,6 +821,8 @@ class SuperMimicRunner:
                                    cpu_fields=("shoe_state",) if (self.wm_shoe is not None and c.wm_shoe_cpu) else ())  # fmt: skip
         self.ep_ret = torch.zeros(u.num_envs, device=self.device)
         self._collect_imp = torch.zeros(u.num_envs, self.imp_state_dim, device=self.device) if self.imp_state_dim else None
+        use_corr = bool(c.impedance_action and c.action_noise > 0.0 and c.action_noise_tau > 0.0)
+        self._collect_noise = torch.zeros(u.num_envs, self.action_dim, device=self.device) if use_corr else None
         self.obs = self.env.get_observations()
         self.collector = None
         assert not c.dep or c.collect_graph, "dep runs in the graphed collector: needs collect_graph"
@@ -823,14 +861,18 @@ class SuperMimicRunner:
             self.pi.obs_norm.update(obs["policy"])
             self.pi.goal_norm.update(obs["goal"])
             extra = {"shoe_state": self.wm_shoe.snapshot()} if self.wm_shoe is not None else {}
+            raw_noise = self.step_explore_noise(self._collect_noise)
             if self._collect_imp is not None:
                 extra["imp_state"] = self._collect_imp.clone()
                 a, next_imp = self.map_action(
                     self.pi, obs["policy"], obs["goal"], S, f,
                     noise=self.cfg.action_noise, imp_state=self._collect_imp, return_imp_state=True,
+                    raw_noise=raw_noise,
                 )
             else:
-                a = self.map_action(self.pi, obs["policy"], obs["goal"], S, f, noise=self.cfg.action_noise)
+                a = self.map_action(
+                    self.pi, obs["policy"], obs["goal"], S, f, noise=self.cfg.action_noise, raw_noise=raw_noise,
+                )
             if cmd.shoe_contact is not None:
                 cmd.shoe_contact.begin_step()
             obs, rew, dones, _ = self.env.step(a)
@@ -871,10 +913,16 @@ class SuperMimicRunner:
                 if self._collect_imp is not None:
                     self._collect_imp.copy_(next_imp)
                     self._collect_imp[ids] = 0.0
+                if self._collect_noise is not None:
+                    self._collect_noise.copy_(raw_noise)
+                    self._collect_noise[ids] = 0.0
                 obs_dict, _ = u.reset(env_ids=ids)
                 obs = TensorDict(obs_dict, batch_size=[N])
-            elif self._collect_imp is not None:
-                self._collect_imp.copy_(next_imp)
+            else:
+                if self._collect_imp is not None:
+                    self._collect_imp.copy_(next_imp)
+                if self._collect_noise is not None:
+                    self._collect_noise.copy_(raw_noise)
             self.obs = obs
 
     # ------------------------------------------------------------------ evaluation-guided resets (BlinkMimic --eprobe_*)

@@ -69,6 +69,8 @@ class Collector:
         am = u.action_manager
         self.a_last, self.a_prev = am.action.clone(), am.prev_action.clone()  # the action history the observation reads
         self.imp_state = torch.zeros(u.num_envs, r.imp_state_dim, device=r.device) if r.imp_state_dim else None
+        use_corr = bool(c.impedance_action and c.action_noise > 0.0 and c.action_noise_tau > 0.0)
+        self.noise_state = torch.zeros(u.num_envs, r.action_dim, device=r.device) if use_corr else None
         self.fail_terms = [(fn, {k: v for k, v in p.items() if k != "soft_width"}) for fn, p in r.fail_terms]  # hard
         tm = u.termination_manager
         self.time_outs = [(tc.func, tc.params) for tc in tm._term_cfgs if tc.time_out]
@@ -136,13 +138,15 @@ class Collector:
         self.pi.obs_norm.update(obs)
         self.pi.goal_norm.update(goal)
         extra = {"shoe_state": r.wm_shoe.snapshot()} if r.wm_shoe is not None else {}
+        raw_noise = r.step_explore_noise(self.noise_state)
         if self.imp_state is not None:
             extra["imp_state"] = self.imp_state.clone()
             a, next_imp = r.map_action(
-                self.pi, obs, goal, S, f, noise=c.action_noise, imp_state=self.imp_state, return_imp_state=True
+                self.pi, obs, goal, S, f, noise=c.action_noise, imp_state=self.imp_state, return_imp_state=True,
+                raw_noise=raw_noise,
             )
         else:
-            a = r.map_action(self.pi, obs, goal, S, f, noise=c.action_noise)
+            a = r.map_action(self.pi, obs, goal, S, f, noise=c.action_noise, raw_noise=raw_noise)
         dep_use = torch.zeros_like(f, dtype=torch.bool)
         if self.dep is not None:
             from muscle_supermimic.rl.supermimic.dep import excitation, switch
@@ -250,6 +254,8 @@ class Collector:
         self.a_last.copy_(torch.where(dm, 0.0, a))
         if self.imp_state is not None:
             self.imp_state.copy_(torch.where(dm, 0.0, next_imp))
+        if self.noise_state is not None:
+            self.noise_state.copy_(torch.where(dm, 0.0, raw_noise))
         mjwarp.forward(sim.wp_model, sim.wp_data)
         if cmd.compliant_tendons is not None:
             cmd.compliant_tendons.reset(done, masked=True, scoped=True, sync_tendons=False)

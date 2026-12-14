@@ -283,26 +283,38 @@ class TrackingHeads:
 # MimicReward (use_mean_exp_reward=False): exp(-w_exp * mean squared error) per component
 
 
-def mimic_qpos(h: TrackingHeads, ctx: StepCtx, w_exp: float, controlled_only: bool = False) -> torch.Tensor:
+def _deadzone(err: torch.Tensor, tol: float) -> torch.Tensor:
+    """C^1-smooth deadzone residual: 0 inside [-tol, +tol], (|err| - tol) outside."""
+    return (err.abs() - tol).clamp_min(0.0) if tol > 0.0 else err
+
+
+def mimic_qpos(
+    h: TrackingHeads, ctx: StepCtx, w_exp: float, controlled_only: bool = False, q_tol_rad: float = 0.0,
+) -> torch.Tensor:
     """Root position and joints (squared errors, averaged) plus the root quaternion's angle.
 
     When ``controlled_only=True``, averages over the independent controlled joints (excluding dependent
     knee/patella spline coordinates and passive MTP joints) instead of all full-skeleton joints.
+    When ``q_tol_rad > 0``, applies a C^1 deadzone to joint angle errors while keeping root tracking tight.
     """
     f = ctx.f
     if controlled_only:
         error = (h.motion.q[f] - ctx.S[4])[..., h.controlled_indep_idx]
     else:
         error = (h.ref_q[f] - h.joints(ctx)[0])[..., h.tracked_joints]
+    if q_tol_rad > 0.0:
+        error = _deadzone(error, q_tol_rad)
     e = torch.cat(((h.motion.root_p[f] - ctx.S[0]) ** 2, error ** 2), -1).mean(-1)
     return torch.exp(-w_exp * (e + rot_angle(h.motion.root_R[f], ctx.S[1])))
 
 
-def mimic_passive_mtp(h: TrackingHeads, ctx: StepCtx, w_exp: float = 10.0) -> torch.Tensor:
+def mimic_passive_mtp(
+    h: TrackingHeads, ctx: StepCtx, w_exp: float = 10.0, tol_rad: float = 0.0,
+) -> torch.Tensor:
     """Softly track measured RTOE/LTOE passive MTP angles via proximal ankle/knee/hip coordination."""
     if h.passive_joint_idx.numel() == 0:
         return torch.ones(ctx.f.shape, device=ctx.f.device, dtype=h.ref_q.dtype)
-    error = (h.ref_q[ctx.f] - h.joints(ctx)[0])[..., h.passive_joint_idx]
+    error = _deadzone((h.ref_q[ctx.f] - h.joints(ctx)[0])[..., h.passive_joint_idx], tol_rad)
     return torch.exp(-w_exp * (error ** 2).mean(-1))
 
 
@@ -351,7 +363,9 @@ def mimic_forward_speed(h: TrackingHeads, ctx: StepCtx, scale_mps: float = 1.0) 
     return (1.0 + ((forward - speed) / max(scale_mps, 1e-6)).square()).reciprocal()
 
 
-def mimic_rpos(h: TrackingHeads, ctx: StepCtx, w_exp: float, calcn_forefoot_offset_m: float = 0.0) -> torch.Tensor:
+def mimic_rpos(
+    h: TrackingHeads, ctx: StepCtx, w_exp: float, calcn_forefoot_offset_m: float = 0.0, tol_m: float = 0.0,
+) -> torch.Tensor:
     diff = h.ref_rpos[ctx.f] - h.sites(ctx)[0]
     if calcn_forefoot_offset_m != 0.0 and h.ref_calcn_rpos is not None:
         P, R, _, _ = h.fk(ctx)
@@ -359,23 +373,36 @@ def mimic_rpos(h: TrackingHeads, ctx: StepCtx, w_exp: float, calcn_forefoot_offs
         sim_ball = (P[..., slots, :] - P[..., :1, :]) + calcn_forefoot_offset_m * R[..., slots, :, 0]
         ref_ball = h.ref_calcn_rpos[ctx.f] + calcn_forefoot_offset_m * h.ref_calcn_fwd[ctx.f]
         diff = torch.cat((diff, ref_ball - sim_ball), dim=-2)
+    if tol_m > 0.0:
+        excess = (_norm(diff) - tol_m).clamp_min(0.0)
+        return torch.exp(-w_exp * (excess.square().mean(-1) / 3.0))
     return torch.exp(-w_exp * (diff ** 2).mean((-1, -2)))
 
 
-def mimic_rquat(h: TrackingHeads, ctx: StepCtx, w_exp: float, foot_weight: float = 1.0) -> torch.Tensor:
-    sq = (h.ref_rangles[ctx.f] - h.sites(ctx)[1]) ** 2
+def mimic_rquat(
+    h: TrackingHeads, ctx: StepCtx, w_exp: float, foot_weight: float = 1.0, tol_rad: float = 0.0,
+) -> torch.Tensor:
+    diff = h.ref_rangles[ctx.f] - h.sites(ctx)[1]
+    if tol_rad > 0.0:
+        sq = ((_norm(diff) - tol_rad).clamp_min(0.0).square() / 3.0).unsqueeze(-1)
+    else:
+        sq = diff ** 2
     if foot_weight != 1.0:
         w = 1.0 + (foot_weight - 1.0) * h.rquat_foot_mask
         return torch.exp(-w_exp * (sq * w).mean((-1, -2)))
     return torch.exp(-w_exp * sq.mean((-1, -2)))
 
 
-def mimic_foot_ori(h: TrackingHeads, ctx: StepCtx, w_exp: float = 15.0) -> torch.Tensor:
+def mimic_foot_ori(
+    h: TrackingHeads, ctx: StepCtx, w_exp: float = 15.0, tol_rad: float = 0.0,
+) -> torch.Tensor:
     """Undiluted world-frame orientation tracking on tracked calcanei (immune to pelvis tilt)."""
     if h.ref_calcn_R is None:
         return torch.ones(ctx.f.shape, device=ctx.f.device, dtype=h.ref_q.dtype)
     _, R, _, _ = h.fk(ctx)
     angles = rot_angle(h.ref_calcn_R[ctx.f], R[..., h.calcn_tracked_slots, :, :])
+    if tol_rad > 0.0:
+        angles = (angles - tol_rad).clamp_min(0.0)
     return torch.exp(-w_exp * (angles ** 2).mean(-1))
 
 
@@ -397,7 +424,7 @@ def _grf_reward(error: torch.Tensor, bw: float, scale_bw: float, wide_bw: float)
 
 def mimic_grf(
     h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False,
-    flight_zero: bool = False, flight_scale_bw: float = 0.0,
+    flight_zero: bool = False, flight_scale_bw: float = 0.0, tol_bw: float = 0.0,
 ) -> torch.Tensor:
     """Track per-foot vertical load. With ``flight_zero``, also penalize loads during confirmed flight against 0."""
     target, valid = h.motion.grf_z_n, h.motion.grf_z_valid
@@ -405,6 +432,8 @@ def mimic_grf(
     load = h.grf_z(ctx, step_avg=step_avg) if step_avg else h.touch(ctx)[..., ::2]
     measured = valid[ctx.f]
     diff = torch.where(measured, load - target[ctx.f], 0.0)
+    if tol_bw > 0.0:
+        diff = _deadzone(diff, tol_bw * h.body_weight_n)
     mean_sq = diff.square().sum(-1) / measured.sum(-1).clamp(min=1)
     if flight_zero and h.motion.grf_z_flight is not None:
         flight = h.motion.grf_z_flight[ctx.f]
@@ -419,7 +448,7 @@ def mimic_grf(
 
 def mimic_grf_xy(
     h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.25, wide_bw: float = 0.0, flight_zero: bool = False,
-    flight_scale_bw: float = 0.0,
+    flight_scale_bw: float = 0.0, tol_bw: float = 0.0,
 ) -> torch.Tensor:
     """Track per-foot horizontal shear forces (Fx, Fy). With ``flight_zero``, also penalize flight shear against 0."""
     target, valid = h.motion.grf_xy_n, h.motion.grf_z_valid
@@ -427,7 +456,11 @@ def mimic_grf_xy(
     measured = valid[ctx.f]
     grf_xy = h.grf_xy(ctx)
     diff = torch.where(measured.unsqueeze(-1), grf_xy - target[ctx.f], 0.0)
-    mean_sq = diff.square().sum((-1, -2)) / (2 * measured.sum(-1).clamp(min=1))
+    if tol_bw > 0.0:
+        excess = torch.where(measured, (_norm(diff) - tol_bw * h.body_weight_n).clamp_min(0.0), 0.0)
+        mean_sq = excess.square().sum(-1) / (2 * measured.sum(-1).clamp(min=1))
+    else:
+        mean_sq = diff.square().sum((-1, -2)) / (2 * measured.sum(-1).clamp(min=1))
     if flight_zero and h.motion.grf_z_flight is not None:
         flight = h.motion.grf_z_flight[ctx.f]
         flight_sq = (

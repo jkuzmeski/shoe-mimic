@@ -27,6 +27,11 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     action_noise: float = 0.1
     """Exploration noise N(0, sigma^2) added to the action, i.e. the excitations, during collection, then clipped to
     [0, 1]. Noise on the logits would shrink to sigma * e(1 - e) at low excitations."""
+    action_noise_tau: float = 0.0
+    """Temporal correlation time constant [s] for Ornstein-Uhlenbeck (AR(1)) exploration noise on impedance actions
+    (0: i.i.d. per step; e.g. 0.15 s ~ one stance phase)."""
+    action_noise_min_frac: float = 1.0
+    """Minimum per-env noise multiplier for shoe-balanced stratified exploration across vectorized envs (1.0: uniform)."""
     action_noise_dist: Literal["gaussian", "beta", "reflect"] = "gaussian"
     """Distribution of the exploration noise (networks.explore): "gaussian" adds N(0, action_noise^2) and clips to [0, 1],
     which biases near-silent muscles upwards; "beta" draws from a Beta distribution with mean the policy's excitation and
@@ -113,7 +118,7 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     critic_epochs: int = 5
     critic_minibatches: int = 4
     use_critic: bool = True
-    critic_shoe_info: bool = True
+    critic_shoe_info: bool = False
     """Condition the critic on per-shoe physical descriptors (material, canonical sole probes, mass, toe rest)
     and the filtered impedance command state (when impedance_tau_act > 0)."""
     remat_imagination: bool = True

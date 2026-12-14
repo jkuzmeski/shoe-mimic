@@ -23,13 +23,19 @@ def _ctx(env: ManagerBasedRlEnv, command_name: str):
 
 
 @analytic(H.mimic_qpos)
-def mimic_qpos(env: ManagerBasedRlEnv, command_name: str, w_exp: float, controlled_only: bool = False) -> torch.Tensor:
-    return H.mimic_qpos(*_ctx(env, command_name), w_exp=w_exp, controlled_only=controlled_only)
+def mimic_qpos(
+    env: ManagerBasedRlEnv, command_name: str, w_exp: float, controlled_only: bool = False, q_tol_rad: float = 0.0,
+) -> torch.Tensor:
+    return H.mimic_qpos(
+        *_ctx(env, command_name), w_exp=w_exp, controlled_only=controlled_only, q_tol_rad=q_tol_rad,
+    )
 
 
 @analytic(H.mimic_passive_mtp)
-def mimic_passive_mtp(env: ManagerBasedRlEnv, command_name: str, w_exp: float = 10.0) -> torch.Tensor:
-    return H.mimic_passive_mtp(*_ctx(env, command_name), w_exp=w_exp)
+def mimic_passive_mtp(
+    env: ManagerBasedRlEnv, command_name: str, w_exp: float = 10.0, tol_rad: float = 0.0,
+) -> torch.Tensor:
+    return H.mimic_passive_mtp(*_ctx(env, command_name), w_exp=w_exp, tol_rad=tol_rad)
 
 
 @analytic(H.mimic_qvel)
@@ -58,19 +64,25 @@ def mimic_forward_speed(env: ManagerBasedRlEnv, command_name: str, scale_mps: fl
 
 @analytic(H.mimic_rpos)
 def mimic_rpos(
-    env: ManagerBasedRlEnv, command_name: str, w_exp: float, calcn_forefoot_offset_m: float = 0.0,
+    env: ManagerBasedRlEnv, command_name: str, w_exp: float, calcn_forefoot_offset_m: float = 0.0, tol_m: float = 0.0,
 ) -> torch.Tensor:
-    return H.mimic_rpos(*_ctx(env, command_name), w_exp=w_exp, calcn_forefoot_offset_m=calcn_forefoot_offset_m)
+    return H.mimic_rpos(
+        *_ctx(env, command_name), w_exp=w_exp, calcn_forefoot_offset_m=calcn_forefoot_offset_m, tol_m=tol_m,
+    )
 
 
 @analytic(H.mimic_rquat)
-def mimic_rquat(env: ManagerBasedRlEnv, command_name: str, w_exp: float, foot_weight: float = 1.0) -> torch.Tensor:
-    return H.mimic_rquat(*_ctx(env, command_name), w_exp=w_exp, foot_weight=foot_weight)
+def mimic_rquat(
+    env: ManagerBasedRlEnv, command_name: str, w_exp: float, foot_weight: float = 1.0, tol_rad: float = 0.0,
+) -> torch.Tensor:
+    return H.mimic_rquat(*_ctx(env, command_name), w_exp=w_exp, foot_weight=foot_weight, tol_rad=tol_rad)
 
 
 @analytic(H.mimic_foot_ori)
-def mimic_foot_ori(env: ManagerBasedRlEnv, command_name: str, w_exp: float = 15.0) -> torch.Tensor:
-    return H.mimic_foot_ori(*_ctx(env, command_name), w_exp=w_exp)
+def mimic_foot_ori(
+    env: ManagerBasedRlEnv, command_name: str, w_exp: float = 15.0, tol_rad: float = 0.0,
+) -> torch.Tensor:
+    return H.mimic_foot_ori(*_ctx(env, command_name), w_exp=w_exp, tol_rad=tol_rad)
 
 
 @analytic(H.mimic_rvel_rot)
@@ -86,22 +98,23 @@ def mimic_rvel_lin(env: ManagerBasedRlEnv, command_name: str, w_exp: float) -> t
 @analytic(H.mimic_grf)
 def mimic_grf(
     env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False,
-    flight_zero: bool = False, flight_scale_bw: float = 0.0,
+    flight_zero: bool = False, flight_scale_bw: float = 0.0, tol_bw: float = 0.0,
 ) -> torch.Tensor:
     return H.mimic_grf(
         *_ctx(env, command_name),
-        scale_bw=scale_bw, wide_bw=wide_bw, step_avg=step_avg, flight_zero=flight_zero, flight_scale_bw=flight_scale_bw,
+        scale_bw=scale_bw, wide_bw=wide_bw, step_avg=step_avg, flight_zero=flight_zero,
+        flight_scale_bw=flight_scale_bw, tol_bw=tol_bw,
     )
 
 
 @analytic(H.mimic_grf_xy)
 def mimic_grf_xy(
     env: ManagerBasedRlEnv, command_name: str, scale_bw: float = 0.25, wide_bw: float = 0.0, flight_zero: bool = False,
-    flight_scale_bw: float = 0.0,
+    flight_scale_bw: float = 0.0, tol_bw: float = 0.0,
 ) -> torch.Tensor:
     return H.mimic_grf_xy(
         *_ctx(env, command_name),
-        scale_bw=scale_bw, wide_bw=wide_bw, flight_zero=flight_zero, flight_scale_bw=flight_scale_bw,
+        scale_bw=scale_bw, wide_bw=wide_bw, flight_zero=flight_zero, flight_scale_bw=flight_scale_bw, tol_bw=tol_bw,
     )
 
 

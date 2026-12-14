@@ -1513,7 +1513,7 @@ def test_critic_shoe_info_distinct_mirror_compat_and_grad(tmp_path):
         assert r_from_legacy.cfg.critic_shoe_info is False
         assert int(r_from_legacy.critic.norm.mean.shape[0]) == base_dim
 
-        # 6. Filtered impedance state (impedance_tau_act > 0) included cleanly in critic input when critic_shoe_info=True.
+        # 6. Filtered impedance state (impedance_tau_act > 0) passed as bounded, detached tanh(imp_state).
         r_imp = SuperMimicRunner(
             env,
             asdict(SuperMimicRunnerCfg(**base_kw, critic_shoe_info=True, impedance_action=True, impedance_tau_act=0.05)),
@@ -1521,9 +1521,15 @@ def test_critic_shoe_info_distinct_mirror_compat_and_grad(tmp_path):
         )
         assert r_imp.imp_state_dim > 0
         assert int(r_imp.critic.norm.mean.shape[0]) == base_dim + CRITIC_SHOE_DIM + r_imp.imp_state_dim
-        imp0 = torch.randn((2, r_imp.imp_state_dim), device="cuda:0")
+        imp0 = (5.0 * torch.randn((2, r_imp.imp_state_dim), device="cuda:0")).requires_grad_(True)
         x_imp_step = r_imp._imag_step(S_same, hist, f_ab, a0, imp0)[5]
-        torch.testing.assert_close(x_imp_step, r_imp._critic_input(S_same, f_ab, a0, imp0), atol=1e-6, rtol=1e-6)
+        x_imp_direct = r_imp._critic_input(S_same, f_ab, a0, imp0)
+        torch.testing.assert_close(x_imp_step, x_imp_direct, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(
+            x_imp_direct[:, -r_imp.imp_state_dim :], torch.tanh(imp0.detach()), atol=1e-6, rtol=1e-6
+        )
+        v_imp = r_imp.value(x_imp_direct).sum()
+        assert torch.autograd.grad(v_imp, imp0, allow_unused=True)[0] is None
     finally:
         env.close()
 
@@ -1737,6 +1743,209 @@ def test_ingest_dynamic_timing_window_flags_and_no_heldout_fallback(tmp_path):
                 ing.align_canonical_shoe_motion(
                     scale_dict, mount, "FR3", [], [fake_ho], tmp_path / "summary.json", dynamic_column_bed=True
                 )
+
+
+def test_corridor_tracking_rewards_c1_and_tight_guardrails():
+    """Corridor tracking rewards have zero gradient inside tolerance, C^1 walls, and keep root/flight_zero tight."""
+    from types import SimpleNamespace
+
+    from muscle_supermimic.tasks.tracking.mdp import heads as H
+
+    B, NQ, NS = 3, 4, 2
+    I3 = torch.eye(3).expand(B, 3, 3)
+    I3_s = torch.eye(3).expand(1, NS, 3, 3)
+
+    # Lightweight stub for TrackingHeads to test exact analytic reward math + gradients.
+    h = SimpleNamespace(
+        controlled_indep_idx=torch.arange(NQ),
+        tracked_joints=slice(None),
+        passive_joint_idx=torch.tensor([0, 1]),
+        body_weight_n=700.0,
+        rquat_foot_mask=torch.tensor([[[1.0], [0.0]]]),
+        calcn_tracked_slots=torch.tensor([0, 1]),
+        ref_q=torch.zeros((2, NQ)),
+        ref_rpos=torch.zeros((2, NS, 3)),
+        ref_rangles=torch.zeros((2, NS, 3)),
+        ref_calcn_rpos=None,
+        ref_calcn_fwd=None,
+        ref_calcn_R=I3_s.expand(2, NS, 3, 3),
+        motion=SimpleNamespace(
+            q=torch.zeros((2, NQ)),
+            root_p=torch.zeros((2, 3)),
+            root_R=torch.eye(3).expand(2, 3, 3),
+            grf_z_n=torch.tensor([[1000.0, 0.0], [1000.0, 0.0]]),
+            grf_xy_n=torch.tensor([[[100.0, -50.0], [0.0, 0.0]], [[100.0, -50.0], [0.0, 0.0]]]),
+            grf_z_valid=torch.tensor([[True, False], [True, False]]),
+            grf_z_flight=torch.tensor([[False, True], [False, True]]),
+        ),
+    )
+
+    f = torch.zeros(B, dtype=torch.long)
+
+    # 1. mimic_qpos: joint errors within 0.05 rad -> reward 1.0 & zero grad; > 0.05 rad -> < 1.0 & nonzero grad;
+    #    root_p error stays tight (no deadzone on root).
+    q_err = torch.tensor([[0.0, 0.0, 0.0, 0.0], [0.03, -0.04, 0.02, 0.0], [0.10, 0.0, 0.0, 0.0]], requires_grad=True)
+    root_p = torch.zeros((B, 3), requires_grad=True)
+    ctx = H.StepCtx((root_p, I3, torch.zeros((B, 3)), torch.zeros((B, 3)), q_err, torch.zeros((B, NQ))), f)
+    r_qp = H.mimic_qpos(h, ctx, w_exp=10.0, controlled_only=True, q_tol_rad=0.05)
+    assert float(r_qp[0]) == pytest.approx(1.0)
+    assert float(r_qp[1]) == pytest.approx(1.0)
+    assert float(r_qp[2]) < 1.0
+    g_q = torch.autograd.grad(r_qp.sum(), q_err, retain_graph=True)[0]
+    assert float(g_q[1].abs().max()) == 0.0
+    assert float(g_q[2, 0]) < 0.0
+    # Root position remains tight even when q_tol_rad > 0.
+    root_p2 = torch.tensor([[0.0, 0.0, 0.03], [0.0, 0.0, 0.03], [0.0, 0.0, 0.03]], requires_grad=True)
+    ctx_rp = H.StepCtx((root_p2, I3, torch.zeros((B, 3)), torch.zeros((B, 3)), torch.zeros((B, NQ)), torch.zeros((B, NQ))), f)
+    assert float(H.mimic_qpos(h, ctx_rp, w_exp=10.0, controlled_only=True, q_tol_rad=0.05)[0]) < 1.0
+
+    # 2. mimic_rpos & mimic_rquat: isotropic site spheres / rotation balls with zero grad inside tol.
+    site_p = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.01, 0.01, 0.0], [0.0, 0.0, 0.015]], [[0.05, 0.0, 0.0], [0.0, 0.0, 0.0]]],
+        requires_grad=True,
+    )
+    site_a = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.03, 0.02, 0.0], [0.0, 0.0, 0.04]], [[0.15, 0.0, 0.0], [0.0, 0.0, 0.0]]],
+        requires_grad=True,
+    )
+    h.sites = lambda _ctx: (site_p, site_a, torch.zeros((B, NS, 6)))
+    h.joints = lambda _ctx: (q_err, torch.zeros((B, NQ)))
+    r_rp = H.mimic_rpos(h, ctx, w_exp=100.0, tol_m=0.02)
+    assert float(r_rp[1]) == pytest.approx(1.0)
+    assert float(r_rp[2]) < 1.0
+    g_rp = torch.autograd.grad(r_rp.sum(), site_p)[0]
+    assert float(g_rp[1].abs().max()) == 0.0 and float(g_rp[2, 0, 0]) < 0.0
+
+    r_rq = H.mimic_rquat(h, ctx, w_exp=15.0, foot_weight=4.0, tol_rad=0.06)
+    assert float(r_rq[1]) == pytest.approx(1.0)
+    assert float(r_rq[2]) < 1.0
+    g_rq = torch.autograd.grad(r_rq.sum(), site_a)[0]
+    assert float(g_rq[1].abs().max()) == 0.0 and float(g_rq[2, 0, 0]) < 0.0
+
+    # 3. mimic_passive_mtp: deadzone inside 0.08 rad.
+    r_mtp = H.mimic_passive_mtp(h, ctx, w_exp=10.0, tol_rad=0.08)
+    assert float(r_mtp[1]) == pytest.approx(1.0) and float(r_mtp[2]) < 1.0
+
+    # 4. mimic_foot_ori: small rotation inside 0.08 rad -> 1.0; larger rotation -> < 1.0.
+    th = torch.tensor([0.0, 0.05, 0.20])
+    R_foot = torch.eye(3).expand(B, NS, 3, 3).clone()
+    R_foot[:, 0, 0, 0] = torch.cos(th)
+    R_foot[:, 0, 0, 1] = -torch.sin(th)
+    R_foot[:, 0, 1, 0] = torch.sin(th)
+    R_foot[:, 0, 1, 1] = torch.cos(th)
+    h.fk = lambda _ctx: (torch.zeros((B, NS, 3)), R_foot, torch.zeros((B, NS, 3)), torch.zeros((B, NS, 3)))
+    r_fo = H.mimic_foot_ori(h, ctx, w_exp=15.0, tol_rad=0.08)
+    assert float(r_fo[1]) == pytest.approx(1.0) and float(r_fo[2]) < 1.0
+
+    # 5. mimic_grf & mimic_grf_xy: stance deadzone applies ONLY to stance; flight_zero stays tight!
+    grf_xyz = torch.tensor(
+        [
+            [[100.0, -50.0, 1000.0], [0.0, 0.0, 0.0]],      # exact
+            [[130.0, -50.0, 1080.0], [0.0, 0.0, 0.0]],      # within stance tol (0.18*700=126 N Fz, 0.08*700=56 N XY)
+            [[130.0, -50.0, 1080.0], [40.0, 0.0, 80.0]],    # within stance tol, but scuffing in flight!
+        ],
+        requires_grad=True,
+    )
+    ctx_g = H.StepCtx(ctx.S, f)
+    ctx_g.cache["grf_xyz"] = grf_xyz
+    h.grf_z = lambda c, step_avg=False: c.cache["grf_xyz"][..., 2]
+    h.grf_xy = lambda c: c.cache["grf_xyz"][..., :2]
+    r_fz = H.mimic_grf(h, ctx_g, scale_bw=0.3, wide_bw=1.0, step_avg=True, flight_zero=True, flight_scale_bw=0.08, tol_bw=0.18)
+    r_xy = H.mimic_grf_xy(h, ctx_g, scale_bw=0.2, wide_bw=0.75, flight_zero=True, flight_scale_bw=0.06, tol_bw=0.08)
+    assert float(r_fz[0]) == pytest.approx(1.0) and float(r_fz[1]) == pytest.approx(1.0)
+    assert float(r_fz[2]) < 0.7, f"flight_zero must stay tight under stance deadzone, got {r_fz[2]}"
+    assert float(r_xy[0]) == pytest.approx(1.0) and float(r_xy[1]) == pytest.approx(1.0)
+    # Exact stance + same flight scuff with tol_bw=0 must produce the exact same flight_zero penalty.
+    grf_scuff_only = grf_xyz.detach().clone()
+    grf_scuff_only[2, 0] = grf_scuff_only[0, 0]
+    ctx_g0 = H.StepCtx(ctx.S, f)
+    ctx_g0.cache["grf_xyz"] = grf_scuff_only
+    r_xy_ref = H.mimic_grf_xy(h, ctx_g0, scale_bw=0.2, wide_bw=0.75, flight_zero=True, flight_scale_bw=0.06, tol_bw=0.0)
+    assert float(r_xy[2].detach()) == pytest.approx(float(r_xy_ref[2]), abs=1e-6)
+    assert float(r_xy[2].detach()) < 0.9
+
+
+def test_v43_corridor_preset_and_critic_default_off():
+    """Default critic reverts to baseline (critic_shoe_info=False) and v43_corridor wires corridor + OU noise."""
+    from pathlib import Path
+    import sys
+
+    from muscle_supermimic.rl.supermimic.config import SuperMimicRunnerCfg
+
+    assert SuperMimicRunnerCfg().critic_shoe_info is False
+    assert SuperMimicRunnerCfg().action_noise_tau == 0.0
+    assert SuperMimicRunnerCfg().action_noise_min_frac == 1.0
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import train_multi_shoe as tms
+
+    args_base = tms.parse_args(["--out", "tmp_out", "--preset", "v39"])
+    assert args_base.critic_shoe_info is False
+    assert args_base.qpos_tol_deg == 0.0 and args_base.grf_tol_bw == 0.0
+    assert args_base.action_noise_tau is None and args_base.action_noise_min_frac is None
+
+    args_c = tms.parse_args(["--out", "tmp_out", "--preset", "v43_corridor"])
+    assert args_c.critic_shoe_info is False
+    assert args_c.qpos_tol_deg == pytest.approx(4.0)
+    assert args_c.rpos_tol_cm == pytest.approx(2.0)
+    assert args_c.rquat_tol_deg == pytest.approx(5.0)
+    assert args_c.foot_ori_tol_deg == pytest.approx(5.0)
+    assert args_c.mtp_tol_deg == pytest.approx(6.0)
+    assert args_c.grf_tol_bw == pytest.approx(0.18)
+    assert args_c.grf_xy_tol_bw == pytest.approx(0.08)
+    assert args_c.action_noise == pytest.approx(0.15)
+    assert args_c.action_noise_tau == pytest.approx(0.15)
+    assert args_c.action_noise_min_frac == pytest.approx(0.2)
+
+    # Explicit CLI override beats preset (both --critic-shoe-info and --no-critic-shoe-info work).
+    args_opt = tms.parse_args(["--out", "tmp_out", "--preset", "v43_corridor", "--critic-shoe-info", "--qpos-tol-deg", "2.5"])
+    assert args_opt.critic_shoe_info is True
+    assert args_opt.qpos_tol_deg == pytest.approx(2.5)
+
+
+def test_correlated_stratified_impedance_noise_balanced_per_shoe():
+    """OU AR(1) exploration preserves stationary variance, lag-1 autocorrelation, and identical per-shoe stratification."""
+    from types import SimpleNamespace
+
+    from muscle_supermimic.rl.supermimic.config import SuperMimicRunnerCfg
+    from muscle_supermimic.rl.supermimic.runner import SuperMimicRunner
+
+    N = 16
+    r = SuperMimicRunner.__new__(SuperMimicRunner)
+    r.device = "cpu"
+    r.uenv = SimpleNamespace(num_envs=N, step_dt=0.01)
+    r.cfg = SuperMimicRunnerCfg(impedance_action=True, action_noise=0.2, action_noise_tau=0.15, action_noise_min_frac=0.25)
+    # Contiguous 50/50 two-shoe layout (0..7 = shoe 0, 8..15 = shoe 1).
+    r._env_shoe_id = torch.tensor([0] * (N // 2) + [1] * (N // 2), dtype=torch.long)
+    r.action_dim = 64
+    r._noise_rho = math.exp(-0.01 / 0.15)
+    r._noise_innov = math.sqrt(1.0 - r._noise_rho**2)
+    r._env_noise_scale = r._build_env_noise_scale()
+
+    # Exact identical scale distribution for shoe 0 and shoe 1!
+    torch.testing.assert_close(r._env_noise_scale[: N // 2], r._env_noise_scale[N // 2 :])
+    assert float(r._env_noise_scale[0]) == pytest.approx(0.25)
+    assert float(r._env_noise_scale[N // 2 - 1]) == pytest.approx(1.0)
+
+    # Run stationary AR(1) chain and verify empirical std + lag-1 autocorrelation match theory.
+    torch.manual_seed(0)
+    state = torch.zeros((N, r.action_dim))
+    samples = []
+    for t in range(400):
+        state = r.step_explore_noise(state)
+        if t >= 100:
+            samples.append(state.clone())
+    X = torch.stack(samples, dim=0)  # (T, N, D)
+    # Check max-noise env (index 7 and 15: scale 1.0 -> std = 0.2) and min-noise env (index 0: scale 0.25 -> std = 0.05).
+    emp_std_hi = float(X[:, 7].std())
+    emp_std_lo = float(X[:, 0].std())
+    assert 0.16 < emp_std_hi < 0.24
+    assert 0.04 < emp_std_lo < 0.06
+    lag1 = float((X[:-1, 7] * X[1:, 7]).mean() / (X[:-1, 7].square().mean()))
+    assert abs(lag1 - r._noise_rho) < 0.04, f"Expected lag-1 autocorr ~{r._noise_rho:.3f}, got {lag1:.3f}"
+
 
 
 

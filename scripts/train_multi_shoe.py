@@ -81,6 +81,17 @@ LEGACY_REWARD_DEFAULTS: dict[str, float | bool | None] = {
     "impedance_omega_n": None,
     "impedance_zeta": None,
     "impedance_tau_act": None,
+    "qpos_tol_deg": 0.0,
+    "rpos_tol_cm": 0.0,
+    "rquat_tol_deg": 0.0,
+    "foot_ori_tol_deg": 0.0,
+    "mtp_tol_deg": 0.0,
+    "grf_tol_bw": 0.0,
+    "grf_xy_tol_bw": 0.0,
+    "action_noise": None,
+    "action_noise_tau": None,
+    "action_noise_min_frac": None,
+    "critic_shoe_info": False,
 }
 
 # Named training presets (any explicit CLI flag overrides the preset value).
@@ -309,6 +320,23 @@ TRAINING_PRESETS: dict[str, dict[str, float | bool | None]] = {
         "impedance_zeta": 0.9,
         "impedance_tau_act": 0.02,
     },
+}
+# v43_corridor keeps the baseline critic (critic_shoe_info=False), opens C^1 tracking corridors on joints,
+# sites, foot orientation, passive MTP, and stance GRFs (keeping speed, root pos, and flight_zero tight),
+# and adds temporally correlated (OU) shoe-balanced stratified exploration in impedance space.
+TRAINING_PRESETS["v43_corridor"] = {
+    **TRAINING_PRESETS["v39"],
+    "qpos_tol_deg": 4.0,
+    "rpos_tol_cm": 2.0,
+    "rquat_tol_deg": 5.0,
+    "foot_ori_tol_deg": 5.0,
+    "mtp_tol_deg": 6.0,
+    "grf_tol_bw": 0.18,
+    "grf_xy_tol_bw": 0.08,
+    "action_noise": 0.15,
+    "action_noise_tau": 0.15,
+    "action_noise_min_frac": 0.2,
+    "critic_shoe_info": False,
 }
 
 
@@ -738,7 +766,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=sorted(TRAINING_PRESETS.keys()),
         default=None,
-        help="Named reward/training preset (v28, v29, v30, v32, v33, v34, v35, v38, v39); explicit CLI flags override preset values",
+        help="Named reward/training preset (e.g. v39, v43_corridor); explicit CLI flags override preset values",
     )
     parser.add_argument(
         "--subject-dir",
@@ -780,13 +808,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stress-steps", type=int, default=0)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--no-material", action="store_true", help="Disable per-shoe 14D material descriptor ablation")
-    parser.add_argument(
-        "--no-critic-shoe-info",
-        action="store_true",
-        help="Disable per-shoe physical descriptors and filtered impedance state on the critic",
-    )
-    # Preset-controlled reward flags default to SUPPRESS so explicit CLI overrides win over --preset.
+    # Preset-controlled reward/exploration flags default to SUPPRESS so explicit CLI overrides win over --preset.
     sup = argparse.SUPPRESS
+    parser.add_argument(
+        "--critic-shoe-info",
+        action=argparse.BooleanOptionalAction,
+        default=sup,
+        help="Condition critic on 80D per-shoe descriptors and tanh(imp_state) (default: disabled / baseline critic)",
+    )
+    parser.add_argument("--action-noise", type=float, default=sup, help="Override exploration action noise std")
+    parser.add_argument(
+        "--action-noise-tau",
+        type=float,
+        default=sup,
+        help="Temporal correlation time constant [s] for OU impedance exploration noise (0: white noise)",
+    )
+    parser.add_argument(
+        "--action-noise-min-frac",
+        type=float,
+        default=sup,
+        help="Minimum per-env noise multiplier for shoe-balanced stratified exploration in [0, 1]",
+    )
+    parser.add_argument("--qpos-tol-deg", type=float, default=sup, help="C^1 deadzone tolerance [deg] on mimic_qpos joints")
+    parser.add_argument("--rpos-tol-cm", type=float, default=sup, help="C^1 deadzone tolerance [cm] on mimic_rpos sites")
+    parser.add_argument("--rquat-tol-deg", type=float, default=sup, help="C^1 deadzone tolerance [deg] on mimic_rquat")
+    parser.add_argument("--foot-ori-tol-deg", type=float, default=sup, help="C^1 deadzone tolerance [deg] on mimic_foot_ori")
+    parser.add_argument("--mtp-tol-deg", type=float, default=sup, help="C^1 deadzone tolerance [deg] on mimic_passive_mtp")
+    parser.add_argument("--grf-tol-bw", type=float, default=sup, help="C^1 stance deadzone tolerance [BW] on mimic_grf")
+    parser.add_argument("--grf-xy-tol-bw", type=float, default=sup, help="C^1 stance deadzone tolerance [BW] on mimic_grf_xy")
     parser.add_argument("--metabolic-weight", type=float, default=sup, help="Metabolic cost reward weight (0 disables)")
     parser.add_argument("--metabolic-scale", type=float, default=sup, help="Metabolic reward exponential scale (W/kg or J/kg/m)")
     parser.add_argument("--metabolic-cot", action=argparse.BooleanOptionalAction, default=sup, help="Minimize gross Cost of Transport (J/kg/m) instead of net power (W/kg)")
@@ -1060,6 +1109,8 @@ def main():
         cfg.env.rewards["mimic_qpos"].params["w_exp"] = float(args.qpos_wexp)
     if args.qpos_controlled_only is not None and "mimic_qpos" in cfg.env.rewards:
         cfg.env.rewards["mimic_qpos"].params["controlled_only"] = bool(args.qpos_controlled_only)
+    if args.qpos_tol_deg > 0.0 and "mimic_qpos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_qpos"].params["q_tol_rad"] = float(np.deg2rad(args.qpos_tol_deg))
     if args.mimic_scale is not None:
         for k in ("mimic_qpos", "mimic_qvel", "mimic_root_pos", "mimic_root_vel",
                   "mimic_rpos", "mimic_rquat", "mimic_rvel_rot", "mimic_rvel_lin"):
@@ -1071,6 +1122,8 @@ def main():
         cfg.env.rewards["mimic_rpos"].params["w_exp"] = float(args.rpos_wexp)
     if args.rpos_calcn_forefoot_offset_m is not None and "mimic_rpos" in cfg.env.rewards:
         cfg.env.rewards["mimic_rpos"].params["calcn_forefoot_offset_m"] = float(args.rpos_calcn_forefoot_offset_m)
+    if args.rpos_tol_cm > 0.0 and "mimic_rpos" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rpos"].params["tol_m"] = float(args.rpos_tol_cm) * 1.0e-2
     if args.root_pos_weight is not None and "mimic_root_pos" in cfg.env.rewards:
         cfg.env.rewards["mimic_root_pos"].weight = float(args.root_pos_weight)
     if args.root_pos_z_weight is not None and "mimic_root_pos" in cfg.env.rewards:
@@ -1083,24 +1136,36 @@ def main():
         cfg.env.rewards["mimic_rquat"].params["w_exp"] = float(args.rquat_wexp)
     if args.rquat_foot_weight is not None and "mimic_rquat" in cfg.env.rewards:
         cfg.env.rewards["mimic_rquat"].params["foot_weight"] = float(args.rquat_foot_weight)
+    if args.rquat_tol_deg > 0.0 and "mimic_rquat" in cfg.env.rewards:
+        cfg.env.rewards["mimic_rquat"].params["tol_rad"] = float(np.deg2rad(args.rquat_tol_deg))
     if args.foot_ori_weight is not None and args.foot_ori_weight > 0:
+        foot_ori_params = {"command_name": "motion", "w_exp": float(args.foot_ori_wexp)}
+        if args.foot_ori_tol_deg > 0.0:
+            foot_ori_params["tol_rad"] = float(np.deg2rad(args.foot_ori_tol_deg))
         cfg.env.rewards["mimic_foot_ori"] = RewardTermCfg(
             func=mdp_rewards.mimic_foot_ori,
             weight=float(args.foot_ori_weight),
-            params={"command_name": "motion", "w_exp": float(args.foot_ori_wexp)},
+            params=foot_ori_params,
         )
     if args.mtp_weight > 0:
+        mtp_params = {"command_name": "motion", "w_exp": float(args.mtp_wexp)}
+        if args.mtp_tol_deg > 0.0:
+            mtp_params["tol_rad"] = float(np.deg2rad(args.mtp_tol_deg))
         cfg.env.rewards["mimic_passive_mtp"] = RewardTermCfg(
             func=mdp_rewards.mimic_passive_mtp,
             weight=float(args.mtp_weight),
-            params={"command_name": "motion", "w_exp": float(args.mtp_wexp)},
+            params=mtp_params,
         )
     if args.grf_weight is not None and "mimic_grf" in cfg.env.rewards:
         cfg.env.rewards["mimic_grf"].weight = float(args.grf_weight)
     if args.grf_scale_bw is not None and "mimic_grf" in cfg.env.rewards:
         cfg.env.rewards["mimic_grf"].params["scale_bw"] = float(args.grf_scale_bw)
+    if args.grf_tol_bw > 0.0 and "mimic_grf" in cfg.env.rewards:
+        cfg.env.rewards["mimic_grf"].params["tol_bw"] = float(args.grf_tol_bw)
     if args.grf_xy_weight is not None and "mimic_grf_xy" in cfg.env.rewards:
         cfg.env.rewards["mimic_grf_xy"].weight = float(args.grf_xy_weight)
+    if args.grf_xy_tol_bw > 0.0 and "mimic_grf_xy" in cfg.env.rewards:
+        cfg.env.rewards["mimic_grf_xy"].params["tol_bw"] = float(args.grf_xy_tol_bw)
     if args.speed_weight is not None and "mimic_forward_speed" in cfg.env.rewards:
         cfg.env.rewards["mimic_forward_speed"].weight = float(args.speed_weight)
     if args.speed_scale is not None and "mimic_forward_speed" in cfg.env.rewards:
@@ -1142,7 +1207,13 @@ def main():
     cfg.agent.wm_shoe_prior = True
     cfg.agent.wm_shoe_material = not args.no_material
     cfg.agent.wm_contact_residual = True
-    cfg.agent.critic_shoe_info = not args.no_critic_shoe_info
+    cfg.agent.critic_shoe_info = bool(args.critic_shoe_info)
+    if args.action_noise is not None:
+        cfg.agent.action_noise = float(args.action_noise)
+    if args.action_noise_tau is not None:
+        cfg.agent.action_noise_tau = float(args.action_noise_tau)
+    if args.action_noise_min_frac is not None:
+        cfg.agent.action_noise_min_frac = float(args.action_noise_min_frac)
     cfg.agent.resume = checkpoint is not None
     if cfg.agent.resume:
         cfg.agent.load_run = re.escape(checkpoint.parent.name) + r"\Z"
@@ -1168,6 +1239,7 @@ def main():
     if args.stress_steps:
         stress_test(cfg, args.out, args.stress_steps)
         return
+    torch.set_float32_matmul_precision("high")
     run_train(task_id, cfg, args.out.resolve())
 
 
