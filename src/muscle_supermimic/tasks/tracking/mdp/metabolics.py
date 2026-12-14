@@ -228,6 +228,7 @@ MUSCLE_GROUPS: dict[str, tuple[str, ...]] = {
     "hip_flexors": ("iliacus", "sart", "Ps_"),
     "adductors": ("addbrev", "addlong", "addmagDist", "addmagIsch", "addmagMid", "addmagProx", "grac"),
 }
+PLANTARFLEXOR_BASES: tuple[str, ...] = MUSCLE_GROUPS["plantarflexors"]
 
 
 def strip_side(name: str) -> str:
@@ -236,6 +237,31 @@ def strip_side(name: str) -> str:
     if len(name) > 2 and name[-2] == "_" and name[-1] in ("r", "l", "R", "L"):
         return name[:-2]
     return name
+
+
+def resolve_tendon_strain_at_fmax(
+    names: tuple[str, ...] | list[str],
+    *,
+    base_strain_at_fmax: float = TENDON_STRAIN_AT_FMAX,
+    plantarflexor_strain_at_fmax: float | None = None,
+    plantarflexor_bases: tuple[str, ...] = PLANTARFLEXOR_BASES,
+) -> np.ndarray:
+    """Return per-muscle tendon strain at F_max ``eps0`` with optional plantarflexor override."""
+    base = float(base_strain_at_fmax)
+    if not np.isfinite(base) or base <= 0.0:
+        raise ValueError(f"base_strain_at_fmax must be finite and > 0, got {base_strain_at_fmax}")
+    eps0 = np.full(len(names), base, dtype=np.float64)
+    if plantarflexor_strain_at_fmax is not None:
+        pf = float(plantarflexor_strain_at_fmax)
+        if not np.isfinite(pf) or pf <= 0.0:
+            raise ValueError(
+                f"plantarflexor_strain_at_fmax must be finite and > 0, got {plantarflexor_strain_at_fmax}"
+            )
+        pf_set = set(plantarflexor_bases)
+        for i, name in enumerate(names):
+            if strip_side(name) in pf_set:
+                eps0[i] = pf
+    return eps0
 
 
 def pennation_cos(l_norm: np.ndarray, alpha0_rad: np.ndarray) -> np.ndarray:
@@ -499,6 +525,7 @@ def muscle_states_from_qpos(
     *,
     compliant_tendons: bool = False,
     tendon_strain_at_fmax: float = TENDON_STRAIN_AT_FMAX,
+    plantarflexor_strain_at_fmax: float | None = None,
     tendon_toe_beta: float = TENDON_TOE_BETA,
 ) -> dict[str, np.ndarray]:
     """Evaluate tendon length, velocity, normalized length/velocity, and active force from ``qpos`` + ``act``.
@@ -507,6 +534,14 @@ def muscle_states_from_qpos(
     applies Rajagopal (2016) series-elastic tendon equilibrium to separate elastic tendon stretch/recoil
     ``dl_T/dt`` from contractile-element (fascicle) velocity ``v_CE = v_MTU - v_T``.
     """
+    if plantarflexor_strain_at_fmax is not None:
+        eps0_vec = resolve_tendon_strain_at_fmax(
+            params.names,
+            base_strain_at_fmax=tendon_strain_at_fmax,
+            plantarflexor_strain_at_fmax=plantarflexor_strain_at_fmax,
+        )
+    else:
+        eps0_vec = None
     qpos = np.asarray(qpos, dtype=np.float64)
     act = np.clip(np.asarray(act, dtype=np.float64), 0.0, 1.0)
     T = qpos.shape[0]
@@ -556,7 +591,8 @@ def muscle_states_from_qpos(
         f_act0 = params.f_max[None, :] * act * fl0 * fv0
         f_tot0 = f_act0 + params.f_max[None, :] * rajagopal_fp(l_norm0)
         f_norm = np.maximum(f_tot0 * cos_a0 / np.maximum(params.f_max[None, :], 1e-6), 0.0)
-        eps = (tendon_strain_at_fmax / np.log1p(1.0 / tendon_toe_beta)) * np.log1p(f_norm / tendon_toe_beta)
+        eps0_eff = tendon_strain_at_fmax if eps0_vec is None else eps0_vec[None, :]
+        eps = (eps0_eff / np.log1p(1.0 / tendon_toe_beta)) * np.log1p(f_norm / tendon_toe_beta)
         dl_tendon = params.l_t_slack[None, :] * eps
         v_tendon = np.gradient(dl_tendon, dt, axis=0)
         dx = np.maximum(ten_len - params.l_t_slack[None, :] - dl_tendon, 0.0) / l_opt_row
@@ -976,10 +1012,12 @@ class TorchMetabolicCost:
         aerobic_factor: float = 1.5,
         min_heat_rate_w_kg: float = 1.0,
         tendon_strain_at_fmax: float = TENDON_STRAIN_AT_FMAX,
+        plantarflexor_strain_at_fmax: float | None = None,
         tendon_toe_beta: float = TENDON_TOE_BETA,
     ):
         params = extract_muscle_params(model, body_mass_kg=body_mass_kg)
         t = lambda x: torch.as_tensor(x, dtype=torch.float32, device=device)  # noqa: E731
+        self.muscle_names = params.names
         self.mass = t(params.mass)
         self.f_max = t(params.f_max)
         self.l_opt = t(params.l_opt)
@@ -1005,11 +1043,39 @@ class TorchMetabolicCost:
         self.body_mass_kg = float(params.body_mass_kg)
         self.aerobic_factor = float(aerobic_factor)
         self.min_heat_rate_w_kg = float(min_heat_rate_w_kg)
-        self.tendon_coeff = float(tendon_strain_at_fmax / np.log1p(1.0 / tendon_toe_beta))
+        self.base_tendon_strain_at_fmax = float(tendon_strain_at_fmax)
         self.tendon_beta = float(tendon_toe_beta)
+        self._device = self.mass.device
+        self.plantarflexor_muscle_names = tuple(
+            n for n in self.muscle_names if strip_side(n) in set(PLANTARFLEXOR_BASES)
+        )
+        self.set_plantarflexor_strain_at_fmax(plantarflexor_strain_at_fmax)
         pen = params.pennation_angle_rad if params.pennation_angle_rad is not None else np.zeros(len(params.names))
         self.cos_alpha0 = t(np.cos(pen)).clamp(min=0.1)
         self.sin_alpha0 = t(np.sin(pen))
+
+    def set_plantarflexor_strain_at_fmax(self, plantarflexor_strain_at_fmax: float | None = None) -> dict:
+        """Apply or clear an opt-in plantarflexor tendon strain at F_max override (non-compounding)."""
+        eps0_np = resolve_tendon_strain_at_fmax(
+            self.muscle_names,
+            base_strain_at_fmax=self.base_tendon_strain_at_fmax,
+            plantarflexor_strain_at_fmax=plantarflexor_strain_at_fmax,
+        )
+        self.plantarflexor_strain_at_fmax = (
+            None if plantarflexor_strain_at_fmax is None else float(plantarflexor_strain_at_fmax)
+        )
+        self.tendon_eps0_vec = torch.as_tensor(eps0_np, dtype=torch.float32, device=self._device)
+        ln_inv_beta = float(np.log1p(1.0 / self.tendon_beta))
+        if self.plantarflexor_strain_at_fmax is None:
+            self.tendon_coeff: float | torch.Tensor = float(self.base_tendon_strain_at_fmax / ln_inv_beta)
+        else:
+            self.tendon_coeff = torch.as_tensor(eps0_np / ln_inv_beta, dtype=torch.float32, device=self._device)
+        return {
+            "base_eps0": self.base_tendon_strain_at_fmax,
+            "plantarflexor_eps0": self.plantarflexor_strain_at_fmax,
+            "plantarflexor_count": len(self.plantarflexor_muscle_names),
+            "plantarflexor_muscles": list(self.plantarflexor_muscle_names),
+        }
 
     def net_power_w_kg(
         self,

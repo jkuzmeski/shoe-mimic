@@ -10,10 +10,13 @@ import torch
 
 from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
 from muscle_supermimic.tasks.tracking.mdp.metabolics import (
+    PLANTARFLEXOR_BASES,
     TENDON_STRAIN_AT_FMAX,
     TENDON_TOE_BETA,
     VMAX_OPENSIM_LOPT_S,
     extract_muscle_params,
+    resolve_tendon_strain_at_fmax,
+    strip_side,
 )
 from muscle_supermimic.tasks.tracking.mdp.muscle import MuscleActivation
 from muscle_supermimic.tasks.tracking.mdp.muscle_geometry import MuscleGeometry
@@ -37,6 +40,9 @@ BIARTICULAR_RECRUITMENT_BASES: tuple[str, ...] = (
     "gasmed",
     "gaslat",
 )
+SOLEUS_RECRUITMENT_BASES: tuple[str, ...] = ("soleus",)
+GASTROC_RECRUITMENT_BASES: tuple[str, ...] = ("gasmed", "gaslat")
+ANKLE_JOINT_BASES: tuple[str, ...] = ("ankle_angle",)
 
 
 def _strip_side_suffix(name: str) -> str:
@@ -117,6 +123,13 @@ class ImpedanceMuscleMapper:
         cocontract_scale: float = 0.0,
         recruitment_knee_target: float = 0.0,
         recruitment_bi_multiplier: float = 1.0,
+        recruitment_soleus_multiplier: float = 1.0,
+        recruitment_gastroc_multiplier: float = 1.0,
+        ankle_gain_multiplier: float = 1.0,
+        ankle_kp_multiplier: float | None = None,
+        ankle_kd_multiplier: float | None = None,
+        ankle_telemetry: bool = False,
+        plantarflexor_tendon_eps0: float | None = None,
         passive_joints: tuple[str, ...] = (),
         compliant_tendons: bool = True,
     ):
@@ -150,6 +163,14 @@ class ImpedanceMuscleMapper:
         self.cocontract_scale = float(cocontract_scale)
         self.compliant_tendons = bool(compliant_tendons)
 
+        self.muscle_names = tuple(kin.info.muscle_names)
+        self.control_joint_names = tuple(kin.info.indep_names[i] for i in control)
+        self.plantarflexor_muscle_names = tuple(
+            n for n in self.muscle_names if strip_side(n) in set(PLANTARFLEXOR_BASES)
+        )
+        self.base_tendon_eps0 = float(TENDON_STRAIN_AT_FMAX)
+        self.plantarflexor_tendon_eps0: float | None = None
+
         params = extract_muscle_params(model) if (self.compliant_tendons or self.metabolic_reg) else None
         if self.compliant_tendons:
             assert params is not None
@@ -158,13 +179,11 @@ class ImpedanceMuscleMapper:
             self.l_opt = torch.as_tensor(params.l_opt, dtype=torch.float32, device=device).clamp(min=1e-4)
             self.l_t_slack = torch.as_tensor(np.maximum(params.l_t_slack, 0.02), dtype=torch.float32, device=device)
             self.sin_alpha0 = torch.as_tensor(np.sin(pen), dtype=torch.float32, device=device)
-            self.tendon_eps0 = float(TENDON_STRAIN_AT_FMAX)
+            self.tendon_eps0 = self.base_tendon_eps0
             self.tendon_beta = float(TENDON_TOE_BETA)
             self.tendon_ln_inv_beta = float(math.log1p(1.0 / self.tendon_beta))
-            self.tendon_coeff = self.tendon_eps0 / self.tendon_ln_inv_beta
             self.vmax_lopt_s = float(VMAX_OPENSIM_LOPT_S)
-            # Series-elastic tendon buffering factor: long tendons absorb part of MTU velocity.
-            self._vel_buffer = 1.0 / (1.0 + 3.0 * (self.l_t_slack * self.tendon_eps0) / self.l_opt)
+        self.set_plantarflexor_tendon_eps0(plantarflexor_tendon_eps0)
 
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
@@ -212,6 +231,28 @@ class ImpedanceMuscleMapper:
         self.kd0 = torch.minimum(2.0 * zeta * torch.sqrt(self.kp0 * I_safe), self.kd_zoh_max)
         # Runtime damping cap stays strictly below 1.0 * I / step_dt while preserving smooth gradients at raw_kd=0.
         self.kd_runtime_max = 1.2 * self.kd_zoh_max
+        self.kp_runtime_max = self.kp_zoh_max * math.exp(self.gain_log_range)
+        self.base_kp0 = self.kp0.clone()
+        self.base_kd0 = self.kd0.clone()
+        ankle_set = set(ANKLE_JOINT_BASES)
+        self.ankle_joint_indices = tuple(
+            i for i, n in enumerate(self.control_joint_names) if _strip_side_suffix(n) in ankle_set
+        )
+        self.ankle_joint_names = tuple(self.control_joint_names[i] for i in self.ankle_joint_indices)
+        self._ankle_idx_t = torch.tensor(self.ankle_joint_indices, dtype=torch.long, device=device)
+        self.ankle_mask = torch.tensor(
+            [1.0 if _strip_side_suffix(n) in ankle_set else 0.0 for n in self.control_joint_names],
+            dtype=torch.float32,
+            device=device,
+        )
+        self._ankle_mask_bool = self.ankle_mask > 0.5
+        self.set_ankle_gain_override(
+            ankle_gain_multiplier,
+            kp_multiplier=ankle_kp_multiplier,
+            kd_multiplier=ankle_kd_multiplier,
+        )
+        self._init_ankle_telemetry_buffers(device)
+        self._ankle_telemetry_enabled = bool(ankle_telemetry)
         self.inv_scale = 1.0 / tau_cap.clamp(min=20.0)
         if self.metabolic_reg:
             assert params is not None
@@ -224,31 +265,257 @@ class ImpedanceMuscleMapper:
             reg_weights = torch.ones(self.nm, dtype=torch.float32, device=device)
         self.reg_weights = reg_weights
         self.base_reg_vec = float(reg) * reg_weights
-        self.muscle_names = tuple(kin.info.muscle_names)
         bases = tuple(_strip_side_suffix(name) for name in self.muscle_names)
         knee_set = set(KNEE_RECRUITMENT_BASES)
         bi_set = set(BIARTICULAR_RECRUITMENT_BASES)
+        sol_set = set(SOLEUS_RECRUITMENT_BASES)
+        gas_set = set(GASTROC_RECRUITMENT_BASES)
         self.knee_mask = torch.tensor([1.0 if b in knee_set else 0.0 for b in bases], dtype=torch.float32, device=device)
         self.bi_mask = torch.tensor([1.0 if b in bi_set else 0.0 for b in bases], dtype=torch.float32, device=device)
+        self.soleus_mask = torch.tensor([1.0 if b in sol_set else 0.0 for b in bases], dtype=torch.float32, device=device)
+        self.gastroc_mask = torch.tensor([1.0 if b in gas_set else 0.0 for b in bases], dtype=torch.float32, device=device)
         self.knee_muscle_names = tuple(n for n, b in zip(self.muscle_names, bases, strict=True) if b in knee_set)
         self.bi_muscle_names = tuple(n for n, b in zip(self.muscle_names, bases, strict=True) if b in bi_set)
+        self.soleus_muscle_names = tuple(n for n, b in zip(self.muscle_names, bases, strict=True) if b in sol_set)
+        self.gastroc_muscle_names = tuple(n for n, b in zip(self.muscle_names, bases, strict=True) if b in gas_set)
+        self.recruitment_soleus_multiplier = 1.0
+        self.recruitment_gastroc_multiplier = 1.0
         self.set_recruitment_preferences(
             knee_target=recruitment_knee_target,
             bi_multiplier=recruitment_bi_multiplier,
+            soleus_multiplier=recruitment_soleus_multiplier,
+            gastroc_multiplier=recruitment_gastroc_multiplier,
         )
 
-    def set_recruitment_preferences(self, knee_target: float = 0.0, bi_multiplier: float = 1.0) -> None:
-        """Apply soft knee activation target ``k`` and two-joint weight multiplier ``b`` from immutable base weights."""
+    def _init_ankle_telemetry_buffers(self, device: str | torch.device) -> None:
+        n_a = len(self.ankle_joint_indices)
+        self._telem_count = torch.zeros((), dtype=torch.int64, device=device)
+        self._telem_kp_sum = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_kp_sq_sum = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_kp_min = torch.full((n_a,), float("inf"), dtype=torch.float32, device=device)
+        self._telem_kp_max = torch.zeros(n_a, dtype=torch.float32, device=device)
+        self._telem_kd_sum = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_kd_raw_sum = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_kd_max = torch.zeros(n_a, dtype=torch.float32, device=device)
+        self._telem_kd_cap_hits = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_kp_zoh_hits = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_kp_cap_hits = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_raw_kp_sum = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_raw_kd_sum = torch.zeros(n_a, dtype=torch.float64, device=device)
+        self._telem_tau_des_abs_sum = torch.zeros(n_a, dtype=torch.float64, device=device)
+
+    def reset_ankle_telemetry(self) -> None:
+        """Zero all accumulated ankle gain / damping-cap telemetry counters in-place."""
+        self._telem_count.zero_()
+        self._telem_kp_sum.zero_()
+        self._telem_kp_sq_sum.zero_()
+        self._telem_kp_min.fill_(float("inf"))
+        self._telem_kp_max.zero_()
+        self._telem_kd_sum.zero_()
+        self._telem_kd_raw_sum.zero_()
+        self._telem_kd_max.zero_()
+        self._telem_kd_cap_hits.zero_()
+        self._telem_kp_zoh_hits.zero_()
+        self._telem_kp_cap_hits.zero_()
+        self._telem_raw_kp_sum.zero_()
+        self._telem_raw_kd_sum.zero_()
+        self._telem_tau_des_abs_sum.zero_()
+
+    def enable_ankle_telemetry(self, enabled: bool = True, *, reset: bool = True) -> None:
+        """Toggle opt-in CUDA-graph-safe ankle gain & damping-cap occupancy telemetry."""
+        if reset:
+            self.reset_ankle_telemetry()
+        self._ankle_telemetry_enabled = bool(enabled)
+
+    def ankle_telemetry_summary(self) -> dict:
+        """Return accumulated ankle gain statistics and damping-cap occupancy fractions."""
+        n = int(self._telem_count.item())
+        joints: dict[str, dict] = {}
+        idx_list = self.ankle_joint_indices
+        if n > 0 and idx_list:
+            kp_sum = self._telem_kp_sum.cpu().numpy()
+            kp_sq = self._telem_kp_sq_sum.cpu().numpy()
+            kp_min = self._telem_kp_min.cpu().numpy()
+            kp_max = self._telem_kp_max.cpu().numpy()
+            kd_sum = self._telem_kd_sum.cpu().numpy()
+            kd_raw_sum = self._telem_kd_raw_sum.cpu().numpy()
+            kd_max = self._telem_kd_max.cpu().numpy()
+            kd_cap = self._telem_kd_cap_hits.cpu().numpy()
+            kp_zoh = self._telem_kp_zoh_hits.cpu().numpy()
+            kp_cap = self._telem_kp_cap_hits.cpu().numpy()
+            raw_kp = self._telem_raw_kp_sum.cpu().numpy()
+            raw_kd = self._telem_raw_kd_sum.cpu().numpy()
+            tau_abs = self._telem_tau_des_abs_sum.cpu().numpy()
+            for slot, ci in enumerate(idx_list):
+                name = self.control_joint_names[ci]
+                kp_mean = float(kp_sum[slot] / n)
+                kp_var = max(float(kp_sq[slot] / n) - kp_mean * kp_mean, 0.0)
+                joints[name] = {
+                    "kp0": float(self.kp0[ci].item()),
+                    "kp_zoh_max": float(self.kp_zoh_max[ci].item()),
+                    "kp_runtime_max": float(self.kp_runtime_max[ci].item()),
+                    "kd0": float(self.kd0[ci].item()),
+                    "kd_zoh_max": float(self.kd_zoh_max[ci].item()),
+                    "kd_runtime_max": float(self.kd_runtime_max[ci].item()),
+                    "kp_mean": kp_mean,
+                    "kp_std": math.sqrt(kp_var),
+                    "kp_min": float(kp_min[slot]),
+                    "kp_max": float(kp_max[slot]),
+                    "kd_mean": float(kd_sum[slot] / n),
+                    "kd_unclipped_mean": float(kd_raw_sum[slot] / n),
+                    "kd_max": float(kd_max[slot]),
+                    "kd_cap_occupancy": float(kd_cap[slot] / n),
+                    "kp_above_zoh_occupancy": float(kp_zoh[slot] / n),
+                    "kp_runtime_cap_occupancy": float(kp_cap[slot] / n),
+                    "raw_kp_mean": float(raw_kp[slot] / n),
+                    "raw_kd_mean": float(raw_kd[slot] / n),
+                    "tau_des_abs_mean_nm": float(tau_abs[slot] / n),
+                }
+        pooled = {}
+        if joints:
+            vals = list(joints.values())
+            pooled = {
+                "kp_mean": float(np.mean([v["kp_mean"] for v in vals])),
+                "kd_mean": float(np.mean([v["kd_mean"] for v in vals])),
+                "kd_unclipped_mean": float(np.mean([v["kd_unclipped_mean"] for v in vals])),
+                "kd_cap_occupancy": float(np.mean([v["kd_cap_occupancy"] for v in vals])),
+                "kp_above_zoh_occupancy": float(np.mean([v["kp_above_zoh_occupancy"] for v in vals])),
+                "kp_runtime_cap_occupancy": float(np.mean([v["kp_runtime_cap_occupancy"] for v in vals])),
+            }
+        return {
+            "enabled": self._ankle_telemetry_enabled,
+            "n_samples": n,
+            "ankle_gain_multiplier": self.ankle_gain_multiplier,
+            "ankle_kp_multiplier": self.ankle_kp_multiplier,
+            "ankle_kd_multiplier": self.ankle_kd_multiplier,
+            "joints": joints,
+            "pooled": pooled,
+        }
+
+    def set_ankle_gain_override(
+        self,
+        gain_multiplier: float = 1.0,
+        *,
+        kp_multiplier: float | None = None,
+        kd_multiplier: float | None = None,
+    ) -> dict:
+        """Apply opt-in bilateral ankle gain multiplier(s) while preserving ZOH stability caps."""
+        gm = float(gain_multiplier)
+        kp_m = gm if kp_multiplier is None else float(kp_multiplier)
+        kd_m = gm if kd_multiplier is None else float(kd_multiplier)
+        for label, val in (
+            ("ankle_gain_multiplier", gm),
+            ("ankle_kp_multiplier", kp_m),
+            ("ankle_kd_multiplier", kd_m),
+        ):
+            if not (np.isfinite(val) and val > 0.0):
+                raise ValueError(f"{label} must be finite and > 0, got {val}")
+        self.ankle_gain_multiplier = gm
+        self.ankle_kp_multiplier = kp_m
+        self.ankle_kd_multiplier = kd_m
+        self._has_ankle_kp_override = kp_m != 1.0
+        self._has_ankle_kd_override = kd_m != 1.0
+        self._ankle_kp_scale = 1.0 + (kp_m - 1.0) * self.ankle_mask
+        self._ankle_kd_scale = 1.0 + (kd_m - 1.0) * self.ankle_mask
+        return {
+            "ankle_gain_multiplier": self.ankle_gain_multiplier,
+            "ankle_kp_multiplier": self.ankle_kp_multiplier,
+            "ankle_kd_multiplier": self.ankle_kd_multiplier,
+            "ankle_joints": list(self.ankle_joint_names),
+            "kp_zoh_max_nm_rad": {
+                n: float(self.kp_zoh_max[i].item()) for i, n in zip(self.ankle_joint_indices, self.ankle_joint_names, strict=True)
+            },
+            "kd_runtime_max_nms_rad": {
+                n: float(self.kd_runtime_max[i].item())
+                for i, n in zip(self.ankle_joint_indices, self.ankle_joint_names, strict=True)
+            },
+        }
+
+    def set_plantarflexor_tendon_eps0(self, plantarflexor_tendon_eps0: float | None = None) -> dict:
+        """Apply or clear an opt-in plantarflexor tendon strain at F_max override (non-compounding)."""
+        eps0_np = resolve_tendon_strain_at_fmax(
+            self.muscle_names,
+            base_strain_at_fmax=self.base_tendon_eps0,
+            plantarflexor_strain_at_fmax=plantarflexor_tendon_eps0,
+        )
+        self.plantarflexor_tendon_eps0 = (
+            None if plantarflexor_tendon_eps0 is None else float(plantarflexor_tendon_eps0)
+        )
+        if self.compliant_tendons:
+            self.tendon_eps0_vec = torch.as_tensor(eps0_np, dtype=torch.float32, device=self.l_opt.device)
+            if self.plantarflexor_tendon_eps0 is None:
+                self._tendon_eps0_eff: float | torch.Tensor = self.base_tendon_eps0
+                self.tendon_coeff: float | torch.Tensor = self.base_tendon_eps0 / self.tendon_ln_inv_beta
+                self._vel_buffer = 1.0 / (1.0 + 3.0 * (self.l_t_slack * self.base_tendon_eps0) / self.l_opt)
+            else:
+                self._tendon_eps0_eff = self.tendon_eps0_vec
+                self.tendon_coeff = self.tendon_eps0_vec / self.tendon_ln_inv_beta
+                self._vel_buffer = 1.0 / (1.0 + 3.0 * (self.l_t_slack * self.tendon_eps0_vec) / self.l_opt)
+        return {
+            "base_eps0": self.base_tendon_eps0,
+            "plantarflexor_eps0": self.plantarflexor_tendon_eps0,
+            "plantarflexor_count": len(self.plantarflexor_muscle_names),
+            "plantarflexor_muscles": list(self.plantarflexor_muscle_names),
+        }
+
+    def set_recruitment_preferences(
+        self,
+        knee_target: float = 0.0,
+        bi_multiplier: float = 1.0,
+        *,
+        soleus_multiplier: float | None = None,
+        gastroc_multiplier: float | None = None,
+    ) -> None:
+        """Apply soft knee activation target and bilateral regularization multipliers from immutable base weights."""
         k, b = float(knee_target), float(bi_multiplier)
+        s = self.recruitment_soleus_multiplier if soleus_multiplier is None else float(soleus_multiplier)
+        g = self.recruitment_gastroc_multiplier if gastroc_multiplier is None else float(gastroc_multiplier)
         if not (np.isfinite(k) and 0.0 <= k <= 1.0):
             raise ValueError(f"recruitment_knee_target must be finite and in [0, 1], got {knee_target}")
         if not (np.isfinite(b) and b > 0.0):
             raise ValueError(f"recruitment_bi_multiplier must be finite and > 0, got {bi_multiplier}")
+        if not (np.isfinite(s) and s > 0.0):
+            raise ValueError(f"recruitment_soleus_multiplier must be finite and > 0, got {soleus_multiplier}")
+        if not (np.isfinite(g) and g > 0.0):
+            raise ValueError(f"recruitment_gastroc_multiplier must be finite and > 0, got {gastroc_multiplier}")
         self.recruitment_knee_target = k
         self.recruitment_bi_multiplier = b
-        self.reg_vec = self.base_reg_vec if b == 1.0 else self.base_reg_vec * (1.0 + (b - 1.0) * self.bi_mask)
+        self.recruitment_soleus_multiplier = s
+        self.recruitment_gastroc_multiplier = g
+        if b == 1.0 and s == 1.0 and g == 1.0:
+            self.reg_vec = self.base_reg_vec
+        else:
+            scale = torch.ones_like(self.base_reg_vec)
+            if b != 1.0:
+                scale = scale * (1.0 + (b - 1.0) * self.bi_mask)
+            if s != 1.0:
+                scale = scale * (1.0 + (s - 1.0) * self.soleus_mask)
+            if g != 1.0:
+                scale = scale * (1.0 + (g - 1.0) * self.gastroc_mask)
+            self.reg_vec = self.base_reg_vec * scale
         self.register_eye = torch.diag(self.reg_vec)
         self.a_pref = k * self.knee_mask
+
+    def set_soleus_gastroc_multipliers(
+        self,
+        soleus_multiplier: float = 1.0,
+        gastroc_multiplier: float = 1.0,
+    ) -> dict:
+        """Apply bilateral soleus vs gastrocnemius regularization multipliers from immutable ``base_reg_vec``."""
+        self.set_recruitment_preferences(
+            knee_target=self.recruitment_knee_target,
+            bi_multiplier=self.recruitment_bi_multiplier,
+            soleus_multiplier=soleus_multiplier,
+            gastroc_multiplier=gastroc_multiplier,
+        )
+        return {
+            "recruitment_soleus_multiplier": self.recruitment_soleus_multiplier,
+            "recruitment_gastroc_multiplier": self.recruitment_gastroc_multiplier,
+            "soleus_mask_count": int(self.soleus_mask.sum().item()),
+            "gastroc_mask_count": int(self.gastroc_mask.sum().item()),
+            "soleus_muscles": list(self.soleus_muscle_names),
+            "gastroc_muscles": list(self.gastroc_muscle_names),
+        }
 
     def hill_gains(
         self, L: torch.Tensor, Ld: torch.Tensor, act: torch.Tensor | None = None
@@ -262,7 +529,7 @@ class ImpedanceMuscleMapper:
             return self.geo.hill_gains(L, Ld)
 
         lo, lts, sa0 = self.l_opt, self.l_t_slack, self.sin_alpha0
-        eps0, beta, ln_inv_beta = self.tendon_eps0, self.tendon_beta, self.tendon_ln_inv_beta
+        eps0, beta, ln_inv_beta = self._tendon_eps0_eff, self.tendon_beta, self.tendon_ln_inv_beta
         dx_u = (L - lts).clamp(min=0.0) / lo
         lm_u = torch.sqrt(dx_u * dx_u + sa0 * sa0 + 1e-12).clamp(0.4, 1.6)
         cos_u = torch.sqrt((1.0 - (sa0 / lm_u).clamp(max=0.90) ** 2).clamp(min=0.01))
@@ -327,12 +594,46 @@ class ImpedanceMuscleMapper:
         theta = self.filter_theta(theta, prev_theta)
         raw_dq, raw_kp, raw_kd = theta.split(self.nq, dim=-1)
         q_eq = self.ref_q[f_next] + self.dq_max * torch.tanh(raw_dq)
-        kp = self.kp0 * torch.exp(self.gain_log_range * torch.tanh(raw_kp))
-        kd = torch.minimum(self.kd0 * torch.exp(self.gain_log_range * torch.tanh(raw_kd)), self.kd_runtime_max)
+        kp_base = self.kp0 * torch.exp(self.gain_log_range * torch.tanh(raw_kp))
+        if self._has_ankle_kp_override:
+            kp_unclipped = kp_base * self._ankle_kp_scale
+            kp = torch.where(self._ankle_mask_bool, torch.minimum(kp_unclipped, self.kp_runtime_max), kp_base)
+        else:
+            kp_unclipped = kp_base
+            kp = kp_base
+        kd_base = self.kd0 * torch.exp(self.gain_log_range * torch.tanh(raw_kd))
+        kd_unclipped = torch.where(self._ankle_mask_bool, kd_base * self._ankle_kd_scale, kd_base) if self._has_ankle_kd_override else kd_base
+        kd = torch.minimum(kd_unclipped, self.kd_runtime_max)
         qd_control = qd[..., self.control]
         q_mid = q[..., self.control] + (0.5 * self.step_dt) * qd_control
         qd_err = (self.ref_qd[f_next] - qd_control) if self.ref_qd is not None else -qd_control
         tau_des = kp * (q_eq - q_mid) + kd * qd_err
+        if self._ankle_telemetry_enabled and len(self.ankle_joint_indices) > 0:
+            with torch.no_grad():
+                idx = self._ankle_idx_t
+                n_a = len(self.ankle_joint_indices)
+                kp_a = kp.detach()[..., idx].reshape(-1, n_a)
+                if kp_a.shape[0] > 0:
+                    kp_raw_a = kp_unclipped.detach()[..., idx].reshape(-1, n_a)
+                    kd_a = kd.detach()[..., idx].reshape(-1, n_a)
+                    kd_raw_a = kd_unclipped.detach()[..., idx].reshape(-1, n_a)
+                    raw_kp_a = raw_kp.detach()[..., idx].reshape(-1, n_a)
+                    raw_kd_a = raw_kd.detach()[..., idx].reshape(-1, n_a)
+                    tau_a = tau_des.detach()[..., idx].reshape(-1, n_a)
+                    self._telem_count.add_(kp_a.shape[0])
+                    self._telem_kp_sum.add_(kp_a.to(torch.float64).sum(dim=0))
+                    self._telem_kp_sq_sum.add_((kp_a.to(torch.float64) ** 2).sum(dim=0))
+                    self._telem_kp_min.copy_(torch.minimum(self._telem_kp_min, kp_a.amin(dim=0)))
+                    self._telem_kp_max.copy_(torch.maximum(self._telem_kp_max, kp_a.amax(dim=0)))
+                    self._telem_kd_sum.add_(kd_a.to(torch.float64).sum(dim=0))
+                    self._telem_kd_raw_sum.add_(kd_raw_a.to(torch.float64).sum(dim=0))
+                    self._telem_kd_max.copy_(torch.maximum(self._telem_kd_max, kd_a.amax(dim=0)))
+                    self._telem_kd_cap_hits.add_((kd_raw_a >= self.kd_runtime_max[idx] - 1e-6).to(torch.float64).sum(dim=0))
+                    self._telem_kp_zoh_hits.add_((kp_a >= self.kp_zoh_max[idx] - 1e-6).to(torch.float64).sum(dim=0))
+                    self._telem_kp_cap_hits.add_((kp_raw_a >= self.kp_runtime_max[idx] - 1e-6).to(torch.float64).sum(dim=0))
+                    self._telem_raw_kp_sum.add_(raw_kp_a.to(torch.float64).sum(dim=0))
+                    self._telem_raw_kd_sum.add_(raw_kd_a.to(torch.float64).sum(dim=0))
+                    self._telem_tau_des_abs_sum.add_(tau_a.abs().to(torch.float64).sum(dim=0))
 
         L, Ld, J_L = self.geo.length_moment_arms(q, qd)
         act_cur = S[6] if (len(S) > 6 and S[6] is not None) else None

@@ -19,10 +19,13 @@ import torch
 import warp as wp
 
 from .metabolics import (
+    PLANTARFLEXOR_BASES,
     TENDON_STRAIN_AT_FMAX,
     TENDON_TOE_BETA,
     VMAX_OPENSIM_LOPT_S,
     extract_muscle_params,
+    resolve_tendon_strain_at_fmax,
+    strip_side,
 )
 
 
@@ -125,7 +128,7 @@ def _step_compliant_tendons(
     sin_alpha0: wp.array[float],
     dt: float,
     vmax: float,
-    eps0: float,
+    eps0: wp.array[float],
     beta: float,
     ln_inv_beta: float,
     fiber_damping: float,
@@ -150,7 +153,7 @@ def _step_compliant_tendons(
     eps = (l_t - lts) / wp.max(lts, 1.0e-4)
     f_t_norm = float(0.0)
     if eps > 0.0:
-        arg = wp.min((eps / eps0) * ln_inv_beta, 3.5)
+        arg = wp.min((eps / eps0[m]) * ln_inv_beta, 3.5)
         f_t_norm = wp.min(beta * (wp.exp(arg) - 1.0), 2.5)
     f_t = f_max[m] * f_t_norm
 
@@ -199,6 +202,7 @@ class CompliantTendonPhysics:
         decimation: int,
         dt: float | None = None,
         strain_at_fmax: float = TENDON_STRAIN_AT_FMAX,
+        plantarflexor_strain_at_fmax: float | None = None,
         toe_beta: float = TENDON_TOE_BETA,
         vmax_lopt_s: float = VMAX_OPENSIM_LOPT_S,
         fiber_damping: float = 0.05,
@@ -214,6 +218,7 @@ class CompliantTendonPhysics:
         else:
             self.dt = float(model.opt.timestep)
         self.inv_decimation = 1.0 / max(int(decimation), 1)
+        self.base_eps0 = float(strain_at_fmax)
         self.eps0 = float(strain_at_fmax)
         self.beta = float(toe_beta)
         self.ln_inv_beta = float(math.log1p(1.0 / self.beta))
@@ -223,19 +228,33 @@ class CompliantTendonPhysics:
         torch_dev = str(sim.device)
 
         params = extract_muscle_params(model)
+        self.muscle_names = params.names
+        self.plantarflexor_muscle_names = tuple(
+            n for n in params.names if strip_side(n) in set(PLANTARFLEXOR_BASES)
+        )
         pen = params.pennation_angle_rad if params.pennation_angle_rad is not None else np.zeros(self.nm)
         sin_a0 = np.sin(pen)
         l_t_slack = np.maximum(params.l_t_slack, 0.02)
+        eps0_vec = resolve_tendon_strain_at_fmax(
+            params.names,
+            base_strain_at_fmax=self.base_eps0,
+            plantarflexor_strain_at_fmax=plantarflexor_strain_at_fmax,
+        )
+        self.plantarflexor_eps0 = (
+            None if plantarflexor_strain_at_fmax is None else float(plantarflexor_strain_at_fmax)
+        )
 
         self.trn_id_wp = wp.array(model.actuator_trnid[:, 0].astype(np.int32), dtype=wp.int32, device=self.device)
         self.f_max_wp = wp.array(params.f_max.astype(np.float32), dtype=float, device=self.device)
         self.l_opt_wp = wp.array(params.l_opt.astype(np.float32), dtype=float, device=self.device)
         self.l_t_slack_wp = wp.array(l_t_slack.astype(np.float32), dtype=float, device=self.device)
         self.sin_alpha0_wp = wp.array(sin_a0.astype(np.float32), dtype=float, device=self.device)
+        self.eps0_vec_wp = wp.array(eps0_vec.astype(np.float32), dtype=float, device=self.device)
         self.l_m_norm_wp = wp.ones((self.nworld, self.nm), dtype=float, device=self.device)
         self.step_v_fiber_wp = wp.zeros((self.nworld, self.nm), dtype=float, device=self.device)
         self.step_f_tendon_wp = wp.zeros((self.nworld, self.nm), dtype=float, device=self.device)
 
+        self.eps0_vec = wp.to_torch(self.eps0_vec_wp)
         self.l_m_norm = wp.to_torch(self.l_m_norm_wp)
         self.step_v_fiber = wp.to_torch(self.step_v_fiber_wp)
         self.step_f_tendon = wp.to_torch(self.step_f_tendon_wp)
@@ -248,6 +267,24 @@ class CompliantTendonPhysics:
         biasprm = wp.to_torch(sim.wp_model.actuator_biasprm)
         gainprm[..., 2].zero_()
         biasprm[..., 2].zero_()
+
+    def set_plantarflexor_strain_at_fmax(self, plantarflexor_strain_at_fmax: float | None = None) -> dict:
+        """Apply or clear an opt-in plantarflexor tendon strain at F_max override in-place (CUDA-graph safe)."""
+        eps0_vec = resolve_tendon_strain_at_fmax(
+            self.muscle_names,
+            base_strain_at_fmax=self.base_eps0,
+            plantarflexor_strain_at_fmax=plantarflexor_strain_at_fmax,
+        )
+        self.eps0_vec.copy_(torch.as_tensor(eps0_vec, dtype=torch.float32, device=self.eps0_vec.device))
+        self.plantarflexor_eps0 = (
+            None if plantarflexor_strain_at_fmax is None else float(plantarflexor_strain_at_fmax)
+        )
+        return {
+            "base_eps0": self.base_eps0,
+            "plantarflexor_eps0": self.plantarflexor_eps0,
+            "plantarflexor_count": len(self.plantarflexor_muscle_names),
+            "plantarflexor_muscles": list(self.plantarflexor_muscle_names),
+        }
 
     def begin_step(self) -> None:
         self.step_v_fiber.zero_()
@@ -329,7 +366,7 @@ class CompliantTendonPhysics:
                     self.sin_alpha0_wp,
                     self.dt,
                     self.vmax,
-                    self.eps0,
+                    self.eps0_vec_wp,
                     self.beta,
                     self.ln_inv_beta,
                     self.fiber_damping,

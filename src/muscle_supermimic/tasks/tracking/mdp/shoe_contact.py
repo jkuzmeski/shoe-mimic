@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 from contextlib import nullcontext
@@ -297,8 +298,10 @@ def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
             }
             if entry.get("measured_bending_stiffness_nm_rad") is not None:
                 bend = float(entry["measured_bending_stiffness_nm_rad"])
-                kwargs.setdefault("right_shoe_bending_stiffness_nm_rad", bend)
-                kwargs.setdefault("left_shoe_bending_stiffness_nm_rad", bend)
+                if kwargs.get("right_shoe_bending_stiffness_nm_rad") is None:
+                    kwargs["right_shoe_bending_stiffness_nm_rad"] = bend
+                if kwargs.get("left_shoe_bending_stiffness_nm_rad") is None:
+                    kwargs["left_shoe_bending_stiffness_nm_rad"] = bend
             profiles.append(ShoeProfileCfg(**kwargs))
         cfg.shoes = tuple(profiles)
         if "env_weights" in shoe_mount:
@@ -341,6 +344,172 @@ def apply_shoe_mount(cfg: ShoeContactCfg, shoe_mount: dict) -> None:
             cfg.right_shoe_bending_stiffness_nm_rad = bend
         if cfg.left_shoe_bending_stiffness_nm_rad is None:
             cfg.left_shoe_bending_stiffness_nm_rad = bend
+
+
+def override_shoe_bending_stiffness(
+    shoe_mount: dict,
+    k_shoe_by_name: dict[str, float] | float,
+    *,
+    human_mtp_stiffness_nm_rad: float | None = None,
+) -> dict:
+    """Return a copy of ``shoe_mount`` with explicit per-shoe bending stiffness ``k_shoe`` [Nm/rad].
+
+    Updates ``right_shoe_bending_stiffness_nm_rad``, ``left_shoe_bending_stiffness_nm_rad``, and
+    ``measured_bending_stiffness_nm_rad`` cleanly without mutating ``shoe_mount`` or double-counting
+    ``human_mtp_stiffness_nm_rad``.
+    """
+    out = copy.deepcopy(shoe_mount)
+    if human_mtp_stiffness_nm_rad is not None:
+        k_h = float(human_mtp_stiffness_nm_rad)
+        if not np.isfinite(k_h) or k_h < 0.0:
+            raise ValueError(f"human_mtp_stiffness_nm_rad must be finite and nonnegative, got {human_mtp_stiffness_nm_rad}")
+    else:
+        k_h = None
+
+    def _validate_k(val: float, label: str) -> float:
+        k = float(val)
+        if not np.isfinite(k) or k < 0.0:
+            raise ValueError(f"Shoe bending stiffness for {label!r} must be finite and nonnegative, got {val}")
+        return k
+
+    def _apply_entry(entry: dict, k_shoe: float, default_human: float) -> None:
+        h_eff = k_h if k_h is not None else float(entry.get("human_mtp_stiffness_nm_rad", default_human))
+        if k_h is not None:
+            entry["human_mtp_stiffness_nm_rad"] = h_eff
+        entry["right_shoe_bending_stiffness_nm_rad"] = k_shoe
+        entry["left_shoe_bending_stiffness_nm_rad"] = k_shoe
+        entry["measured_bending_stiffness_nm_rad"] = k_shoe
+        # Keep legacy total fields consistent with h_eff + k_shoe (never double-counted).
+        entry["right_mtp_stiffness_nm_rad"] = h_eff + k_shoe
+        entry["left_mtp_stiffness_nm_rad"] = h_eff + k_shoe
+
+    if "shoes" in out:
+        base_human = float(out.get("human_mtp_stiffness_nm_rad", HUMAN_PASSIVE_MTP_STIFFNESS_NM_RAD))
+        if k_h is not None:
+            out["human_mtp_stiffness_nm_rad"] = k_h
+            base_human = k_h
+        if isinstance(k_shoe_by_name, dict):
+            norm_map = {str(name).strip().lower(): _validate_k(val, str(name)) for name, val in k_shoe_by_name.items()}
+            matched: set[str] = set()
+            for entry in out["shoes"]:
+                ename = str(entry.get("name", "")).strip().lower()
+                if ename in norm_map:
+                    _apply_entry(entry, norm_map[ename], base_human)
+                    matched.add(ename)
+                elif k_h is not None:
+                    entry["human_mtp_stiffness_nm_rad"] = k_h
+            unmatched = sorted(set(norm_map) - matched)
+            if unmatched:
+                avail = [str(e.get("name", "")) for e in out["shoes"]]
+                raise ValueError(f"Unknown shoe name(s) in k_shoe override: {unmatched}; available={avail}")
+        else:
+            k_all = _validate_k(k_shoe_by_name, "all")
+            for entry in out["shoes"]:
+                _apply_entry(entry, k_all, base_human)
+        return out
+
+    base_human = float(out.get("human_mtp_stiffness_nm_rad", HUMAN_PASSIVE_MTP_STIFFNESS_NM_RAD))
+    if isinstance(k_shoe_by_name, dict):
+        if len(k_shoe_by_name) == 1:
+            k_val = _validate_k(next(iter(k_shoe_by_name.values())), next(iter(k_shoe_by_name.keys())))
+            _apply_entry(out, k_val, base_human)
+        elif k_shoe_by_name:
+            raise ValueError(f"Single-shoe mount cannot match multiple named overrides: {sorted(k_shoe_by_name)}")
+        elif k_h is not None:
+            out["human_mtp_stiffness_nm_rad"] = k_h
+    else:
+        _apply_entry(out, _validate_k(k_shoe_by_name, "default"), base_human)
+    return out
+
+
+def verify_mtp_spring_config(
+    cfg_or_mount: ShoeContactCfg | dict,
+    *,
+    default_joint_stiffness_nm_rad: float = HUMAN_PASSIVE_MTP_STIFFNESS_NM_RAD,
+    probe_angles_deg: tuple[float, ...] = (-35.0, -30.0, -25.0, 0.0),
+) -> dict:
+    """Audit effective human & shoe MTP spring stiffness, rest angles, torque-angle units/sign, and zero double counting."""
+    if isinstance(cfg_or_mount, ShoeContactCfg):
+        cfg = cfg_or_mount
+    else:
+        cfg = ShoeContactCfg()
+        apply_shoe_mount(cfg, cfg_or_mount)
+
+    profiles_report: list[dict] = []
+    all_checks_passed = True
+    for prof in cfg.profiles():
+        sides: dict[str, dict] = {}
+        for side, toe_rest_deg, shoe_bend, legacy_tot in (
+            (
+                "right",
+                float(prof.right_toe_rest_deg),
+                prof.right_shoe_bending_stiffness_nm_rad,
+                prof.right_mtp_stiffness_nm_rad,
+            ),
+            (
+                "left",
+                float(prof.left_toe_rest_deg),
+                prof.left_shoe_bending_stiffness_nm_rad,
+                prof.left_mtp_stiffness_nm_rad,
+            ),
+        ):
+            k_human, k_shoe = resolve_mtp_stiffness(
+                human_stiffness=float(prof.human_mtp_stiffness_nm_rad),
+                shoe_bending_stiffness=shoe_bend,
+                legacy_total_stiffness=legacy_tot,
+                default_joint_stiffness=float(default_joint_stiffness_nm_rad),
+            )
+            toe_rest_rad = math.radians(toe_rest_deg)
+            human_rest_rad = 0.0
+            k_eff = k_human + k_shoe
+
+            # Verify split assembly (MuJoCo native jnt_stiffness=k_shoe + _apply_toe_torque human_spring=k_human)
+            # matches passive_mtp_spring_torque with zero double counting and Hooke restoring sign.
+            dq = 1e-4
+            q_probe = min(human_rest_rad, toe_rest_rad) - math.radians(10.0)
+            tau_p = passive_mtp_spring_torque(q_probe, toe_rest_rad, k_human, k_shoe, human_rest_rad)
+            tau_m = passive_mtp_spring_torque(q_probe + dq, toe_rest_rad, k_human, k_shoe, human_rest_rad)
+            slope_nm_rad = (tau_m - tau_p) / dq
+            slope_err = abs(slope_nm_rad - (-k_eff))
+
+            tau_mujoco = -k_shoe * (q_probe - toe_rest_rad)
+            tau_human = -k_human * (q_probe - human_rest_rad)
+            tau_effort = (tau_mujoco + tau_human) - tau_mujoco  # mirrors _apply_toe_torque: tau_net - tau_shoe
+            split_sum = tau_mujoco + tau_effort
+            no_double_count_err = abs(split_sum - tau_p)
+            sign_ok = (tau_p >= -1e-12) and (slope_err < 1e-6) and (no_double_count_err < 1e-12)
+            all_checks_passed &= sign_ok
+
+            curve = {}
+            for deg in probe_angles_deg:
+                q_rad = math.radians(float(deg))
+                th = -k_human * (q_rad - human_rest_rad)
+                ts = -k_shoe * (q_rad - toe_rest_rad)
+                curve[f"{float(deg):+.1f}deg"] = {
+                    "angle_rad": round(q_rad, 6),
+                    "tau_human_nm": round(th, 6),
+                    "tau_shoe_nm": round(ts, 6),
+                    "tau_total_nm": round(th + ts, 6),
+                }
+            sides[side] = {
+                "human_mtp_stiffness_nm_rad": k_human,
+                "shoe_bending_stiffness_nm_rad": k_shoe,
+                "effective_total_stiffness_nm_rad": k_eff,
+                "mujoco_jnt_stiffness_nm_rad": k_shoe,
+                "applied_human_spring_nm_rad": k_human,
+                "human_rest_deg": 0.0,
+                "toe_rest_deg": toe_rest_deg,
+                "toe_rest_rad": round(toe_rest_rad, 6),
+                "units": {"angle": "rad", "stiffness": "Nm/rad", "torque": "Nm"},
+                "sign_convention": "negative_angle=dorsiflexion; positive_torque=plantarflexion_restoring",
+                "slope_dtau_dq_nm_rad": round(slope_nm_rad, 6),
+                "no_double_counting_residual_nm": float(no_double_count_err),
+                "checks_passed": bool(sign_ok),
+                "torque_curve_nm": curve,
+            }
+        profiles_report.append({"name": prof.name or "default", "sides": sides})
+
+    return {"all_checks_passed": bool(all_checks_passed), "profiles": profiles_report}
 
 
 def material_feature_vector(mat, cfg) -> list[float]:
@@ -851,6 +1020,40 @@ class ShoeContact:
         self.mat_props = torch.stack([g.mat_props for g in self._groups])
         self.critic_shoe_features = torch.stack([g.critic_shoe_feat for g in self._groups])
         self._com = self._groups[0].com
+        self._profile_names = tuple(p.name or f"shoe_{i}" for i, p in enumerate(profiles))
+
+    def mtp_spring_summary(self) -> list[dict]:
+        """Inspect live GPU ``_ToeSurface`` and MuJoCo ``jnt_stiffness``/``qpos_spring`` values per shoe."""
+        out: list[dict] = []
+        stiff_t = self.sim.model.jnt_stiffness
+        qspr_t = self.sim.model.qpos_spring
+        for s_idx, g in enumerate(self._groups):
+            env0 = int(g.envs_np[0])
+            stiff_row = env0 if stiff_t.shape[0] > 1 else 0
+            qspr_row = env0 if qspr_t.shape[0] > 1 else 0
+            sides: dict[str, dict] = {}
+            for side_name, toe in zip(("right", "left"), g.moving_toes, strict=True):
+                if toe is None:
+                    continue
+                s = toe.surface
+                k_mj = None
+                for jid, _ in g.toe_stiffness_updates:
+                    if int(self.sim.mj_model.jnt_qposadr[jid]) == int(s.qadr):
+                        k_mj = float(stiff_t[stiff_row, jid].item())
+                        break
+                qspr_mj = float(qspr_t[qspr_row, int(s.qadr)].item())
+                sides[side_name] = {
+                    "human_mtp_stiffness_nm_rad": float(s.human_spring),
+                    "shoe_bending_stiffness_nm_rad": float(s.spring),
+                    "mujoco_jnt_stiffness_nm_rad": k_mj,
+                    "mujoco_qpos_spring_rad": qspr_mj,
+                    "human_rest_deg": float(math.degrees(s.human_springref)),
+                    "toe_rest_deg": float(math.degrees(s.springref)),
+                    "q0_rad": float(s.q0),
+                    "effective_total_stiffness_nm_rad": float(s.human_spring + s.spring),
+                }
+            out.append({"shoe_index": s_idx, "name": self._profile_names[s_idx], "sides": sides})
+        return out
 
     def _build_shoe_group(
         self, prof: ShoeProfileCfg, shoe_idx: int, envs_np: np.ndarray, env, robot, model,
