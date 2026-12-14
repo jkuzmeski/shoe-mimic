@@ -452,10 +452,634 @@ def _can_graph_eval(u, runner, action_noise: float, use_graph: bool) -> bool:
     )
 
 
+BIO_SIDE_NAMES = ("right", "left")
+BIO_JOINT_NAMES = ("hip_flexion", "knee_angle", "ankle_angle", "mtp_angle")
+BIO_COP_MIN_FZ_N = 50.0
+BIO_SIGN_CONVENTION = {
+    "sides": ["right", "left"],
+    "joints": ["hip_flexion", "knee_angle", "ankle_angle", "mtp_angle"],
+    "hip_flexion": "positive=flexion, negative=extension (matches V3D HipMomentNorm X)",
+    "knee_angle": "positive=flexion, negative=extension (opposite to V3D KneeMomentNorm X extension moment; V3D signed=-KneeMomentNorm_X)",
+    "ankle_angle": "positive=dorsiflexion, negative=plantarflexion (matches V3D AnkleMomentNorm X)",
+    "mtp_angle": "MuJoCo generalized coordinate (negative=dorsiflexion/toe-up, positive=plantarflexion); P=tau*qd (+generation, -absorption); simulation-only",
+    "ext_ankle_moment": "external ground wrench moment about ankle joint center projected onto ankle joint axis (+dorsiflexion, balanced by -plantarflexion internal moment)",
+    "cop_foot_ap": "fore-aft CoP minus landmark (heel=calcn origin, ankle=ankle xanchor) along calcn foot-fixed +X heel-to-toe axis [m]",
+    "fiber_power": "P_fiber_active = -F_CE * v_fiber (+concentric shortening, -eccentric lengthening); integrated synchronously per physics substep",
+    "tendon_work": "dW = 0.5*(F_prev + F_curr)*(l_t_curr - l_t_prev); store=sum(max(dW,0))>=0, return=sum(max(-dW,0))>=0, net_delivered=return-store",
+}
+
+
+def _torch_rajagopal_fp(ln: torch.Tensor) -> torch.Tensor:
+    """Rajagopal (2016) / Thelen (2003) passive fiber force-length curve matching compliant_tendon._fp_curve."""
+    mid = (torch.exp((4.0 / 0.6) * (ln - 1.0).clamp(min=0.0, max=0.6)) - 1.0) / 53.598150033144236
+    hi = 1.0 + 6.791038 * (ln - 1.6)
+    return torch.where(ln <= 1.0, 0.0, torch.where(ln <= 1.6, mid, hi))
+
+
+def _torch_pennation_cos(ln: torch.Tensor, sin_a0: torch.Tensor) -> torch.Tensor:
+    """Constant-volume pennation cosine matching compliant_tendon._pennation_cos."""
+    sin_a = (sin_a0 / ln.clamp(min=0.4)).clamp(max=0.90)
+    return torch.sqrt((1.0 - sin_a * sin_a).clamp(min=0.01))
+
+
+def _torch_tendon_energy(
+    l_t: torch.Tensor,
+    l_t_slack: torch.Tensor,
+    f_max: torch.Tensor,
+    eps0: float | torch.Tensor,
+    beta: float,
+    ln_inv_beta: float,
+) -> torch.Tensor:
+    """Exact analytical elastic strain energy U_t(l_t) = integral F_T(l) dl [J] matching compliant_tendon."""
+    lts = l_t_slack.clamp(min=1.0e-4)
+    eps = ((l_t - lts) / lts).clamp(min=0.0)
+    k_exp = ln_inv_beta / eps0
+    cap_arg = min(3.5, math.log1p(2.5 / beta))
+    eps_cap = cap_arg / k_exp
+    eps_exp = torch.minimum(eps, eps_cap) if torch.is_tensor(eps_cap) else eps.clamp(max=eps_cap)
+    u_exp = f_max * lts * beta * ((torch.exp(k_exp * eps_exp) - 1.0) / k_exp - eps_exp)
+    f_cap = f_max * min(beta * (math.exp(cap_arg) - 1.0), 2.5)
+    u_lin = f_cap * lts * (eps - eps_cap).clamp(min=0.0)
+    return u_exp + u_lin
+
+
+def _coupled_knee_tables(cmd, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build (sag_q_adr, sag_v_adr, knee_q_adr, knee_q0, knee_coupled_v_adr, knee_coupled_dpoly) for sagittal joints."""
+    info = cmd.info
+    idx = cmd.robot.indexing
+    joint_names = list(cmd.robot.joint_names)
+    q_adr_all = idx.joint_q_adr.long().cpu().numpy()
+    v_adr_all = idx.joint_v_adr.long().cpu().numpy()
+    sag_q = np.zeros((2, 4), dtype=np.int64)
+    sag_v = np.zeros((2, 4), dtype=np.int64)
+    for si, suf in enumerate(("r", "l")):
+        for ji, base in enumerate(BIO_JOINT_NAMES):
+            pos = joint_names.index(f"{base}_{suf}")
+            sag_q[si, ji] = q_adr_all[pos]
+            sag_v[si, ji] = v_adr_all[pos]
+
+    m = info.m
+    knee_coupled_v: list[list[int]] = [[], []]
+    knee_coupled_dpoly: list[list[list[float]]] = [[], []]
+    knee_jids = [m.joint(f"knee_angle_{suf}").id for suf in ("r", "l")]
+    knee_q0 = [float(info.qpos0[m.jnt_qposadr[jid]]) for jid in knee_jids]
+    for j1, (j2, c) in info.coupled.items():
+        if j2 in knee_jids:
+            si = knee_jids.index(j2)
+            pos = joint_names.index(m.joint(j1).name)
+            knee_coupled_v[si].append(int(v_adr_all[pos]))
+            knee_coupled_dpoly[si].append([float(c[1]), 2.0 * float(c[2]), 3.0 * float(c[3]), 4.0 * float(c[4])])
+    max_k = max(len(knee_coupled_v[0]), len(knee_coupled_v[1]), 1)
+    kc_v = np.zeros((2, max_k), dtype=np.int64)
+    kc_p = np.zeros((2, max_k, 4), dtype=np.float32)
+    for si in range(2):
+        for k, (v_i, dp) in enumerate(zip(knee_coupled_v[si], knee_coupled_dpoly[si], strict=True)):
+            kc_v[si, k] = v_i
+            kc_p[si, k] = dp
+    return (
+        torch.as_tensor(sag_q, dtype=torch.long, device=device),
+        torch.as_tensor(sag_v, dtype=torch.long, device=device),
+        torch.as_tensor(knee_q0, dtype=torch.float32, device=device),
+        torch.as_tensor(kc_v, dtype=torch.long, device=device),
+        torch.as_tensor(kc_p, dtype=torch.float32, device=device),
+    )
+
+
+class _BiomechanicsStepAccumulator:
+    """CUDA-graph-safe per-substep accumulator for v44.1 joint-work, CoP, and tendon traces."""
+
+    def __init__(self, u, cmd):
+        import warp as wp
+
+        self.u, self.cmd, self.sim = u, cmd, u.sim
+        self.device = u.device
+        self.N = int(u.num_envs)
+        self.dec = int(u.cfg.decimation)
+        self.dt = float(u.physics_dt)
+        self.inv_dec = 1.0 / max(self.dec, 1)
+        self.wp = wp
+
+        d = u.sim.wp_data
+        self.qpos = wp.to_torch(d.qpos)
+        self.qvel = wp.to_torch(d.qvel)
+        self.qacc = wp.to_torch(d.qacc)
+        self.qfrc_passive = wp.to_torch(d.qfrc_passive)
+        self.qfrc_actuator = wp.to_torch(d.qfrc_actuator)
+        self.qfrc_applied = wp.to_torch(d.qfrc_applied)
+        self.qfrc_constraint = wp.to_torch(d.qfrc_constraint)
+        self.xfrc_applied = wp.to_torch(d.xfrc_applied)
+        self.xpos = wp.to_torch(d.xpos)
+        self.xmat = wp.to_torch(d.xmat)
+        self.xipos = wp.to_torch(d.xipos)
+        self.xanchor = wp.to_torch(d.xanchor)
+        self.xaxis = wp.to_torch(d.xaxis)
+        self.ten_length = wp.to_torch(d.ten_length)
+        self.ten_velocity = wp.to_torch(d.ten_velocity)
+        self.actuator_force = wp.to_torch(d.actuator_force)
+        self.env_origins = u.scene.env_origins
+
+        idx = cmd.robot.indexing
+        self.q_adr = torch.cat((cmd._free_q, idx.joint_q_adr.long()))
+        self.v_adr = torch.cat((cmd._free_v, idx.joint_v_adr.long()))
+        self.ctrl_ids = idx.ctrl_ids.long()
+        self.M = int(self.ctrl_ids.numel())
+        self.nq = int(self.q_adr.numel())
+        self.nv = int(self.v_adr.numel())
+
+        self.sag_q_adr, self.sag_v_adr, self.knee_q0, self.kc_v_adr, self.kc_dpoly = _coupled_knee_tables(cmd, self.device)
+        body_names = list(cmd.robot.body_names)
+        joint_names = list(cmd.robot.joint_names)
+        self.calcn_ids = torch.tensor(
+            [int(idx.body_ids[body_names.index(f"calcn_{s}")]) for s in ("r", "l")],
+            dtype=torch.long,
+            device=self.device,
+        )
+        self.ankle_jids = torch.tensor(
+            [int(idx.joint_ids[joint_names.index(f"ankle_angle_{s}")]) for s in ("r", "l")],
+            dtype=torch.long,
+            device=self.device,
+        )
+
+        # MTP human passive spring parameters per env and side (from ShoeContact when moving toes are enabled).
+        self.mtp_human_k = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        self.mtp_human_ref = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        self.mtp_q0 = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        if cmd.shoe_contact is not None:
+            for g in cmd.shoe_contact._groups:
+                for si, toe in enumerate(g.moving_toes):
+                    if toe is not None:
+                        self.mtp_human_k[g.envs_t, si] = float(toe.surface.human_spring)
+                        self.mtp_human_ref[g.envs_t, si] = float(toe.surface.human_springref)
+                        self.mtp_q0[g.envs_t, si] = float(toe.surface.q0)
+
+        # Tendon parameters (for synchronous substep active fiber + tendon work).
+        self.ct = cmd.compliant_tendons
+        if self.ct is not None:
+            self.trn_ids = wp.to_torch(self.ct.trn_id_wp).long()
+            self.f_max = wp.to_torch(self.ct.f_max_wp)
+            self.l_opt = wp.to_torch(self.ct.l_opt_wp)
+            self.l_t_slack = wp.to_torch(self.ct.l_t_slack_wp)
+            self.sin_a0 = wp.to_torch(self.ct.sin_alpha0_wp)
+            eps0_vec_wp = getattr(self.ct, "eps0_vec_wp", None)
+            self.eps0_param: float | torch.Tensor = wp.to_torch(eps0_vec_wp) if eps0_vec_wp is not None else self.ct.eps0
+        else:
+            trn_np = np.asarray(u.sim.mj_model.actuator_trnid[self.ctrl_ids.cpu().numpy(), 0], dtype=np.int64)
+            self.trn_ids = torch.as_tensor(trn_np, dtype=torch.long, device=self.device)
+            self.f_max = self.l_opt = self.l_t_slack = self.sin_a0 = None
+            self.eps0_param = 0.049
+
+        # Pre-allocated scratch tensors (zero dynamic allocations -> CUDA-graph safe).
+        dev = self.device
+        N, M = self.N, self.M
+        self._qpos_pre = torch.zeros_like(self.qpos)
+        self._qvel_pre = torch.zeros_like(self.qvel)
+        self._qfrc_shoe = torch.zeros_like(self.qfrc_applied)
+        self._qfrc_muscle = torch.zeros_like(self.qfrc_applied)
+        self._lm_pre = torch.ones((N, M), dtype=torch.float32, device=dev)
+        self._prev_step_vf = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self._f_t_curr = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self._l_t_prev = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self._f_t_prev = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self._has_prev_t = torch.zeros((N, 1), dtype=torch.bool, device=dev)
+        self._pc_sub = torch.zeros((N, 2, 2), dtype=torch.float32, device=dev)
+        self._nf_sub = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+
+        # Per-control-step accumulators.
+        self.q_sag = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.qd_sag = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.tau_net = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.tau_muscle = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.tau_passive = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.tau_constraint = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.tau_mtp_ground = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+        self.power_net = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.work_pos = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.work_neg = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.work_muscle_pos = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.work_muscle_neg = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+
+        self.grf_xyz = torch.zeros((N, 2, 3), dtype=torch.float32, device=dev)
+        self.grf_torque_orig = torch.zeros((N, 2, 3), dtype=torch.float32, device=dev)
+        self.grf_torque_com = torch.zeros((N, 2, 3), dtype=torch.float32, device=dev)
+        self.pc_num = torch.zeros((N, 2, 2), dtype=torch.float32, device=dev)
+        self.pc_den = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+        self.heel_pos = torch.zeros((N, 2, 3), dtype=torch.float32, device=dev)
+        self.ankle_pos = torch.zeros((N, 2, 3), dtype=torch.float32, device=dev)
+        self.ankle_axis = torch.zeros((N, 2, 3), dtype=torch.float32, device=dev)
+        self.foot_rot = torch.zeros((N, 2, 3, 3), dtype=torch.float32, device=dev)
+        self.ext_ankle_mom_full = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+
+        self.fiber_force_active = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.fiber_vel = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.fiber_lm = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.fiber_work_pos = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.fiber_work_neg = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.tendon_force = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.tendon_len_mean = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.tendon_len_last = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.tendon_store = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.tendon_return = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.tendon_energy_last = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.mtu_work_pos = torch.zeros((N, M), dtype=torch.float32, device=dev)
+        self.mtu_work_neg = torch.zeros((N, M), dtype=torch.float32, device=dev)
+
+        # Last-substep snapshot for exact post-hoc MuJoCo inverse-dynamics balance verification.
+        self.qpos_last = torch.zeros((N, self.nq), dtype=torch.float32, device=dev)
+        self.qvel_last = torch.zeros((N, self.nv), dtype=torch.float32, device=dev)
+        self.qacc_last = torch.zeros((N, self.nv), dtype=torch.float32, device=dev)
+        self.xfrc_last = torch.zeros((N, 2, 6), dtype=torch.float32, device=dev)
+        self.tau_net_last = torch.zeros((N, 2, 4), dtype=torch.float32, device=dev)
+        self.tau_mtp_ground_last = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+        self.step_invalid = torch.zeros((N,), dtype=torch.bool, device=dev)
+
+        # Derived step outputs (populated by finalize_step).
+        self.cop_world_xy = torch.zeros((N, 2, 2), dtype=torch.float32, device=dev)
+        self.cop_valid = torch.zeros((N, 2), dtype=torch.bool, device=dev)
+        self.pc_world_xy = torch.zeros((N, 2, 2), dtype=torch.float32, device=dev)
+        self.cop_foot_heel_ap = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+        self.cop_foot_ankle_ap = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+        self.ext_ankle_mom_pc = torch.zeros((N, 2), dtype=torch.float32, device=dev)
+
+    def reset_envs(self, mask: torch.Tensor) -> None:
+        """Clear previous-substep tendon history for reset environments."""
+        self._has_prev_t.masked_fill_(mask.unsqueeze(-1), False)
+
+    def begin_step(self) -> None:
+        for t in (
+            self.q_sag, self.qd_sag, self.tau_net, self.tau_muscle, self.tau_passive, self.tau_constraint,
+            self.tau_mtp_ground, self.power_net, self.work_pos, self.work_neg,
+            self.work_muscle_pos, self.work_muscle_neg,
+            self.grf_xyz, self.grf_torque_orig, self.grf_torque_com, self.pc_num, self.pc_den,
+            self.heel_pos, self.ankle_pos, self.ankle_axis, self.ext_ankle_mom_full,
+            self.fiber_force_active, self.fiber_vel, self.fiber_lm, self.fiber_work_pos, self.fiber_work_neg,
+            self.tendon_force, self.tendon_len_mean, self.tendon_store, self.tendon_return,
+            self.mtu_work_pos, self.mtu_work_neg,
+        ):
+            t.zero_()
+        self.step_invalid.zero_()
+
+    def _project_sagittal(self, qfrc: torch.Tensor, d_poly: torch.Tensor) -> torch.Tensor:
+        tau = qfrc[:, self.sag_v_adr].clone()
+        kc = qfrc[:, self.kc_v_adr]
+        tau[:, :, 1].add_((d_poly * kc).sum(dim=-1))
+        return tau
+
+    def before_tendon_apply(self) -> None:
+        self._qpos_pre.copy_(self.qpos)
+        self._qvel_pre.copy_(self.qvel)
+        self._qfrc_shoe.copy_(self.qfrc_applied)
+        if self.ct is not None:
+            self._lm_pre.copy_(self.ct.l_m_norm)
+            self._prev_step_vf.copy_(self.ct.step_v_fiber)
+
+    def after_tendon_apply(self) -> None:
+        self._qfrc_muscle.copy_(self.qfrc_applied).sub_(self._qfrc_shoe)
+        origin = self.env_origins[:, None, :]  # (N, 1, 3)
+
+        # Ground contact wrench & landmarks at current substep.
+        w_foot = self.xfrc_applied[:, self.calcn_ids, :]  # (N, 2, 6): force, torque about xipos
+        f_w = w_foot[..., :3]
+        t_com = w_foot[..., 3:6]
+        p_com = self.xipos[:, self.calcn_ids, :] - origin
+        p_heel = self.xpos[:, self.calcn_ids, :] - origin
+        p_ank = self.xanchor[:, self.ankle_jids, :] - origin
+        ax_ank = self.xaxis[:, self.ankle_jids, :]
+        t_orig = t_com + torch.cross(p_com, f_w, dim=-1)
+        m_ext_ank = (t_com + torch.cross(p_com - p_ank, f_w, dim=-1)) * ax_ank
+
+        inv_dec = self.inv_dec
+        self.grf_xyz.add_(f_w * inv_dec)
+        self.grf_torque_orig.add_(t_orig * inv_dec)
+        self.grf_torque_com.add_(t_com * inv_dec)
+        self.heel_pos.add_(p_heel * inv_dec)
+        self.ankle_pos.add_(p_ank * inv_dec)
+        self.ankle_axis.add_(ax_ank * inv_dec)
+        self.ext_ankle_mom_full.add_(m_ext_ank.sum(dim=-1) * inv_dec)
+        self.foot_rot.copy_(self.xmat[:, self.calcn_ids, :, :])
+
+        if self.cmd.shoe_contact is not None:
+            self._pc_sub.zero_()
+            self._nf_sub.zero_()
+            for g in self.cmd.shoe_contact._groups:
+                for si, (_, bed, _, normal) in enumerate(g.feet):
+                    pc_g = self.wp.to_torch(bed.bed.pressure_center).view(g.nworld, 2)
+                    if g.slice is not None:
+                        self._pc_sub[g.slice, si].copy_(pc_g)
+                        self._nf_sub[g.slice, si].copy_(normal)
+                    else:
+                        self._pc_sub[:, si].index_copy_(0, g.envs_t, pc_g)
+                        self._nf_sub[:, si].index_copy_(0, g.envs_t, normal)
+            pc_local = self._pc_sub - self.env_origins[:, None, :2]
+            nf_pos = self._nf_sub.clamp(min=0.0)
+            self.pc_num.add_(pc_local * nf_pos.unsqueeze(-1))
+            self.pc_den.add_(nf_pos)
+            self.step_invalid.logical_or_(self.cmd.shoe_contact.invalid)
+
+        # Synchronous substep compliant fiber & tendon mechanics.
+        f_t = (-self.actuator_force[:, self.ctrl_ids]).clamp(min=0.0)
+        self._f_t_curr.copy_(f_t)
+        if self.ct is not None:
+            lm = self._lm_pre
+            v_fib = (self.ct.step_v_fiber - self._prev_step_vf) * float(self.dec)
+            cos_a = _torch_pennation_cos(lm, self.sin_a0)
+            fp = _torch_rajagopal_fp(lm)
+            f_ce = (f_t / cos_a - self.f_max * fp).clamp(min=0.0)
+            p_fib = -f_ce * v_fib
+            self.fiber_force_active.add_(f_ce * inv_dec)
+            self.fiber_vel.add_(v_fib * inv_dec)
+            self.fiber_lm.add_(lm * inv_dec)
+            self.fiber_work_pos.add_(p_fib.clamp(min=0.0) * self.dt)
+            self.fiber_work_neg.add_(p_fib.clamp(max=0.0) * self.dt)
+
+            l_mtu = self.ten_length[:, self.trn_ids]
+            l_t = l_mtu - lm * self.l_opt * cos_a
+            self.tendon_force.add_(f_t * inv_dec)
+            self.tendon_len_mean.add_(l_t * inv_dec)
+            self.tendon_len_last.copy_(l_t)
+            dw_t = torch.where(
+                self._has_prev_t,
+                0.5 * (self._f_t_prev + f_t) * (l_t - self._l_t_prev),
+                0.0,
+            )
+            self.tendon_store.add_(dw_t.clamp(min=0.0))
+            self.tendon_return.add_((-dw_t).clamp(min=0.0))
+            self._l_t_prev.copy_(l_t)
+            self._f_t_prev.copy_(f_t)
+            self._has_prev_t.fill_(True)
+            self.tendon_energy_last.copy_(
+                _torch_tendon_energy(l_t, self.l_t_slack, self.f_max, self.eps0_param, self.ct.beta, self.ct.ln_inv_beta)
+            )
+
+    def after_step2(self, *, is_last: bool) -> None:
+        # Synchronized coupled-knee projection at pre-integration (qpos_pre, qvel_pre).
+        q_sag = self._qpos_pre[:, self.sag_q_adr]
+        qd_sag = self._qvel_pre[:, self.sag_v_adr]
+        dq_k = q_sag[:, :, 1] - self.knee_q0[None, :]  # (N, 2)
+        p = self.kc_dpoly  # (2, K, 4)
+        dq_k3 = dq_k.unsqueeze(-1)
+        d_poly = p[..., 0] + dq_k3 * (p[..., 1] + dq_k3 * (p[..., 2] + dq_k3 * p[..., 3]))
+
+        tau_m = self._project_sagittal(self.qfrc_actuator + self._qfrc_muscle, d_poly)
+        tau_p = self._project_sagittal(self.qfrc_passive, d_poly)
+        tau_c = self._project_sagittal(self.qfrc_constraint, d_poly)
+
+        # On MTP, add human passive spring (stored in qfrc_shoe) into internal passive torque;
+        # keep external ground + cradle toe torque separated in tau_mtp_ground.
+        mtp_angle = q_sag[:, :, 3] - self.mtp_q0
+        tau_human_mtp = -self.mtp_human_k * (mtp_angle - self.mtp_human_ref)
+        tau_p[:, :, 3].add_(tau_human_mtp)
+        tau_shoe_mtp = self._qfrc_shoe[:, self.sag_v_adr[:, 3]]
+        tau_mtp_gnd = tau_shoe_mtp - tau_human_mtp
+        tau_n = tau_m + tau_p + tau_c
+
+        p_net = tau_n * qd_sag
+        p_musc = tau_m * qd_sag
+        inv_dec = self.inv_dec
+        self.q_sag.add_(q_sag * inv_dec)
+        self.qd_sag.add_(qd_sag * inv_dec)
+        self.tau_net.add_(tau_n * inv_dec)
+        self.tau_muscle.add_(tau_m * inv_dec)
+        self.tau_passive.add_(tau_p * inv_dec)
+        self.tau_constraint.add_(tau_c * inv_dec)
+        self.tau_mtp_ground.add_(tau_mtp_gnd * inv_dec)
+        self.power_net.add_(p_net * inv_dec)
+        self.work_pos.add_(p_net.clamp(min=0.0) * self.dt)
+        self.work_neg.add_(p_net.clamp(max=0.0) * self.dt)
+        self.work_muscle_pos.add_(p_musc.clamp(min=0.0) * self.dt)
+        self.work_muscle_neg.add_(p_musc.clamp(max=0.0) * self.dt)
+
+        # Synchronous substep MTU power from ten_velocity computed in step1/step2.
+        if self.ct is None:
+            f_t_rigid = (-self.actuator_force[:, self.ctrl_ids]).clamp(min=0.0)
+            self._f_t_curr.copy_(f_t_rigid)
+            self.tendon_force.add_(f_t_rigid * inv_dec)
+        v_mtu = self.ten_velocity[:, self.trn_ids]
+        p_mtu = -self._f_t_curr * v_mtu
+        self.mtu_work_pos.add_(p_mtu.clamp(min=0.0) * self.dt)
+        self.mtu_work_neg.add_(p_mtu.clamp(max=0.0) * self.dt)
+
+        if is_last:
+            qp = self._qpos_pre[:, self.q_adr]
+            self.qpos_last.copy_(qp)
+            self.qpos_last[:, :3].sub_(self.env_origins)
+            self.qvel_last.copy_(self._qvel_pre[:, self.v_adr])
+            self.qacc_last.copy_(self.qacc[:, self.v_adr])
+            self.xfrc_last.copy_(self.xfrc_applied[:, self.calcn_ids, :])
+            self.tau_net_last.copy_(tau_n)
+            self.tau_mtp_ground_last.copy_(tau_mtp_gnd)
+
+    def finalize_step(self) -> None:
+        """Derive step-summed full-wrench CoP, foot-fixed projections, and pressure-center comparison."""
+        fz = self.grf_xyz[..., 2]
+        valid_fz = (fz >= BIO_COP_MIN_FZ_N) & (~self.step_invalid.unsqueeze(-1))
+        safe_fz = fz.clamp(min=BIO_COP_MIN_FZ_N)
+        cop_x = -self.grf_torque_orig[..., 1] / safe_fz
+        cop_y = self.grf_torque_orig[..., 0] / safe_fz
+        cop_xy = torch.stack((cop_x, cop_y), dim=-1)
+        finite_cop = torch.isfinite(cop_xy).all(dim=-1)
+        cop_ok = valid_fz & finite_cop
+        nan = float("nan")
+        self.cop_valid.copy_(cop_ok)
+        self.cop_world_xy.copy_(torch.where(cop_ok.unsqueeze(-1), cop_xy, nan))
+
+        # Foot-fixed fore-aft axis: calcn local +X in world frame (first column of xmat).
+        e_ap = self.foot_rot[..., :, 0]
+        e_ap = e_ap / e_ap.norm(dim=-1, keepdim=True).clamp(min=1.0e-8)
+        cop_3d = torch.cat((cop_xy, torch.zeros_like(cop_x).unsqueeze(-1)), dim=-1)
+        heel_ap = ((cop_3d - self.heel_pos) * e_ap).sum(dim=-1)
+        ankle_ap = ((cop_3d - self.ankle_pos) * e_ap).sum(dim=-1)
+        self.cop_foot_heel_ap.copy_(torch.where(cop_ok, heel_ap, nan))
+        self.cop_foot_ankle_ap.copy_(torch.where(cop_ok, ankle_ap, nan))
+
+        # Force-weighted step pressure center & pressure-center-reconstructed external ankle moment.
+        pc_ok = (self.pc_den >= BIO_COP_MIN_FZ_N) & (~self.step_invalid.unsqueeze(-1))
+        pc_xy = self.pc_num / self.pc_den.clamp(min=BIO_COP_MIN_FZ_N).unsqueeze(-1)
+        self.pc_world_xy.copy_(torch.where(pc_ok.unsqueeze(-1), pc_xy, nan))
+        pc_3d = torch.cat((pc_xy, torch.zeros_like(pc_xy[..., :1])), dim=-1)
+        ax_norm = self.ankle_axis / self.ankle_axis.norm(dim=-1, keepdim=True).clamp(min=1.0e-8)
+        m_pc = (torch.cross(pc_3d - self.ankle_pos, self.grf_xyz, dim=-1) * ax_norm).sum(dim=-1)
+        self.ext_ankle_mom_pc.copy_(torch.where(pc_ok, m_pc, 0.0))
+
+    def step_tensors(self) -> dict[str, torch.Tensor]:
+        """Mapping of NPZ key -> per-step tensor (shape (N, ...)) ready to copy into trace buffers."""
+        return {
+            "bio_q_sag_rad": self.q_sag,
+            "bio_qd_sag_rad_s": self.qd_sag,
+            "bio_tau_net_nm": self.tau_net,
+            "bio_tau_muscle_nm": self.tau_muscle,
+            "bio_tau_passive_nm": self.tau_passive,
+            "bio_tau_constraint_nm": self.tau_constraint,
+            "bio_tau_mtp_ground_nm": self.tau_mtp_ground,
+            "bio_power_net_w": self.power_net,
+            "bio_work_pos_j": self.work_pos,
+            "bio_work_neg_j": self.work_neg,
+            "bio_work_muscle_pos_j": self.work_muscle_pos,
+            "bio_work_muscle_neg_j": self.work_muscle_neg,
+            "bio_grf_xyz_n": self.grf_xyz,
+            "bio_grf_torque_origin_nm": self.grf_torque_orig,
+            "bio_grf_torque_com_nm": self.grf_torque_com,
+            "bio_cop_world_xy_m": self.cop_world_xy,
+            "bio_cop_valid": self.cop_valid,
+            "bio_pc_world_xy_m": self.pc_world_xy,
+            "bio_heel_pos_w_m": self.heel_pos,
+            "bio_ankle_pos_w_m": self.ankle_pos,
+            "bio_ankle_axis_w": self.ankle_axis,
+            "bio_foot_rot_w": self.foot_rot,
+            "bio_cop_foot_heel_ap_m": self.cop_foot_heel_ap,
+            "bio_cop_foot_ankle_ap_m": self.cop_foot_ankle_ap,
+            "bio_ext_ankle_moment_full_nm": self.ext_ankle_mom_full,
+            "bio_ext_ankle_moment_pc_nm": self.ext_ankle_mom_pc,
+            "bio_fiber_force_active_n": self.fiber_force_active,
+            "bio_fiber_vel_mps": self.fiber_vel,
+            "bio_fiber_l_m_norm": self.fiber_lm,
+            "bio_fiber_work_pos_j": self.fiber_work_pos,
+            "bio_fiber_work_neg_j": self.fiber_work_neg,
+            "bio_tendon_force_n": self.tendon_force,
+            "bio_tendon_len_mean_m": self.tendon_len_mean,
+            "bio_tendon_len_m": self.tendon_len_last,
+            "bio_tendon_store_j": self.tendon_store,
+            "bio_tendon_return_j": self.tendon_return,
+            "bio_tendon_energy_j": self.tendon_energy_last,
+            "bio_mtu_work_pos_j": self.mtu_work_pos,
+            "bio_mtu_work_neg_j": self.mtu_work_neg,
+            "bio_qpos_last": self.qpos_last,
+            "bio_qvel_last": self.qvel_last,
+            "bio_qacc_last": self.qacc_last,
+            "bio_xfrc_last": self.xfrc_last,
+            "bio_tau_net_last": self.tau_net_last,
+            "bio_tau_mtp_ground_last": self.tau_mtp_ground_last,
+            "bio_step_invalid": self.step_invalid,
+        }
+
+
+def _bio_metadata(u, cmd, n_steps: int) -> dict[str, np.ndarray]:
+    """Static biomechanics metadata written alongside bio_* traces."""
+    human_mass = float(cmd.info.m.body_mass.sum())
+    total_mass = float(u.sim.model.body_mass[0].sum().item()) if u.sim.model.body_mass.ndim > 1 else float(u.sim.mj_model.body_mass.sum())
+    idx = cmd.robot.indexing
+    bnames = list(cmd.robot.body_names)
+    calcn_ids = [int(idx.body_ids[bnames.index(f"calcn_{s}")]) for s in ("r", "l")]
+    C = len(cmd.motion.names)
+
+    def _body_field(name: str) -> np.ndarray:
+        t = getattr(u.sim.model, name)
+        if t.ndim > getattr(u.sim.mj_model, name).ndim:
+            return t[:C, calcn_ids].detach().cpu().numpy()
+        return np.broadcast_to(t[calcn_ids].detach().cpu().numpy()[None, ...], (C, 2, *t.shape[1:])).copy()
+
+    return {
+        "bio_time_s": (np.arange(n_steps, dtype=np.float64) + 0.5) * float(u.step_dt),
+        "bio_side_names": np.array(BIO_SIDE_NAMES),
+        "bio_joint_names": np.array(BIO_JOINT_NAMES),
+        "bio_muscle_names": np.array(cmd.info.muscle_names),
+        "bio_sim_dt": np.array(float(u.physics_dt), dtype=np.float64),
+        "bio_step_dt": np.array(float(u.step_dt), dtype=np.float64),
+        "bio_decimation": np.array(int(u.cfg.decimation), dtype=np.int64),
+        "bio_body_mass_kg": np.array(human_mass, dtype=np.float64),
+        "bio_total_mass_with_shoes_kg": np.array(total_mass, dtype=np.float64),
+        "bio_calcn_body_mass": _body_field("body_mass"),
+        "bio_calcn_body_ipos": _body_field("body_ipos"),
+        "bio_calcn_body_inertia": _body_field("body_inertia"),
+        "bio_calcn_body_iquat": _body_field("body_iquat"),
+        "bio_sign_convention": np.array(json.dumps(BIO_SIGN_CONVENTION)),
+    }
+
+
+def verify_inverse_dynamics_balance(
+    model,
+    qpos: np.ndarray,
+    qvel: np.ndarray,
+    qacc: np.ndarray,
+    xfrc_calcn: np.ndarray,
+    tau_net: np.ndarray,
+    tau_mtp_ground: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Independent CPU MuJoCo inverse-dynamics check for coupled-knee equivalent internal net moments.
+
+    Validates ``G^T (M(q) qacc + qfrc_bias - J_ext^T xfrc)`` against recorded ``tau_net`` (plus
+    ``tau_mtp_ground`` on the MTP joint, since external toe contact torque acts through ``qfrc_applied``).
+    Accepts either single-frame arrays or batched ``(T, ...)`` arrays.
+    """
+    import mujoco
+    from muscle_supermimic.assets.robots.model_info import ModelInfo
+
+    single = qpos.ndim == 1
+    qp_b = np.atleast_2d(np.asarray(qpos, dtype=np.float64))
+    qv_b = np.atleast_2d(np.asarray(qvel, dtype=np.float64))
+    qa_b = np.atleast_2d(np.asarray(qacc, dtype=np.float64))
+    xf_b = np.asarray(xfrc_calcn, dtype=np.float64)
+    if xf_b.ndim == 2:
+        xf_b = xf_b[None, ...]
+    tn_b = np.asarray(tau_net, dtype=np.float64)
+    if tn_b.ndim == 2:
+        tn_b = tn_b[None, ...]
+    tg_b = None if tau_mtp_ground is None else np.atleast_2d(np.asarray(tau_mtp_ground, dtype=np.float64))
+
+    info = ModelInfo(model)
+    d = mujoco.MjData(model)
+    calcn_ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"calcn_{s}") for s in ("r", "l")]
+    sag_v = np.array(
+        [[model.jnt_dofadr[model.joint(f"{jn}_{s}").id] for jn in BIO_JOINT_NAMES] for s in ("r", "l")],
+        dtype=np.int64,
+    )
+    knee_jids = [model.joint(f"knee_angle_{s}").id for s in ("r", "l")]
+    knee_qadr = [int(model.jnt_qposadr[jid]) for jid in knee_jids]
+    knee_q0 = [float(info.qpos0[qa]) for qa in knee_qadr]
+    coupled_by_side: list[list[tuple[int, np.ndarray]]] = [[], []]
+    for j1, (j2, c) in info.coupled.items():
+        if j2 in knee_jids:
+            coupled_by_side[knee_jids.index(j2)].append((int(model.jnt_dofadr[j1]), c))
+
+    T = qp_b.shape[0]
+    tau_id = np.zeros((T, 2, 4), dtype=np.float64)
+    tau_rec = tn_b.copy()
+    if tg_b is not None:
+        tau_rec[:, :, 3] += tg_b
+
+    mqacc = np.zeros(model.nv, dtype=np.float64)
+    jacp = np.zeros((3, model.nv), dtype=np.float64)
+    jacr = np.zeros((3, model.nv), dtype=np.float64)
+    for t in range(T):
+        d.qpos[:] = qp_b[t]
+        d.qvel[:] = qv_b[t]
+        d.qacc[:] = qa_b[t]
+        d.xfrc_applied[:] = 0.0
+        for si, bid in enumerate(calcn_ids):
+            d.xfrc_applied[bid] = xf_b[t, si]
+        mujoco.mj_forward(model, d)
+        d.qacc[:] = qa_b[t]
+        mujoco.mj_mulM(model, d, mqacc, d.qacc)
+        qfrc_xfrc = np.zeros(model.nv, dtype=np.float64)
+        for si, bid in enumerate(calcn_ids):
+            w = xf_b[t, si]
+            if np.any(w != 0.0):
+                mujoco.mj_jacBodyCom(model, d, jacp, jacr, bid)
+                qfrc_xfrc += jacp.T @ w[:3] + jacr.T @ w[3:]
+        qfrc_id = mqacc + d.qfrc_bias - qfrc_xfrc
+        for si in range(2):
+            for ji in range(4):
+                tau_id[t, si, ji] = qfrc_id[sag_v[si, ji]]
+            dq = qp_b[t, knee_qadr[si]] - knee_q0[si]
+            for v_c, c in coupled_by_side[si]:
+                g_c = c[1] + dq * (2.0 * c[2] + dq * (3.0 * c[3] + dq * 4.0 * c[4]))
+                tau_id[t, si, 1] += g_c * qfrc_id[v_c]
+
+    residual = tau_rec - tau_id
+    if single:
+        return {"tau_id_nm": tau_id[0], "tau_recorded_nm": tau_rec[0], "residual_nm": residual[0]}
+    return {
+        "tau_id_nm": tau_id,
+        "tau_recorded_nm": tau_rec,
+        "residual_nm": residual,
+        "max_abs_residual_nm": np.max(np.abs(residual), axis=0),
+        "rms_residual_nm": np.sqrt(np.mean(residual**2, axis=0)),
+    }
+
+
 class _GraphedEvalStepper:
     """CUDA-graphed evaluation stepper (modeled on ``Collector``) with zero per-step host syncs."""
 
-    def __init__(self, env, runner, policies: list, *, warmup: int = 3):
+    def __init__(self, env, runner, policies: list, *, warmup: int = 3, bio_acc: _BiomechanicsStepAccumulator | None = None):
         import mujoco_warp as mjwarp
         from muscle_supermimic.tasks.tracking.mdp.heads import StepCtx
 
@@ -503,6 +1127,7 @@ class _GraphedEvalStepper:
         else:
             self.grf_acc = None
         self.touch = cmd.read_state(fresh_touch=True)[7].clone()
+        self.bio_acc = bio_acc
         self.warmup, self.calls, self.graph, self.wp_graph = warmup, 0, None, None
 
     def _step(self) -> None:
@@ -543,7 +1168,10 @@ class _GraphedEvalStepper:
             a = torch.cat(actions, dim=0)
 
         self.ctrl[:, self.ctrl_ids] = a
-        if cmd.shoe_contact is not None or cmd.compliant_tendons is not None:
+        bio = self.bio_acc
+        if bio is not None:
+            bio.begin_step()
+        if cmd.shoe_contact is not None or cmd.compliant_tendons is not None or bio is not None:
             if cmd.shoe_contact is not None:
                 cmd.shoe_contact.begin_step()
             if cmd.compliant_tendons is not None:
@@ -555,11 +1183,19 @@ class _GraphedEvalStepper:
                     cmd.compliant_tendons.clear_qfrc()
                 if cmd.shoe_contact is not None:
                     cmd.shoe_contact.apply(scoped=True, sync_kinematics=False, record_end_of_step=(sub == dec - 1))
+                if bio is not None:
+                    bio.before_tendon_apply()
                 if cmd.compliant_tendons is not None:
                     cmd.compliant_tendons.apply(scoped=True, sync_tendons=False, clear_qfrc=False)
+                if bio is not None:
+                    bio.after_tendon_apply()
                 mjwarp.step2(sim.wp_model, sim.wp_data)
+                if bio is not None:
+                    bio.after_step2(is_last=(sub == dec - 1))
                 if r.guard_passive and cmd.shoe_contact is not None:
                     cmd.shoe_contact.finish_substep(scoped=True)
+            if bio is not None:
+                bio.finalize_step()
         else:
             for _ in range(u.cfg.decimation):
                 mjwarp.step(sim.wp_model, sim.wp_data)
@@ -631,6 +1267,8 @@ class _GraphedEvalStepper:
         mjwarp.forward(sim.wp_model, sim.wp_data)
         if cmd.compliant_tendons is not None:
             cmd.compliant_tendons.reset(done, masked=True, scoped=True, sync_tendons=False)
+        if bio is not None:
+            bio.reset_envs(done)
         fresh = cmd.read_state(fresh_touch=True)[7]
         self.touch.copy_(torch.where(done.any(), fresh, S1[7]))
 
@@ -665,18 +1303,21 @@ class _GraphedEvalStepper:
 
 @torch.no_grad()
 def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, seed: int = 0,
-             *, use_graph: bool = True) -> dict:
+             *, use_graph: bool = True, record_biomechanics: bool = False) -> dict:
+    if record_biomechanics and not record:
+        raise ValueError("record_biomechanics=True requires a record output path")
     u, cmd = env.unwrapped, runner.cmd
     m, C = cmd.motion, len(cmd.motion.names)
     ids = torch.arange(C, device=u.device)
     obs = TensorDict(u.reset(env_ids=ids)[0], batch_size=[C])
     eff_steps = _effective_clip_steps(u, cmd)
     q_adr = torch.cat((cmd._free_q, cmd.robot.indexing.joint_q_adr.long()))
+    bio_acc = _BiomechanicsStepAccumulator(u, cmd) if record_biomechanics else None
 
     if _can_graph_eval(u, runner, action_noise, use_graph):
         pi = runner.deployed
         pi.eval()
-        stepper = _GraphedEvalStepper(env, runner, [pi])
+        stepper = _GraphedEvalStepper(env, runner, [pi], bio_acc=bio_acc)
         max_steps = int(eff_steps.max().item()) + 4
         bufs: dict[str, torch.Tensor] | None = None
         if record:
@@ -695,6 +1336,9 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
                 bufs["sim_v_fiber"] = torch.empty((max_steps, C, n_act), dtype=ct.step_v_fiber.dtype, device=u.device)
                 bufs["sim_f_tendon"] = torch.empty((max_steps, C, n_act), dtype=ct.step_f_tendon.dtype, device=u.device)
                 bufs["sim_l_m_norm"] = torch.empty((max_steps, C, n_act), dtype=ct.l_m_norm.dtype, device=u.device)
+            if bio_acc is not None:
+                for k, v in bio_acc.step_tensors().items():
+                    bufs[k] = torch.empty((max_steps, *v.shape), dtype=v.dtype, device=u.device)
         t = 0
         check_every = 32
         while t < max_steps:
@@ -713,6 +1357,9 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
                     bufs["sim_f_tendon"][t].copy_(ct.step_f_tendon)
                     bufs["sim_l_m_norm"][t].copy_(ct.l_m_norm)
             stepper.step()
+            if bio_acc is not None and bufs is not None:
+                for k, v in bio_acc.step_tensors().items():
+                    bufs[k][t].copy_(v)
             t += 1
             if (t % check_every == 0 or t == max_steps) and bool(stepper.done_eval.all()):
                 break
@@ -738,8 +1385,12 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
             t_rec = int(any_alive[-1].item()) + 1 if len(any_alive) > 0 else 0
             ref_q, _ = cmd.kin.full_joint_state(m.q, m.qd)
             ref_quat = mat_to_quat(m.root_R @ cmd.kin.R_off.T)
+            extra = _bio_metadata(u, cmd, t_rec) if bio_acc is not None else {}
+            if bio_acc is not None:
+                extra["bio_step_valid"] = (bufs["alive"][:t_rec] & ~bufs["bio_step_invalid"][:t_rec]).cpu().numpy()
             np.savez_compressed(
                 record, names=np.array(m.names), **{k: v[:t_rec].cpu().numpy() for k, v in bufs.items()},
+                **extra,
                 ref_qpos=torch.cat((m.root_p, ref_quat, ref_q), -1).cpu().numpy(),
                 clip_start=m.clip_start.cpu().numpy(), clip_len=m.clip_len.cpu().numpy(), fps=1.0 / u.step_dt,
             )
@@ -758,35 +1409,89 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
         traj["sim_v_fiber"] = []
         traj["sim_f_tendon"] = []
         traj["sim_l_m_norm"] = []
+    if bio_acc is not None:
+        for k in bio_acc.step_tensors():
+            traj[k] = []
     acc, n_ok, grf_acc = None, torch.zeros(C, device=u.device), None
-    while not bool(done_eval.all()):
-        alive = ~done_eval
-        if record:
-            qpos = u.sim.data.qpos[:, q_adr].clone()
-            qpos[:, :3] -= u.scene.env_origins
-            # clone: cmd.f is updated in place and .cpu() aliases it on a CPU device
-            traj["qpos"].append(qpos.cpu()), traj["f"].append(cmd.f.clone().cpu()), traj["alive"].append(alive.cpu())
-            traj["act"].append(u.sim.data.act[:, cmd._act_adr].cpu())  # muscle activations, in the robot's actuator order
-            if "sim_grf_z_n" in traj:
-                traj["sim_grf_z_n"].append(cmd.shoe_contact.touch[:, ::2].cpu().clone())
-            if "sim_v_fiber" in traj:
-                traj["sim_v_fiber"].append(cmd.compliant_tendons.step_v_fiber.cpu().clone())
-                traj["sim_f_tendon"].append(cmd.compliant_tendons.step_f_tendon.cpu().clone())
-                traj["sim_l_m_norm"].append(cmd.compliant_tendons.l_m_norm.cpu().clone())
-        a = policy(obs)
-        if action_noise > 0:  # as the runner collects: noise on the excitations, clipped
-            a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
-        obs, rew, dones, _ = env.step(a)
-        ret += torch.where(alive, rew, 0.0)
-        step_terms = u.reward_manager._step_reward * runner.reward_scale
-        term_ret += torch.where(alive[:, None], step_terms, 0.0)
-        ok = (alive & ~dones.bool()).float()  # states reached without a termination (the error metrics' frames)
-        acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
-        failed |= u.reset_terminated & alive
-        done_eval |= dones.bool()
-        reset_ids = dones.nonzero(as_tuple=False).squeeze(-1)
-        if len(reset_ids) > 0:  # finished clips restart but no longer count
-            obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[C])
+
+    # Temporarily hook substep execution in eager mode when biomechanics tracing is opted in.
+    orig_sim_step = u.sim.step
+    orig_ct_apply = cmd.compliant_tendons.apply if cmd.compliant_tendons is not None else None
+    orig_apply_action = u.action_manager.apply_action
+    sub_idx = [0]
+    if bio_acc is not None:
+        dec = int(u.cfg.decimation)
+
+        def _wrapped_ct_apply(*args, **kwargs):
+            bio_acc.before_tendon_apply()
+            out = orig_ct_apply(*args, **kwargs)
+            bio_acc.after_tendon_apply()
+            return out
+
+        def _wrapped_apply_action(*args, **kwargs):
+            out = orig_apply_action(*args, **kwargs)
+            if orig_ct_apply is None:
+                bio_acc.before_tendon_apply()
+                bio_acc.after_tendon_apply()
+            return out
+
+        def _wrapped_sim_step(*args, **kwargs):
+            out = orig_sim_step(*args, **kwargs)
+            bio_acc.after_step2(is_last=(sub_idx[0] == dec - 1))
+            sub_idx[0] += 1
+            return out
+
+        if orig_ct_apply is not None:
+            cmd.compliant_tendons.apply = _wrapped_ct_apply
+        else:
+            u.action_manager.apply_action = _wrapped_apply_action
+        u.sim.step = _wrapped_sim_step
+
+    try:
+        while not bool(done_eval.all()):
+            alive = ~done_eval
+            if record:
+                qpos = u.sim.data.qpos[:, q_adr].clone()
+                qpos[:, :3] -= u.scene.env_origins
+                # clone: cmd.f is updated in place and .cpu() aliases it on a CPU device
+                traj["qpos"].append(qpos.cpu()), traj["f"].append(cmd.f.clone().cpu()), traj["alive"].append(alive.cpu())
+                traj["act"].append(u.sim.data.act[:, cmd._act_adr].cpu())  # muscle activations, in the robot's actuator order
+                if "sim_grf_z_n" in traj:
+                    traj["sim_grf_z_n"].append(cmd.shoe_contact.touch[:, ::2].cpu().clone())
+                if "sim_v_fiber" in traj:
+                    traj["sim_v_fiber"].append(cmd.compliant_tendons.step_v_fiber.cpu().clone())
+                    traj["sim_f_tendon"].append(cmd.compliant_tendons.step_f_tendon.cpu().clone())
+                    traj["sim_l_m_norm"].append(cmd.compliant_tendons.l_m_norm.cpu().clone())
+            a = policy(obs)
+            if action_noise > 0:  # as the runner collects: noise on the excitations, clipped
+                a = (a + action_noise * torch.randn(a.shape, generator=gen, device=a.device)).clamp(0.0, 1.0)
+            if bio_acc is not None:
+                bio_acc.begin_step()
+                sub_idx[0] = 0
+            obs, rew, dones, _ = env.step(a)
+            if bio_acc is not None:
+                bio_acc.finalize_step()
+                for k, v in bio_acc.step_tensors().items():
+                    traj[k].append(v.cpu().clone())
+            ret += torch.where(alive, rew, 0.0)
+            step_terms = u.reward_manager._step_reward * runner.reward_scale
+            term_ret += torch.where(alive[:, None], step_terms, 0.0)
+            ok = (alive & ~dones.bool()).float()  # states reached without a termination (the error metrics' frames)
+            acc, n_ok, grf_acc = _accumulate_step(acc, n_ok, grf_acc, cmd, ok)
+            failed |= u.reset_terminated & alive
+            done_eval |= dones.bool()
+            reset_ids = dones.nonzero(as_tuple=False).squeeze(-1)
+            if len(reset_ids) > 0:  # finished clips restart but no longer count
+                if bio_acc is not None:
+                    bio_acc.reset_envs(dones.bool())
+                obs = TensorDict(u.reset(env_ids=reset_ids)[0], batch_size=[C])
+    finally:
+        if bio_acc is not None:
+            u.sim.step = orig_sim_step
+            if orig_ct_apply is not None:
+                cmd.compliant_tendons.apply = orig_ct_apply
+            else:
+                u.action_manager.apply_action = orig_apply_action
     norm = ret / (eff_steps.float() * cmd.max_step_reward)
     errs = _metrics(acc, n_ok, m.names, grf_acc)
     comp = _reward_component_summary(term_ret, runner.reward_names, eff_steps, cmd.max_step_reward)
@@ -802,7 +1507,11 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
     if record:
         ref_q, _ = cmd.kin.full_joint_state(m.q, m.qd)
         ref_quat = mat_to_quat(m.root_R @ cmd.kin.R_off.T)
-        np.savez_compressed(record, names=np.array(m.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
+        stacked = {k: torch.stack(v).numpy() for k, v in traj.items()}
+        extra = _bio_metadata(u, cmd, len(traj["alive"])) if bio_acc is not None else {}
+        if bio_acc is not None:
+            extra["bio_step_valid"] = stacked["alive"] & ~stacked["bio_step_invalid"]
+        np.savez_compressed(record, names=np.array(m.names), **stacked, **extra,
                             ref_qpos=torch.cat((m.root_p, ref_quat, ref_q), -1).cpu().numpy(),
                             clip_start=m.clip_start.cpu().numpy(), clip_len=m.clip_len.cpu().numpy(), fps=1.0 / u.step_dt)  # fmt: skip
     return res
@@ -906,6 +1615,7 @@ def main():
     ap.add_argument("--run-dir", default=None, help="evaluate every model_*.pt of a run, appending to eval.csv")
     ap.add_argument("--watch", action="store_true", help="keep polling --run-dir for new checkpoints")
     ap.add_argument("--record", default=None, help="save trajectories (npz) of --checkpoint")
+    ap.add_argument("--record-biomechanics", action="store_true", help="opt-in v44.1 joint-work, CoP, and synchronous substep tendon trace recording (requires --record)")
     ap.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--action-noise", type=float, default=0.0, help="exploration noise std on the excitations (training: 0.1)")
     ap.add_argument("--seed", type=int, default=0, help="seed of the action noise")
@@ -942,7 +1652,8 @@ def main():
     C = len(runner.motion.names)
     if args.checkpoint:
         runner.load(args.checkpoint, load_cfg={"actor": True})
-        res = evaluate(env, runner, args.record, args.action_noise, args.seed, use_graph=not args.no_graph)
+        res = evaluate(env, runner, args.record, args.action_noise, args.seed, use_graph=not args.no_graph,
+                       record_biomechanics=args.record_biomechanics)
         print(json.dumps({k: v for k, v in res.items() if not k.startswith("per_clip")}, indent=1))
         return
     out_csv = os.path.join(args.run_dir, args.csv)
