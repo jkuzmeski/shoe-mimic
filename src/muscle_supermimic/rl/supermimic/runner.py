@@ -1490,8 +1490,8 @@ class SuperMimicRunner:
             if not (math.isfinite(pi_mult_ov) and pi_mult_ov > 0.0):
                 raise ValueError(f"resume_pi_lr_mult must be finite and > 0, got {self.cfg.resume_pi_lr_mult}")
             self.cfg.pi_lr_mult = pi_mult_ov
-            if self.cfg.lr_decay_ret <= 0.0:
-                self._decay_at = None
+            self.cfg.lr_decay_ret = 0.0
+            self._decay_at = None
             set_lr(self.opt_pi, self.lr_at(self.it) * self._current_pi_lr_mult(self.it))
         elif self.cfg.resume_reset_pi_opt:
             set_lr(self.opt_pi, self.lr_at(self.it) * self._current_pi_lr_mult(self.it))

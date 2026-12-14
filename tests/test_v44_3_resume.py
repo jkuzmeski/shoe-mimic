@@ -241,6 +241,23 @@ def test_stage2_resume_controls_warmup_pi_lr_mult_and_reset_opt(tmp_path):
         rows = list(csv.DictReader((s2_dir / "train_log.csv").open("r", encoding="utf-8")))
         assert float(rows[-1]["pi_mult"]) == pytest.approx(0.25)
         assert float(rows[-1]["pi_lr"]) == pytest.approx(float(rows[-1]["lr"]) * 0.25, rel=1e-4)
+
+        # 3. Source checkpoint with completed lr_decay_ret ramp must not override explicit resume_pi_lr_mult.
+        ck_dec = copy.deepcopy(src_ck)
+        ck_dec["cfg"]["lr_decay_ret"] = 0.5
+        ck_dec["ctrl"]["decay_at"] = 1000
+        dec_ckpt = tmp_path / "src_decayed.pt"
+        torch.save(ck_dec, dec_ckpt)
+        r_dec = SuperMimicRunner(
+            env,
+            _tiny_impedance_cfg(resume=True, lr_decay_ret=0.5, resume_pi_lr_mult=0.25),
+            log_dir=str(tmp_path / "stage2_dec"),
+            device="cpu",
+        )
+        r_dec.load(str(dec_ckpt))
+        assert r_dec._decay_at is None and r_dec.cfg.lr_decay_ret == 0.0
+        assert r_dec._current_pi_lr_mult(8000) == pytest.approx(0.25)
+        assert float(r_dec.opt_pi.param_groups[0]["lr"]) == pytest.approx(r_dec.lr_at(8000) * 0.25, rel=1e-6)
     finally:
         env.close()
 
@@ -401,7 +418,7 @@ def _write_fake_eval_dir(
             "fz_rmse_n": fz_rmse,
             "norm_return": 0.82,
             "n_failed": n_failed,
-            "failed_clips": [f"clip_{i}" for i in range(n_failed)],
+            "failed": [f"clip_{i}" for i in range(n_failed)],
             "per_clip": {k: 0.82 for k in per_clip},
         },
     }
@@ -476,7 +493,14 @@ def test_paired_commands_eval_jobs_and_trajectory_adaptation_report(tmp_path):
     b_deltas = [1.5, 1.1, 0.9, 0.8, 0.7]  # B_frozen=1.5, B_after=0.8
     for it, da, db in zip(iters, a_deltas, b_deltas, strict=True):
         stem = f"model_{it:06d}"
-        _write_fake_eval_dir(arm_a / "eval_ho" / stem, fr3_p=10.0, dev3_p=10.0 * (1 + da / 100), mpjpe=35.0, fz_rmse=200.0)
+        _write_fake_eval_dir(
+            arm_a / "eval_ho" / stem,
+            fr3_p=10.0,
+            dev3_p=10.0 * (1 + da / 100),
+            mpjpe=35.0,
+            fz_rmse=200.0,
+            n_failed=1 if it == 8250 else 0,
+        )
         _write_fake_eval_dir(arm_b / "eval_ho" / stem, fr3_p=10.0, dev3_p=10.0 * (1 + db / 100), mpjpe=34.0, fz_rmse=205.0)
         _write_fake_eval_dir(arm_a / "eval_all" / stem, fr3_p=10.0, dev3_p=10.0 * (1 + (da + 0.1) / 100), mpjpe=35.0, fz_rmse=200.0)
         _write_fake_eval_dir(arm_b / "eval_all" / stem, fr3_p=10.0, dev3_p=10.0 * (1 + (db + 0.1) / 100), mpjpe=34.0, fz_rmse=205.0)
@@ -499,6 +523,7 @@ def test_paired_commands_eval_jobs_and_trajectory_adaptation_report(tmp_path):
     assert ep["adaptation_effect"] == pytest.approx(-0.7, abs=1e-9)
     assert ho["scorecard"]["A_after"]["within_1pp"] is False
     assert ho["scorecard"]["B_after"]["within_1pp"] is True
+    assert ho["trajectory"][1]["arm_a"]["failed_clips"] == ["clip_0"]
     assert rep_f06["splits"]["all_clips"]["endpoints"]["mech_pct"]["B_after"] is not None
 
     # Cross-runner scorecard (+/-1 pp hits, MAE, separation) across F06 & F11.

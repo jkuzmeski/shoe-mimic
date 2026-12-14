@@ -858,7 +858,8 @@ def extract_checkpoint_metrics(
     dev3_uu = (by_shoe.get("Dev3") or {}).get("umberger2010_uchida2016", {})
 
     per_clip_ev = ev.get("per_clip") or {}
-    failed_clips = list(ev.get("failed_clips") or [])
+    failed_raw = ev.get("failed") if "failed" in ev else ev.get("failed_clips")
+    failed_clips = list(failed_raw or [])
     n_failed = int(ev.get("n_failed", len(failed_clips)))
     n_clips = len(per_clip_ev) if per_clip_ev else len(metab.get("per_clip") or {})
     power_delta = uu.get("pct_gross_power_dev3_vs_fr3")
