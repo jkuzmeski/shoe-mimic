@@ -14,6 +14,13 @@ class SuperMimicRunnerCfg(RslRlBaseRunnerCfg):
     obs_groups: dict[str, tuple[str, ...]] = field(default_factory=lambda: {"policy": ("policy",), "goal": ("goal",)})
     """Observation groups: ``policy`` is the decoder's proprioception history, ``goal`` the encoder's input."""
     command_name: str = "motion"
+    human_mode: Literal["off", "control", "head", "joint"] = "off"
+    human_target: tuple[float, float, float] | None = None
+    human_audit: bool = False
+    human_alpha: float = 0.01
+    human_wm_weight: float = 0.1
+    human_raw_weight: float = 0.25
+    human_phase_bins: int = 8
     max_iterations: int = 320_000
     save_interval: int = 2000
     log_interval: int = 50

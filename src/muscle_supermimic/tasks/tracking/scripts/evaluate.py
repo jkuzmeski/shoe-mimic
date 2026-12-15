@@ -49,6 +49,7 @@ import yaml
 from tensordict import TensorDict
 
 from muscle_supermimic.assets.robots.mshuman700 import SUBJECT_SCALE_ENV, SubjectScale
+from muscle_supermimic.tasks.tracking.mdp.metabolics import BASAL_COEFF_W_KG
 from muscle_supermimic.tasks.tracking.mdp.motion import load_force_targets, motion_files
 from muscle_supermimic.utils.rotations import mat_to_quat
 
@@ -179,7 +180,8 @@ def _apply_env_yaml_rewards(cfg, env_yaml: str | Path | None) -> None:
 
 def build(task: str, motion_path: str, device: str, copies: int = 1, decimation: int | None = None,
           stride: int | None = None, *, shoe_mount: dict | None = None,
-          subject_scale: dict | str | Path | None = None, env_yaml: str | Path | None = None):
+          subject_scale: dict | str | Path | None = None, env_yaml: str | Path | None = None,
+          disable_compile: bool = False):
     _apply_subject_scale_env(subject_scale)
     import mjlab.tasks  # noqa: F401  (registers the tasks, ours included via the entry point)
     from mjlab.envs import ManagerBasedRlEnv
@@ -194,6 +196,8 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
         cfg.rewards.pop("mimic_grf", None)
     if cmd.shoes is None or not (has_grf_z and has_grf_xy):
         cfg.rewards.pop("mimic_grf_xy", None)
+    if disable_compile:
+        cmd.compile = False
     cmd.motion_file = motion_path
     cmd.sampling_mode = "start"
     if shoe_mount is not None:
@@ -225,7 +229,10 @@ def build(task: str, motion_path: str, device: str, copies: int = 1, decimation:
     cfg.episode_length_s = 1e9
     cfg.auto_reset = False
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=device))
-    runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device=device)
+    agent = load_rl_cfg(task)
+    if disable_compile:
+        agent.compile = False
+    runner = load_runner_cls(task)(env, asdict(agent), device=device)
     _attach_grf_targets(runner.cmd, motion_path)
     return env, runner
 
@@ -1702,7 +1709,7 @@ class _GraphedEvalStepper:
 @torch.no_grad()
 def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, seed: int = 0,
              *, use_graph: bool = True, record_biomechanics: bool = False,
-             record_ankle_control: bool = False) -> dict:
+             record_ankle_control: bool = False, record_energy_features: bool = False) -> dict:
     if record_biomechanics and not record:
         raise ValueError("record_biomechanics=True requires a record output path")
     if record_ankle_control and not record:
@@ -1715,6 +1722,47 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
     q_adr = torch.cat((cmd._free_q, cmd.robot.indexing.joint_q_adr.long()))
     bio_acc = _BiomechanicsStepAccumulator(u, cmd) if record_biomechanics else None
     ankle_acc = _AnkleControlStepAccumulator(u, runner, bio_acc=bio_acc) if record_ankle_control else None
+
+    # At the recorded state, the previous excitation produced the current activation.
+    record_energy = record and (record_energy_features or getattr(runner.cfg, "human_target", None) is not None)
+    use_tendon_energy = bool(
+        record_energy and cmd.compliant_tendons is not None and getattr(runner, "impedance", None) is not None
+    )
+    energy_prev_L: torch.Tensor | None = None
+    energy_prev_act: torch.Tensor | None = None
+    energy_lm: torch.Tensor | None = None
+    energy_dt = float(u.step_dt)
+
+    def energy_sample(previous_action):
+        nonlocal energy_prev_L, energy_prev_act, energy_lm
+        state = cmd.read_state()
+        if use_tendon_energy:
+            L_curr, _ = runner.heads.geo.length_velocity(state[4], state[5])
+            act_curr = state[6]
+            if energy_lm is None:
+                energy_lm = runner.heads.metabolics.init_fiber_length(L_curr)
+                power, features = runner._power(state, act_curr, previous_action, True)
+            else:
+                net, features, energy_lm = runner.heads.metabolics.net_power_from_tendon_step(
+                    energy_prev_L,
+                    L_curr,
+                    energy_prev_act,
+                    act_curr,
+                    previous_action,
+                    energy_lm,
+                    dt=energy_dt,
+                    energy_groups=runner.impedance.energy_groups,
+                )
+                power = net + BASAL_COEFF_W_KG
+            energy_prev_L = L_curr.clone()
+            energy_prev_act = act_curr.clone()
+        else:
+            power, features = runner._power(state, state[6], previous_action, True)
+        residual = torch.zeros_like(power)
+        if runner.energy_head is not None:
+            residual = runner.energy_head(features, runner.deployed.human_code.tanh())
+        values = torch.stack((power, residual), -1)
+        return torch.cat((values, features), -1) if record_energy_features else values
 
     if _can_graph_eval(u, runner, action_noise, use_graph):
         pi = runner.deployed
@@ -1731,6 +1779,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
                 "alive": torch.empty((max_steps, C), dtype=torch.bool, device=u.device),
                 "act": torch.empty((max_steps, C, n_act), dtype=u.sim.data.act.dtype, device=u.device),
             }
+            if record_energy:
+                bufs["human_energy"] = torch.empty((max_steps, C, 42 if record_energy_features else 2), device=u.device)
             if cmd.shoe_contact is not None:
                 bufs["sim_grf_z_n"] = torch.empty((max_steps, C, 2), dtype=cmd.shoe_contact.touch.dtype, device=u.device)
             if cmd.compliant_tendons is not None:
@@ -1754,6 +1804,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
                 bufs["f"][t].copy_(cmd.f)
                 bufs["alive"][t].copy_(~stepper.done_eval)
                 bufs["act"][t].copy_(u.sim.data.act[:, cmd._act_adr])
+                if record_energy:
+                    bufs["human_energy"][t].copy_(energy_sample(stepper.a_last))
                 if "sim_grf_z_n" in bufs:
                     bufs["sim_grf_z_n"][t].copy_(cmd.shoe_contact.touch[:, ::2])
                 if "sim_v_fiber" in bufs:
@@ -1819,6 +1871,9 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
     done_eval = torch.zeros(C, dtype=torch.bool, device=u.device)
     failed = torch.zeros_like(done_eval)
     traj = {"qpos": [], "f": [], "alive": [], "act": []}
+    if record_energy:
+        traj["human_energy"] = []
+        previous_action = torch.zeros_like(u.action_manager.action)
     if record and cmd.shoe_contact is not None:
         traj["sim_grf_z_n"] = []  # right, left; frames match the recorded poses
     if record and cmd.compliant_tendons is not None:
@@ -1890,6 +1945,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
                 # clone: cmd.f is updated in place and .cpu() aliases it on a CPU device
                 traj["qpos"].append(qpos.cpu()), traj["f"].append(cmd.f.clone().cpu()), traj["alive"].append(alive.cpu())
                 traj["act"].append(u.sim.data.act[:, cmd._act_adr].cpu())  # muscle activations, in the robot's actuator order
+                if record_energy:
+                    traj["human_energy"].append(energy_sample(previous_action).cpu())
                 if "sim_grf_z_n" in traj:
                     traj["sim_grf_z_n"].append(cmd.shoe_contact.touch[:, ::2].cpu().clone())
                 if "sim_v_fiber" in traj:
@@ -1923,6 +1980,8 @@ def evaluate(env, runner, record: str | None = None, action_noise: float = 0.0, 
                 ank_own.begin_step()
             if hook_substeps:
                 sub_idx[0] = 0
+            if record_energy:
+                previous_action.copy_(a)
             obs, rew, dones, _ = env.step(a)
             if bio_acc is not None:
                 bio_acc.finalize_step()

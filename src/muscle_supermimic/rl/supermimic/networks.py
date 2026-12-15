@@ -126,6 +126,15 @@ def _ogden_term(stretch: torch.Tensor, J: torch.Tensor, mu: torch.Tensor, alpha:
     return torch.where(small, log_term, pow_term)
 
 
+def _add_human_inputs(net: nn.Sequential):
+    # Separate stream so enabling conditioning leaves the base networks' initialization intact.
+    first = net[0]
+    generator = torch.Generator(device=first.weight.device).manual_seed(45)
+    extra = first.weight.new_empty(first.out_features, 7).normal_(std=0.001, generator=generator)
+    first.weight = nn.Parameter(torch.cat((first.weight, extra), dim=1))
+    first.in_features += 7
+
+
 class WorldModel(nn.Module):
     """Deterministic body dynamics S_{t+1} = f(S_t, act_t, act_{t+1}) predicting frame-local state increments,
     with an auxiliary head for the foot touch of S_{t+1}. The activations before and after the step are inputs;
@@ -140,7 +149,7 @@ class WorldModel(nn.Module):
                  dt: float = 0.01, substeps: int = 5, *, shoe_contact: bool = False,
                  contact_head: bool = False, contact_hidden=(256, 256), foot_kin: tuple | None = None,
                  shoe_prior: tuple | None = None, contact_residual: bool = False, contact_dyn=None,
-                 mtp_idx: tuple[int, ...] = ()):  # fmt: skip
+                 mtp_idx: tuple[int, ...] = (), human: bool = False):  # fmt: skip
         super().__init__()
         assert not (shoe_contact and contact_head), "Choose either differentiable shoe_contact or learned contact_head"
         self.nq, self.num_touch = nq, num_touch
@@ -163,6 +172,8 @@ class WorldModel(nn.Module):
             first.in_features += extra_in
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
+        if human:
+            _add_human_inputs(self.net)
         self.in_norm = RunningNorm(self.in_dim)
         self.out_norm = RunningNorm(self.out_dim, eps=1e-4)  # of the network's targets
         # of the plain frame-local increments, the loss normalization (equal to out_norm unless structured)
@@ -465,7 +476,7 @@ class WorldModel(nn.Module):
         return (p + mv3(H, dp), mm3(R, so3_exp(dth)), v1, w1, q + dq, qd1)
 
     def step(self, S, act, act1, wrench=None, *, residual=False, return_contact=False, fk=None,
-             shoe_id: torch.Tensor | None = None):
+             shoe_id: torch.Tensor | None = None, context=None):
         """-> (body state of S_{t+1}, its normalized touch prediction[, contact prediction])."""
         x = self.in_norm(self.inputs(S, act, act1))
         contact_out = imp_drift = None
@@ -486,6 +497,8 @@ class WorldModel(nn.Module):
                 x = torch.cat((x, contact_out), dim=-1)
                 if self.has_contact_drift:
                     imp_drift = self.contact(contact_out)[..., :12]
+        if context is not None:
+            x = torch.cat((x, context.detach().expand(x.shape[0], -1)), -1)
         y = run_mlp(self.net, x)
         d = y[..., : self.out_dim] * self.out_norm.std()
         if not residual:
@@ -512,7 +525,7 @@ class Policy(nn.Module):
 
     def __init__(self, obs_dim: int, goal_dim: int, num_actions: int, enc_hidden=(2048, 1024, 512, 256),
                  dec_hidden=(2048, 1024, 512, 256), z_dim: int = 32, init_excitation: float = 0.1,
-                 raw_output: bool = False):
+                 raw_output: bool = False, human_target=None):
         super().__init__()
         self.raw_output = raw_output
         self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
@@ -523,10 +536,25 @@ class Policy(nn.Module):
         self.obs_norm = RunningNorm(obs_dim)
         self.goal_norm = RunningNorm(goal_dim)
 
+        self.human_code = None
+        if human_target is not None:
+            _add_human_inputs(self.dec)
+            self.human_code = nn.Parameter(torch.zeros(4))
+            self.register_buffer("human_target", torch.tensor(human_target, dtype=torch.float32))
+            self.register_buffer("human_input", (self.human_target - torch.tensor([15., 15., 0.])) / 5)
+
+    def context(self):
+        if self.human_code is None:
+            return None
+        return torch.cat((self.human_input, self.human_code.tanh()))
+
     def logits(self, obs: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
         """obs: (B, obs_dim) the decoder observation; goal: (B, goal_dim) the encoder's reference-only goal."""
         z = torch.tanh(run_mlp(self.enc, self.goal_norm(goal)))
-        return run_mlp(self.dec, torch.cat((z, self.obs_norm(obs)), -1))
+        inputs = (z, self.obs_norm(obs))
+        if self.human_code is not None:
+            inputs += (self.context().expand(obs.shape[0], -1),)
+        return run_mlp(self.dec, torch.cat(inputs, -1))
 
     def forward(self, obs: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
         raw = self.logits(obs, goal)
@@ -534,10 +562,16 @@ class Policy(nn.Module):
 
 
 class Critic(nn.Module):
-    def __init__(self, in_dim: int, hidden=(256, 128)):
+    def __init__(self, in_dim: int, hidden=(256, 128), human=False):
         super().__init__()
         self.net = mlp(in_dim, list(hidden), 1)
         self.norm = RunningNorm(in_dim)
 
-    def forward(self, x):
-        return run_mlp(self.net, self.norm(x)).squeeze(-1)
+        if human:
+            _add_human_inputs(self.net)
+
+    def forward(self, x, context=None):
+        normalized = self.norm(x)
+        if context is not None:
+            normalized = torch.cat((normalized, context.detach().expand(x.shape[0], -1)), -1)
+        return run_mlp(self.net, normalized).squeeze(-1)

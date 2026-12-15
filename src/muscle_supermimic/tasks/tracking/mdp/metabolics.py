@@ -999,9 +999,14 @@ class TorchMetabolicCost:
     """Differentiable Torch Umberger (2010) + Uchida (2016) metabolic power for BPTT and RL rewards.
 
     Shares the exact Rajagopal (2016) muscle-mass, slow-twitch, and elastic-tendon parameterization
-    with the offline evaluator. Smoothly differentiates through muscle excitations ``u``, activations
-    ``a``, and MTU kinematics ``(L, Ld)``.
+    with the offline evaluator (``include_negative_mechanical_work=True``). Smoothly differentiates
+    through muscle excitations ``u``, activations ``a``, MTU kinematics ``(L, Ld)``, and compliant
+    tendon fiber lengths ``lm``.
     """
+
+    _COMPLIANT_FVMAX: float = 1.4
+    _COMPLIANT_FIBER_DAMPING: float = 0.05
+    _EXPM1_4: float = 53.598150033144236
 
     def __init__(
         self,
@@ -1028,7 +1033,7 @@ class TorchMetabolicCost:
         self.vmax_st = self.vmax_ft / 2.5
         self.alpha_s_st = 100.0 / self.vmax_st
         self.alpha_s_ft = 153.0 / self.vmax_ft
-        self.alpha_l = 0.3 * self.alpha_s_st
+        self.alpha_l = 4.0 * self.alpha_s_st
         self.tau_act = t(params.tau_act)
         self.tau_deact = t(params.tau_deact)
         self.lr0 = t(params.lr0)
@@ -1045,6 +1050,7 @@ class TorchMetabolicCost:
         self.min_heat_rate_w_kg = float(min_heat_rate_w_kg)
         self.base_tendon_strain_at_fmax = float(tendon_strain_at_fmax)
         self.tendon_beta = float(tendon_toe_beta)
+        self.tendon_ln_inv_beta = float(np.log1p(1.0 / self.tendon_beta))
         self._device = self.mass.device
         self.plantarflexor_muscle_names = tuple(
             n for n in self.muscle_names if strip_side(n) in set(PLANTARFLEXOR_BASES)
@@ -1065,11 +1071,13 @@ class TorchMetabolicCost:
             None if plantarflexor_strain_at_fmax is None else float(plantarflexor_strain_at_fmax)
         )
         self.tendon_eps0_vec = torch.as_tensor(eps0_np, dtype=torch.float32, device=self._device)
-        ln_inv_beta = float(np.log1p(1.0 / self.tendon_beta))
+        self.tendon_inv_eps0_ln = self.tendon_ln_inv_beta / self.tendon_eps0_vec
         if self.plantarflexor_strain_at_fmax is None:
-            self.tendon_coeff: float | torch.Tensor = float(self.base_tendon_strain_at_fmax / ln_inv_beta)
+            self.tendon_coeff: float | torch.Tensor = float(self.base_tendon_strain_at_fmax / self.tendon_ln_inv_beta)
         else:
-            self.tendon_coeff = torch.as_tensor(eps0_np / ln_inv_beta, dtype=torch.float32, device=self._device)
+            self.tendon_coeff = torch.as_tensor(
+                eps0_np / self.tendon_ln_inv_beta, dtype=torch.float32, device=self._device
+            )
         return {
             "base_eps0": self.base_tendon_strain_at_fmax,
             "plantarflexor_eps0": self.plantarflexor_strain_at_fmax,
@@ -1077,52 +1085,162 @@ class TorchMetabolicCost:
             "plantarflexor_muscles": list(self.plantarflexor_muscle_names),
         }
 
-    def net_power_w_kg(
+    @staticmethod
+    def _fl_curve(ln: torch.Tensor, lmin: float | torch.Tensor = 0.5, lmax: float | torch.Tensor = 1.6) -> torch.Tensor:
+        a = 0.5 * (lmin + 1.0)
+        b = 0.5 * (1.0 + lmax)
+        c = lmax + 0.5 * (lmax - 1.0)
+        x1 = (ln - lmin) / (a - lmin)
+        x2 = torch.where(ln <= 1.0, (1.0 - ln) / (1.0 - a), (ln - 1.0) / (b - 1.0))
+        x3 = (c - ln) / (c - b)
+        return torch.where(
+            ln <= lmin,
+            torch.zeros_like(ln),
+            torch.where(
+                ln <= a,
+                (0.5 * x1 * x1).clamp(0.0, 1.0),
+                torch.where(
+                    ln <= b,
+                    (1.0 - 0.5 * x2 * x2).clamp(0.0, 1.0),
+                    torch.where(ln <= c, (0.5 * x3 * x3).clamp(0.0, 1.0), torch.zeros_like(ln)),
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _dfl_dlm_pos(ln: torch.Tensor) -> torch.Tensor:
+        """Ascending-limb slope d(fl)/d(lm) >= 0 for lmin=0.5, lmax=1.6."""
+        return torch.where(
+            ln <= 0.5,
+            torch.zeros_like(ln),
+            torch.where(
+                ln <= 0.75,
+                (ln - 0.5) / 0.0625,
+                torch.where(ln <= 1.0, (1.0 - ln) / 0.0625, torch.zeros_like(ln)),
+            ),
+        )
+
+    @classmethod
+    def _fp_curve(cls, ln: torch.Tensor) -> torch.Tensor:
+        mid = (torch.exp((4.0 / 0.6) * (ln - 1.0).clamp(0.0, 0.6)) - 1.0) / cls._EXPM1_4
+        hi = 1.0 + 6.791038 * (ln - 1.6)
+        return torch.where(ln <= 1.0, torch.zeros_like(ln), torch.where(ln <= 1.6, mid, hi))
+
+    @staticmethod
+    def _fv_curve(vn: torch.Tensor, fvmax: float | torch.Tensor) -> torch.Tensor:
+        y = fvmax - 1.0 if isinstance(fvmax, float) else (fvmax - 1.0).clamp(min=1e-6)
+        return torch.where(
+            vn <= -1.0,
+            torch.zeros_like(vn),
+            torch.where(
+                vn <= 0.0,
+                (vn + 1.0) ** 2,
+                torch.where(vn <= y, fvmax - ((y - vn) ** 2) / y, torch.full_like(vn, fvmax) if isinstance(fvmax, float) else fvmax),
+            ),
+        )
+
+    def _pennation_cos(self, lm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        sin_a = (self.sin_alpha0 / lm.clamp(min=0.4)).clamp(max=0.90)
+        cos_a = torch.sqrt((1.0 - sin_a * sin_a).clamp(min=0.01))
+        return sin_a, cos_a
+
+    def init_fiber_length(self, L: torch.Tensor) -> torch.Tensor:
+        """Initialize normalized fiber length ``lm`` from MTU length ``L`` (matches CompliantTendonPhysics reset)."""
+        dx = (L - self.l_t_slack).clamp(min=0.0) / self.l_opt.clamp(min=1e-4)
+        return torch.sqrt(dx * dx + self.sin_alpha0 * self.sin_alpha0 + 1e-12).clamp(0.5, 1.3)
+
+    def step_compliant_tendon(
         self,
-        L: torch.Tensor,
-        Ld: torch.Tensor,
-        f_act_cap: torch.Tensor,
-        act: torch.Tensor,
-        exc: torch.Tensor | None = None,
+        L_prev: torch.Tensor,
+        L_curr: torch.Tensor,
+        a_prev: torch.Tensor,
+        a_curr: torch.Tensor,
+        lm_prev: torch.Tensor,
         *,
-        compliant_tendons: bool = True,
-        use_uchida_recruitment: bool = True,
-    ) -> torch.Tensor:
-        """Instantaneous net lower-limb metabolic power [W/kg] of shape ``(...,)``.
+        dt: float = 0.01,
+        n_sub: int = 2,
+        n_newton: int = 3,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Differentiable implicit-midpoint compliant-tendon step matching ``CompliantTendonPhysics``.
 
-        ``f_act_cap`` is the positive active force capacity ``F0 * FL * FV`` from ``MuscleGeometry.hill_gains``.
+        Pure elementwise tensor ops (CUDA-graph & ``torch.compile`` safe). Returns
+        ``(lm_new, v_fiber, f_ce, fl)`` all of shape ``(..., M)`` in ``float32``.
         """
-        a = act.clamp(0.0, 1.0)
-        u = a if exc is None else exc.clamp(0.0, 1.0)
-        f_act = f_act_cap * a
-        f_norm = (f_act / self.f_max.clamp(min=1e-6)).clamp(min=0.0)
+        dt_sub = float(dt) / n_sub
+        inv_n = 1.0 / n_sub
+        fvmax = self._COMPLIANT_FVMAX
+        y_fv = fvmax - 1.0
+        b_damp = self._COMPLIANT_FIBER_DAMPING
+        lts = self.l_t_slack.clamp(min=1e-4)
+        lopt = self.l_opt.clamp(min=1e-6)
+        inv_eps0_ln = self.tendon_inv_eps0_ln
+        half_dt_vmax = 0.5 * dt_sub * self.vmax_ft
+        full_dt_vmax = dt_sub * self.vmax_ft
 
-        if compliant_tendons:
-            # Analytical Millard (2013) activation rate -> series-elastic tendon velocity dl_T/dt,
-            # smoothly bounded to physical Hill speeds so transient u != a never drives unphysical
-            # tendon-velocity spikes, with true physiological fiber length & compliant FL/FV force.
-            scale = 0.5 + 1.5 * a
-            dctrl = u - a
-            tau = torch.where(dctrl >= 0.0, self.tau_act * scale, self.tau_deact / scale)
-            adot = dctrl / tau.clamp(min=1e-6)
-            f_t_norm = f_norm * self.cos_alpha0
-            f_t_norm_dot = (f_act_cap * self.cos_alpha0 / self.f_max.clamp(min=1e-6)) * adot
-            v_tendon_raw = self.l_t_slack * self.tendon_coeff * f_t_norm_dot / (self.tendon_beta + f_t_norm)
-            v_tendon = self.v_max_mps * torch.tanh(v_tendon_raw / self.v_max_mps)
-            dl_tendon = self.l_t_slack * self.tendon_coeff * torch.log1p(f_t_norm / self.tendon_beta)
-            dx = (L - self.l_t_slack - dl_tendon).clamp(min=0.0) / self.l_opt.clamp(min=1e-6)
-            l_norm = torch.sqrt(dx * dx + self.sin_alpha0 * self.sin_alpha0 + 1e-12).clamp(0.3, 1.8)
-            sin_a = (self.sin_alpha0 / l_norm.clamp(min=0.4)).clamp(max=0.90)
-            cos_a = torch.sqrt((1.0 - sin_a * sin_a).clamp(min=0.01))
-            v_fiber = ((Ld - v_tendon) / cos_a).clamp(-self.v_max_mps, self.v_max_mps)
-            lmin_fl, lmax_fl = 0.5, 1.6
-        else:
-            l_norm = self.range0 + (L - self.lr0) / self.l0_mj.clamp(min=1e-12)
-            v_fiber = Ld
-            lmin_fl, lmax_fl = self.lmin, self.lmax
+        a0 = a_prev.to(L_curr.dtype).clamp(0.0, 1.0)
+        a1 = a_curr.to(L_curr.dtype).clamp(0.0, 1.0)
+        lm = lm_prev.to(L_curr.dtype).clamp(0.4, 1.6)
+        vf_acc = torch.zeros_like(lm)
+        ft_acc = torch.zeros_like(lm)
 
+        for k in range(n_sub):
+            frac = (k + 0.5) * inv_n
+            Lk = L_prev + frac * (L_curr - L_prev)
+            ak = a0 + frac * (a1 - a0)
+            vn = torch.zeros_like(lm)
+            for _ in range(n_newton):
+                lm_m = (lm + half_dt_vmax * vn).clamp(0.4, 1.6)
+                _, cos_a = self._pennation_cos(lm_m)
+                eps = (Lk - lm_m * lopt * cos_a - self.l_t_slack) / lts
+                arg = (eps.clamp(min=0.0) * inv_eps0_ln).clamp(max=3.5)
+                ft_n = torch.where(eps > 0.0, (self.tendon_beta * torch.expm1(arg)).clamp(max=2.5), torch.zeros_like(eps))
+                dft_dlm = torch.where(
+                    eps > 0.0,
+                    -(self.tendon_beta + ft_n) * inv_eps0_ln * (lopt / (lts * cos_a)),
+                    torch.zeros_like(eps),
+                )
+                fl_m = self._fl_curve(lm_m)
+                fp_m = self._fp_curve(lm_m)
+                fv_m = self._fv_curve(vn, fvmax)
+                dfv = torch.where(
+                    vn <= -1.0,
+                    torch.zeros_like(vn),
+                    torch.where(
+                        vn <= 0.0,
+                        2.0 * (vn + 1.0),
+                        torch.where(vn <= y_fv, 2.0 * (y_fv - vn) / y_fv, torch.zeros_like(vn)),
+                    ),
+                )
+                g = (ak * fl_m * fv_m + fp_m + b_damp * vn) * cos_a - ft_n
+                dg = ((ak * fl_m * dfv + b_damp) * cos_a - dft_dlm * half_dt_vmax).clamp(min=0.05)
+                vn = (vn - g / dg).clamp(-1.0, 1.0)
+
+            lm_m = (lm + half_dt_vmax * vn).clamp(0.4, 1.6)
+            _, cos_a = self._pennation_cos(lm_m)
+            eps = (Lk - lm_m * lopt * cos_a - self.l_t_slack) / lts
+            arg = (eps.clamp(min=0.0) * inv_eps0_ln).clamp(max=3.5)
+            ft_n = torch.where(eps > 0.0, (self.tendon_beta * torch.expm1(arg)).clamp(max=2.5), torch.zeros_like(eps))
+            lm = (lm + full_dt_vmax * vn).clamp(0.4, 1.6)
+            vf_acc = vf_acc + (vn * self.v_max_mps) * inv_n
+            ft_acc = ft_acc + (self.f_max * ft_n) * inv_n
+
+        _, cos_a = self._pennation_cos(lm)
+        f_ce = (ft_acc / cos_a - self.f_max * self._fp_curve(lm)).clamp(min=0.0)
+        return lm, vf_acc, f_ce, self._fl_curve(lm)
+
+    def _power_from_fiber_state(
+        self,
+        a: torch.Tensor,
+        u: torch.Tensor,
+        l_norm: torch.Tensor,
+        v_fiber: torch.Tensor,
+        f_act_work: torch.Tensor,
+        fl: torch.Tensor,
+        *,
+        use_uchida_recruitment: bool = True,
+        energy_groups: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         v_norm = v_fiber / self.l_opt.clamp(min=1e-6)
-
         if use_uchida_recruitment:
             u_st = torch.sin(0.5 * torch.pi * u)
             u_ft = 1.0 - torch.cos(0.5 * torch.pi * u)
@@ -1137,32 +1255,9 @@ class TorchMetabolicCost:
         a_am = (a_eff + 1e-6).pow(0.6) - (1e-6**0.6)
         a_s = torch.where(v_norm <= 0.0, a_eff * a_eff, a_eff)
 
-        # Activation + maintenance heat [W/kg muscle] with Umberger length scaling for l_norm > 1.
-        b = 0.5 * (1.0 + lmax_fl)
-        c = lmax_fl + 0.5 * (lmax_fl - 1.0)
-        a_fl = 0.5 * (lmin_fl + 1.0)
-        x1 = (l_norm - lmin_fl) / (a_fl - lmin_fl)
-        x2_lo = (1.0 - l_norm) / (1.0 - a_fl)
-        x2_hi = (l_norm - 1.0) / (b - 1.0)
-        x2 = torch.where(l_norm <= 1.0, x2_lo, x2_hi)
-        x3 = (c - l_norm) / (c - b)
-        fl = torch.where(
-            l_norm <= lmin_fl,
-            torch.zeros_like(l_norm),
-            torch.where(
-                l_norm <= a_fl,
-                (0.5 * x1 * x1).clamp(0.0, 1.0),
-                torch.where(
-                    l_norm <= b,
-                    (1.0 - 0.5 * x2 * x2).clamp(0.0, 1.0),
-                    torch.where(l_norm <= c, (0.5 * x3 * x3).clamp(0.0, 1.0), torch.zeros_like(l_norm)),
-                ),
-            ),
-        )
         len_scale_am = torch.where(l_norm <= 1.0, torch.ones_like(l_norm), 0.4 + 0.6 * fl)
         h_am = (128.0 * f_ft + 25.0) * a_am * self.aerobic_factor * len_scale_am
 
-        # Shortening / lengthening heat [W/kg muscle].
         v_clamped = torch.clamp(v_norm, -self.vmax_ft, self.vmax_ft)
         short_st = (-self.alpha_s_st * v_clamped).clamp(max=100.0) * f_st
         short_ft = (-self.alpha_s_ft * v_clamped) * f_ft
@@ -1172,24 +1267,200 @@ class TorchMetabolicCost:
         h_sl = torch.where(l_norm <= 1.0, h_sl, h_sl * fl)
 
         h_total = (h_am + h_sl).clamp(min=self.min_heat_rate_w_kg)
-        if compliant_tendons:
-            # Evaluate true compliant Hill active force F_CE = F_max * a * FL(l_norm) * FV(v_fiber / v_max)
-            # instead of rigid [0.75, 1.05] f_act_cap so concentric work stays faithful to CompliantTendonPhysics.
-            vn_hill = (v_fiber / self.v_max_mps).clamp(-1.0, 2.0)
-            y_fv = (self.fvmax - 1.0).clamp(min=1e-6)
-            fv_ce = torch.where(
-                vn_hill <= -1.0,
-                torch.zeros_like(vn_hill),
-                torch.where(
-                    vn_hill <= 0.0,
-                    (vn_hill + 1.0) ** 2,
-                    torch.where(vn_hill <= y_fv, self.fvmax - ((y_fv - vn_hill) ** 2) / y_fv, self.fvmax),
-                ),
-            )
-            f_act_work = self.f_max * a * fl * fv_ce
-        else:
-            f_act_work = f_act
-        work_w = (-f_act_work * v_fiber).clamp(min=0.0)
+        signed_work = -f_act_work * v_fiber
         floor_w = self.mass * self.min_heat_rate_w_kg
-        muscle_w = torch.maximum(self.mass * h_total + work_w, floor_w)
-        return muscle_w.sum(dim=-1) / self.body_mass_kg
+        muscle_w = torch.maximum(self.mass * h_total + signed_work, floor_w)
+        net = muscle_w.sum(dim=-1) / self.body_mass_kg
+        if energy_groups is None:
+            return net
+        features = torch.cat((
+            ((a * self.mass) @ energy_groups) / (self.mass @ energy_groups).clamp_min(1e-8),
+            (f_act_work @ energy_groups) / (self.f_max @ energy_groups).clamp_min(1e-8),
+            (signed_work.relu() @ energy_groups) / self.body_mass_kg,
+            ((-signed_work).relu() @ energy_groups) / self.body_mass_kg,
+            (muscle_w @ energy_groups) / self.body_mass_kg,
+        ), dim=-1)
+        return net, features
+
+    def net_power_from_tendon_step(
+        self,
+        L_prev: torch.Tensor,
+        L_curr: torch.Tensor,
+        a_prev: torch.Tensor,
+        a_curr: torch.Tensor,
+        exc: torch.Tensor,
+        lm_prev: torch.Tensor,
+        *,
+        dt: float = 0.01,
+        use_uchida_recruitment: bool = True,
+        energy_groups: torch.Tensor | None = None,
+        n_sub: int = 2,
+        n_newton: int = 3,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-step stateful compliant-tendon net power [W/kg] and updated fiber length ``lm_new``.
+
+        Returns ``(net, lm_new)`` when ``energy_groups is None``, else ``(net, features, lm_new)``.
+        """
+        lm_new, v_fiber, f_ce, fl = self.step_compliant_tendon(
+            L_prev, L_curr, a_prev, a_curr, lm_prev, dt=dt, n_sub=n_sub, n_newton=n_newton
+        )
+        out = self._power_from_fiber_state(
+            a_curr.to(L_curr.dtype).clamp(0.0, 1.0),
+            exc.to(L_curr.dtype).clamp(0.0, 1.0),
+            lm_new,
+            v_fiber,
+            f_ce,
+            fl,
+            use_uchida_recruitment=use_uchida_recruitment,
+            energy_groups=energy_groups,
+        )
+        if energy_groups is None:
+            return out, lm_new
+        net, features = out
+        return net, features, lm_new
+
+    def rollout_compliant_tendon_power(
+        self,
+        L_seq: torch.Tensor,
+        a_seq: torch.Tensor,
+        exc_seq: torch.Tensor,
+        lm_0: torch.Tensor,
+        *,
+        dt: float = 0.01,
+        time_dim: int = 0,
+        use_uchida_recruitment: bool = True,
+        energy_groups: torch.Tensor | None = None,
+        n_sub: int = 2,
+        n_newton: int = 3,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Roll ``lm`` across ``H`` consecutive steps of ``L_seq``/``a_seq`` (length ``H + 1`` along ``time_dim``).
+
+        ``exc_seq`` has length ``H`` along ``time_dim``; ``lm_0`` has shape matching a single slice
+        of ``L_seq`` along ``time_dim``. Returns ``(net, lm_last)`` or ``(net, features, lm_last)``
+        with ``net`` (and ``features``) having length ``H`` along ``time_dim``.
+        """
+        H = exc_seq.shape[time_dim]
+        L_steps = L_seq.unbind(time_dim)
+        a_steps = a_seq.unbind(time_dim)
+        lm = lm_0
+        lms, vfs, fces, fls = [], [], [], []
+        for t in range(H):
+            lm, vf, fce, fl = self.step_compliant_tendon(
+                L_steps[t], L_steps[t + 1], a_steps[t], a_steps[t + 1], lm, dt=dt, n_sub=n_sub, n_newton=n_newton
+            )
+            lms.append(lm)
+            vfs.append(vf)
+            fces.append(fce)
+            fls.append(fl)
+        a_curr = torch.stack(a_steps[1:], dim=time_dim).to(L_seq.dtype).clamp(0.0, 1.0)
+        u_curr = exc_seq.to(L_seq.dtype).clamp(0.0, 1.0)
+        out = self._power_from_fiber_state(
+            a_curr,
+            u_curr,
+            torch.stack(lms, dim=time_dim),
+            torch.stack(vfs, dim=time_dim),
+            torch.stack(fces, dim=time_dim),
+            torch.stack(fls, dim=time_dim),
+            use_uchida_recruitment=use_uchida_recruitment,
+            energy_groups=energy_groups,
+        )
+        if energy_groups is None:
+            return out, lm
+        net, features = out
+        return net, features, lm
+
+    def net_power_w_kg(
+        self,
+        L: torch.Tensor,
+        Ld: torch.Tensor,
+        f_act_cap: torch.Tensor,
+        act: torch.Tensor,
+        exc: torch.Tensor | None = None,
+        *,
+        compliant_tendons: bool = True,
+        use_uchida_recruitment: bool = True,
+        energy_groups: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Instantaneous net lower-limb metabolic power [W/kg] of shape ``(...,)``.
+
+        Stateless fallback for callers without previous fiber length ``lm_prev``. Prefer
+        ``net_power_from_tendon_step`` / ``rollout_compliant_tendon_power`` when propagating
+        sequential compliant-tendon state.
+        """
+        a = act.clamp(0.0, 1.0)
+        u = a if exc is None else exc.clamp(0.0, 1.0)
+
+        if compliant_tendons:
+            # Stateless compliant-tendon equilibrium (4 fixed-point iterations):
+            # reconstruct step-midpoint (a_mid, L_mid, adot) from (a, u, L, Ld), solve coupled
+            # elastic-tendon + Hill FV + passive + 0.05*vn damping equilibrium with v_f = (Ld - v_t) * cos(alpha).
+            dt = 0.01
+            a_mid = a
+            for _ in range(2):
+                sc = 0.5 + 1.5 * a_mid
+                tau = torch.where(u >= a, self.tau_act * sc, self.tau_deact / sc).clamp(min=1e-4)
+                a_prev = (u - (u - a) * torch.exp((dt / tau).clamp(max=2.0))).clamp(0.0, 1.0)
+                a_mid = 0.5 * (a_prev + a)
+            adot = (a - a_prev) / dt
+            L_mid = L - 0.5 * dt * Ld
+            lopt = self.l_opt.clamp(min=1e-6)
+            dx = (L_mid - self.l_t_slack).clamp(min=0.0) / lopt
+            l_norm = torch.sqrt(dx * dx + self.sin_alpha0 * self.sin_alpha0 + 1e-12).clamp(0.4, 1.6)
+            sin_a, cos_a = self._pennation_cos(l_norm)
+            vn = (Ld * cos_a / self.v_max_mps).clamp(-1.0, 1.0)
+            fvmax = self._COMPLIANT_FVMAX
+            b_damp = self._COMPLIANT_FIBER_DAMPING
+            for _ in range(4):
+                fl = self._fl_curve(l_norm)
+                fp = self._fp_curve(l_norm)
+                fv = self._fv_curve(vn, fvmax)
+                f_tot = ((a_mid * fl * fv + fp + b_damp * vn) * cos_a).clamp(min=0.0)
+                dl_ten = self.l_t_slack * self.tendon_coeff * torch.log1p(f_tot / self.tendon_beta)
+                dx = (L_mid - self.l_t_slack - dl_ten).clamp(min=0.0) / lopt
+                l_norm = torch.sqrt(dx * dx + self.sin_alpha0 * self.sin_alpha0 + 1e-12).clamp(0.4, 1.6)
+                sin_a, cos_a = self._pennation_cos(l_norm)
+                c_t = self.l_t_slack * self.tendon_coeff / (self.tendon_beta + f_tot)
+                v_ten_a = self.v_max_mps * torch.tanh((c_t * fl * fv * cos_a * adot) / self.v_max_mps)
+                dfp = torch.where(
+                    l_norm <= 1.0,
+                    torch.zeros_like(l_norm),
+                    torch.where(
+                        l_norm <= 1.6,
+                        (4.0 / 0.6) * torch.exp((4.0 / 0.6) * (l_norm - 1.0).clamp(0.0, 0.6)) / self._EXPM1_4,
+                        torch.full_like(l_norm, 6.791038),
+                    ),
+                )
+                k_m = (
+                    (a_mid * self._dfl_dlm_pos(l_norm) * fv + dfp) * cos_a
+                    + (a_mid * fl * fv + fp) * (sin_a * sin_a) / (l_norm.clamp(min=0.4) * cos_a)
+                ) / lopt
+                sec_fv = torch.where(
+                    vn.abs() > 1e-4,
+                    (fv - 1.0) / torch.where(vn.abs() > 1e-4, vn, torch.ones_like(vn)),
+                    torch.full_like(vn, 2.0),
+                )
+                b_ce = ((a_mid * fl * sec_fv + b_damp) * cos_a) / self.v_max_mps
+                denom = (1.0 + cos_a * c_t * (k_m + 15.0 * b_ce)).clamp(min=0.25)
+                vn_new = ((Ld - v_ten_a) * cos_a / denom).clamp(-self.v_max_mps, self.v_max_mps) / self.v_max_mps
+                vn = 0.5 * vn + 0.5 * vn_new
+            fl = self._fl_curve(l_norm)
+            fv = self._fv_curve(vn, fvmax)
+            v_fiber = vn * self.v_max_mps
+            # Keep finite (zero) grad wrt f_act_cap for callers inspecting all 5 input grads.
+            f_act_work = (self.f_max * (a_mid * fl * fv + b_damp * vn)).clamp(min=0.0) + 0.0 * f_act_cap
+        else:
+            l_norm = self.range0 + (L - self.lr0) / self.l0_mj.clamp(min=1e-12)
+            v_fiber = Ld
+            fl = self._fl_curve(l_norm, self.lmin, self.lmax)
+            f_act_work = f_act_cap * a
+
+        return self._power_from_fiber_state(
+            a,
+            u,
+            l_norm,
+            v_fiber,
+            f_act_work,
+            fl,
+            use_uchida_recruitment=use_uchida_recruitment,
+            energy_groups=energy_groups,
+        )

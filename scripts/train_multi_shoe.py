@@ -695,10 +695,13 @@ def evaluate_checkpoint(
     disable_clip_phase: bool = False,
     recruitment_knee_target: float | None = None,
     recruitment_bi_multiplier: float | None = None,
+    fixed: bool = False,
+    disable_compile: bool = False,
 ) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     env_yaml = checkpoint.resolve().parent / "params" / "env.yaml"
-    env, runner = build(TASK, str(clip_list), "cuda:0", shoe_mount=mount, subject_scale=subject_scale, env_yaml=env_yaml)
+    env, runner = build(TASK, str(clip_list), "cuda:0", shoe_mount=mount, subject_scale=subject_scale,
+                        env_yaml=env_yaml, disable_compile=disable_compile)
     include_phase = False if disable_clip_phase else _read_env_yaml_include_phase(env_yaml)
     if hasattr(runner.cmd.heads, "include_phase"):
         runner.cmd.heads.include_phase = include_phase
@@ -727,7 +730,11 @@ def evaluate_checkpoint(
             "bi_muscles": list(imp.bi_muscle_names),
         }
     record = out / "holdout-rollout.npz"
-    summary = evaluate(env, runner, record=str(record))
+    if runner.cfg.human_mode != "off" and (recruitment_knee_target is not None or recruitment_bi_multiplier is not None):
+        raise ValueError("A 2b checkpoint owns its recruitment preferences")
+    if fixed and runner.cfg.human_mode != "off":
+        raise ValueError("C-fixed requires an unconditioned A checkpoint")
+    summary = evaluate(env, runner, record=str(record), record_energy_features=fixed)
     by_shoe = {"FR3": [], "Dev3": []}
     for name, vals in summary.get("per_clip_err", {}).items():
         key = "Dev3" if "dev3" in name.lower() else "FR3"
@@ -752,6 +759,72 @@ def evaluate_checkpoint(
     return report
 
 
+def _fixed_readout(args, checkpoint, subject_dir, scale):
+    """Fit or score a readout without changing the frozen rollout or its raw report."""
+    from analyze_metabolics import analyze_rollout
+    from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+    from muscle_supermimic.rl.supermimic.human import EnergyResidual, pair_errors, read_pre
+    from muscle_supermimic.rl.supermimic.runner import sha256_file
+
+    path = args.out / "holdout-rollout.npz"
+    report = analyze_rollout(path, subject_scale=SubjectScale.from_dict(scale), out_dir=args.out / "metabolics")
+    if not report["human_power"]["complete"]:
+        raise ValueError("C-fixed requires complete strides from every clip")
+    subject = subject_dir.name
+    actor_hash = sha256_file(checkpoint)
+    with np.load(path) as archive:
+        data = archive["human_energy"]
+        names = archive["names"].tolist()
+    samples = []
+    raw = []
+    dev = []
+    for i, name in enumerate(names):
+        entry = report["per_clip"][name]
+        start, end = entry["umberger2010_uchida2016"]["window_frames"]
+        samples.append(torch.as_tensor(data[start:end, i, 2:], device="cuda"))
+        raw.append(entry["human_power_w_kg"]["S"])
+        dev.append(entry["shoe"] == "Dev3")
+    x = torch.cat(samples)
+    lengths = [len(row) for row in samples]
+    baseline = x.new_tensor(raw)
+    mask = torch.tensor(dev, device=x.device)
+    code = x.new_zeros(4)
+    torch.manual_seed(args.seed if args.seed is not None else 42)
+    head = EnergyResidual().to(x.device)
+
+    def predict():
+        residual = head(x, code)
+        corrected = baseline + torch.stack([part.mean() for part in residual.split(lengths)])
+        return torch.stack((corrected[mask].mean(), corrected[~mask].mean())), residual
+
+    if args.fit_fixed_head:
+        target = x.new_tensor(read_pre(subject_dir / "experimental_metabolics.json", subject))
+        opt = torch.optim.Adam(head.parameters(), lr=0.001)
+        for _ in range(1000):
+            pair, residual = predict()
+            if not bool(torch.isfinite(pair).all() & (pair > 0).all()):
+                raise ValueError("Invalid fixed-head estimate")
+            loss = sum(pair_errors(pair, target, (pair > 0).all())) + 0.001 * residual.square().mean()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(head.parameters(), 1., error_if_nonfinite=True)
+            opt.step()
+        torch.save({"actor_hash": actor_hash, "subject": subject, "head": head.state_dict()}, args.out / "fixed-head.pt")
+    else:
+        saved = torch.load(args.fixed_head_checkpoint, weights_only=True, map_location=x.device)
+        if saved["actor_hash"] != actor_hash or saved["subject"] != subject:
+            raise ValueError("Readout does not match actor and subject")
+        head.load_state_dict(saved["head"])
+    with torch.no_grad():
+        pair, _ = predict()
+        d, f = pair.tolist()
+        if not np.isfinite([d, f]).all() or min(d, f) <= 0:
+            raise ValueError("Invalid fixed-head score")
+    result = {"subject": subject, "actor_hash": actor_hash, "split": "train" if args.fit_fixed_head else "held-out",
+              "S": report["human_power"]["S"], "C_S": {"Dev3": d, "FR3": f, "delta_pct": 100 * (d - f) / f}}
+    (args.out / "fixed-score.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+
+
 def evaluate_checkpoints_multi(
     out: Path,
     checkpoints: list[Path],
@@ -763,6 +836,7 @@ def evaluate_checkpoints_multi(
     disable_clip_phase: bool = False,
     recruitment_knee_target: float | None = None,
     recruitment_bi_multiplier: float | None = None,
+    disable_compile: bool = False,
 ) -> dict:
     """Evaluate multiple checkpoints and average their metabolic reports to reduce checkpoint variance."""
     scripts_dir = str(Path(__file__).resolve().parent)
@@ -786,7 +860,7 @@ def evaluate_checkpoints_multi(
             extra_meta=extra_meta,
             disable_clip_phase=disable_clip_phase,
             recruitment_knee_target=recruitment_knee_target,
-            recruitment_bi_multiplier=recruitment_bi_multiplier,
+            recruitment_bi_multiplier=recruitment_bi_multiplier, disable_compile=disable_compile,
         )
         eval_reports.append(ev)
         metab = analyze_rollout(sub_out / "holdout-rollout.npz", subject_scale=scale, out_dir=sub_out / "metabolics")
@@ -1081,6 +1155,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override tangential bristle_shear_fraction on all mounted shoes (e.g. 1.0 for true foam G_eq)",
     )
     parser.add_argument("--no-anti-cocontract", action="store_true", help="Disable activation-smoothing / effort preset")
+    parser.add_argument("--human-mode", choices=("off", "control", "head", "joint"), default="off")
+    parser.add_argument("--human-targets", type=Path)
+    parser.add_argument("--human-alpha", type=float, default=0.01)
+    parser.add_argument("--human-wm-weight", type=float, default=0.1)
+    parser.add_argument("--human-raw-weight", type=float, default=0.25)
+    parser.add_argument("--human-phase-bins", type=int, default=8)
+    fixed = parser.add_mutually_exclusive_group()
+    fixed.add_argument("--fit-fixed-head", action="store_true")
+    fixed.add_argument("--fixed-head-checkpoint", type=Path)
+    parser.add_argument("--human-dry-run", action="store_true")
+    parser.add_argument("--human-audit", action="store_true")
+    parser.add_argument("--no-cuda-graph", action="store_true")
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
     parser.add_argument("--no-overlap", action="store_true", help="Disable collect/wm stream overlap")
     return parser
@@ -1105,6 +1191,26 @@ def main():
     parser = build_arg_parser()
     args = parse_args()
 
+    fixed = args.fit_fixed_head or args.fixed_head_checkpoint is not None
+    if fixed:
+        if not args.eval_checkpoint or args.eval_last_k != 1 or args.eval_checkpoints or args.cal_tag != "v45" or not args.subject_dir:
+            parser.error("C-fixed requires one --eval-checkpoint and a v45 subject")
+        if args.eval_train != args.fit_fixed_head or args.motion_file or args.eval_all or args.eval_swap:
+            parser.error("Use --eval-train for fixed-head fitting and default held-out motion for scoring")
+    supervised = args.human_mode != "off"
+    if supervised:
+        if not args.human_targets or not args.subject_dir or args.cal_tag != "v45":
+            parser.error("2b requires --subject-dir, --human-targets and --cal-tag v45")
+        if args.resume_checkpoint or args.motion_file or args.smoke or args.eval_checkpoint or args.eval_checkpoints:
+            parser.error("Use 2b mode for new paired training only. Evaluation restores the checkpoint mode.")
+        if args.recruitment_knee_target or args.recruitment_bi_multiplier not in (None, 1.0):
+            parser.error("2b requires unmodified base recruitment")
+        weights = (args.human_alpha, args.human_wm_weight, args.human_raw_weight)
+        if not all(np.isfinite(w) and w >= 0 for w in weights) or args.human_phase_bins < 1:
+            parser.error("Invalid 2b weights or phase count")
+        args.metabolic_weight = 0.0
+    elif args.human_targets or args.human_dry_run or args.human_audit:
+        parser.error("Specify a supervised --human-mode")
     checkpoint = None
     has_stage2_resume_flag = (
         args.resume_wm_warmup_iters > 0
@@ -1140,6 +1246,18 @@ def main():
             dev3_calibration=args.dev3_calibration,
         )
         args.out.mkdir(parents=True, exist_ok=True)
+        if args.cal_tag == "v45":
+            for shoe, cal in (("FR3", fr3_cal_path), ("Dev3", dev3_cal_path)):
+                expected = sdir / "shoe_calibrations_v45" / f"{shoe}_summary.json"
+                if cal.resolve() != expected.resolve() or not expected.is_file():
+                    parser.error(f"Expected v45 calibration at {expected}")
+            for split, manifest in (("train", train_list), ("held-out", held_list)):
+                clips = [Path(p).resolve() for p in manifest.read_text().splitlines() if p.strip()]
+                if len(set(clips)) != len(clips) or {_clip_shoe_key(p) for p in clips} != {"fr3", "dev3"}:
+                    parser.error(f"Expected unique clips from both shoes in {manifest}")
+                for clip in clips:
+                    if not clip.is_file() or not clip.is_relative_to(sdir / "calibrated_v45") or split not in clip.parts:
+                        parser.error(f"Wrong v45 {split} clip: {clip}")
         fr3_cal = json.loads(fr3_cal_path.read_text(encoding="utf-8"))
         dev3_cal = json.loads(dev3_cal_path.read_text(encoding="utf-8"))
         mode_tag = args.cal_tag if args.cal_tag else ("long" if use_long else "short")
@@ -1201,7 +1319,19 @@ def main():
                 disable_clip_phase=args.disable_clip_phase,
                 recruitment_knee_target=args.recruitment_knee_target,
                 recruitment_bi_multiplier=args.recruitment_bi_multiplier,
+                fixed=fixed, disable_compile=args.no_compile or args.cal_tag == "v45",
             )
+            if fixed:
+                _fixed_readout(args, ckpts[0], sdir, subject_scale)
+            elif args.cal_tag == "v45":
+                from analyze_metabolics import analyze_rollout
+                from muscle_supermimic.assets.robots.mshuman700 import SubjectScale
+
+                report = analyze_rollout(
+                    args.out / "holdout-rollout.npz", subject_scale=SubjectScale.from_dict(subject_scale),
+                    out_dir=args.out / "metabolics",
+                )
+                print("[v45] Matched energetic channels", report.get("human_power", "raw only"), flush=True)
         else:
             evaluate_checkpoints_multi(
                 args.out,
@@ -1213,6 +1343,7 @@ def main():
                 disable_clip_phase=args.disable_clip_phase,
                 recruitment_knee_target=args.recruitment_knee_target,
                 recruitment_bi_multiplier=args.recruitment_bi_multiplier,
+                disable_compile=args.no_compile or args.cal_tag == "v45",
             )
         return
 
@@ -1362,6 +1493,34 @@ def main():
     cfg.agent.save_interval = args.save_every
     cfg.agent.compile = motion.compile = not args.no_compile
     cfg.agent.overlap_collect = cfg.agent.overlap_wm = not args.no_overlap
+    if args.no_cuda_graph:
+        cfg.agent.cuda_graph = cfg.agent.collect_graph = False
+        cfg.agent.overlap_collect = cfg.agent.overlap_wm = False
+    if supervised:
+        from muscle_supermimic.rl.supermimic.human import read_pre
+
+        cfg.agent.human_target = read_pre(args.human_targets, sdir.name)
+        for key in ("human_mode", "human_alpha", "human_wm_weight", "human_raw_weight", "human_phase_bins"):
+            setattr(cfg.agent, key, getattr(args, key))
+        cfg.agent.no_sync = bool(cfg.agent.cuda_graph or cfg.agent.collect_graph)
+        cfg.agent.wm_only_iters = 0
+        cfg.agent.human_audit = args.human_audit
+        if args.human_audit:
+            cfg.agent.log_interval = 1
+        config = {
+            "subject": sdir.name, "target": cfg.agent.human_target, "mode": args.human_mode,
+            "train": str(train_list), "held_out": str(held_list), "phase_bins": args.human_phase_bins,
+            "execution": "cuda_graph" if cfg.agent.cuda_graph else "eager",
+            "compile": bool(cfg.agent.compile),
+            "cuda_graph": bool(cfg.agent.cuda_graph),
+            "collect_graph": bool(cfg.agent.collect_graph),
+            "overlap": bool(cfg.agent.overlap_collect or cfg.agent.overlap_wm),
+            "target_path": str(args.human_targets.resolve()),
+        }
+        print("[2b]", config, flush=True)
+        (args.out / "human_context.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        if args.human_dry_run:
+            return
     if args.smoke:
         cfg.agent.wm_only_iters = 0
         cfg.agent.warmup_steps = 64
@@ -1371,6 +1530,7 @@ def main():
         cfg.agent.horizon = 4
         cfg.agent.compile = cfg.agent.cuda_graph = cfg.agent.collect_graph = False
         cfg.agent.overlap_collect = cfg.agent.overlap_wm = False
+        cfg.agent.no_sync = False
         cfg.agent.log_interval = 1
         motion.compile = False
     if args.stress_steps:

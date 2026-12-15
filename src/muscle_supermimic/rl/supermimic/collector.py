@@ -32,6 +32,7 @@ workspace).
 from __future__ import annotations
 
 import copy
+import gc
 import time
 from typing import TYPE_CHECKING
 
@@ -39,6 +40,7 @@ import torch
 
 from muscle_supermimic.rl.supermimic.networks import WorldModel, explore
 from muscle_supermimic.tasks.tracking.mdp.heads import StepCtx, flatten_body
+from muscle_supermimic.tasks.tracking.mdp.metabolics import BASAL_COEFF_W_KG
 
 if TYPE_CHECKING:
     from muscle_supermimic.rl.supermimic.runner import SuperMimicRunner
@@ -79,6 +81,11 @@ class Collector:
         # reads the touch of the last substep's start, unless some env reset (then every env reads the post-forward
         # touch; at thousands of envs nearly every step)
         self.touch = cmd.read_state()[7].clone()
+        self.L_geo = self.lm_geo = None
+        if r.stateful_tendon_power:
+            S0 = cmd.read_state(fresh_touch=True)
+            self.L_geo = r.heads.geo.length_velocity(S0[4], S0[5])[0].clone()
+            self.lm_geo = r.heads.metabolics.init_fiber_length(self.L_geo).clone()
         self.cuda = str(r.device).startswith("cuda")
         self.warmup, self.calls, self.graph, self.out = warmup, 0, None, None
         # the policy it acts with and the normalizers it updates: the trainer's own, or (overlap) copies of them
@@ -219,6 +226,17 @@ class Collector:
         if valid is not None:
             extra["valid"] = valid
             a = torch.where(valid[:, None], a, 0.0)
+        if self.lm_geo is not None:
+            L_curr, _ = heads.geo.length_velocity(S1[4], S1[5])
+            actual_act, _ = r.muscle.step(S[6], a)
+            net, lm_new = heads.metabolics.net_power_from_tendon_step(
+                self.L_geo, L_curr, S[6], actual_act, a, self.lm_geo, dt=float(u.step_dt)
+            )
+            extra["lm"] = self.lm_geo.clone()
+            extra["power"] = net + BASAL_COEFF_W_KG
+        elif c.human_target is not None:
+            actual_act, _ = r.muscle.step(S[6], a)
+            extra["power"] = r._power_only(S1[4], S1[5], actual_act, a)
         r.buffer.add_device({"s": flatten_body(S), "act": S[6], "touch": S[7], "a": a, "s1": flatten_body(S1), "touch1": S1[7],
                              "r": rew, "f": f, "ep_step": ep_step, "done": done, **extra})  # fmt: skip
         wm.update_norms(S, S1, contact, norms=nm, fk=None if (wm.contact_head and wm._foot_all) else ctx.cache.get("fk"),
@@ -259,8 +277,13 @@ class Collector:
         mjwarp.forward(sim.wp_model, sim.wp_data)
         if cmd.compliant_tendons is not None:
             cmd.compliant_tendons.reset(done, masked=True, scoped=True, sync_tendons=False)
-        fresh = cmd.read_state(fresh_touch=True)[7]
-        self.touch.copy_(torch.where(done.any(), fresh, S1[7]))
+        fresh_S = cmd.read_state(fresh_touch=True)
+        self.touch.copy_(torch.where(done.any(), fresh_S[7], S1[7]))
+        if self.lm_geo is not None:
+            L_after, _ = heads.geo.length_velocity(fresh_S[4], fresh_S[5])
+            lm_reset = heads.metabolics.init_fiber_length(L_after)
+            self.lm_geo.copy_(torch.where(dm, lm_reset, lm_new))
+            self.L_geo.copy_(torch.where(dm, L_after, L_curr))
         return stats
 
     # ------------------------------------------------------------------ eager warm-up, capture, replay
@@ -292,6 +315,7 @@ class Collector:
         import warp as wp
 
         torch.cuda.synchronize()
+        gc.collect()  # finalize any dead CUDAGraph / Warp cycles before entering stream capture
         t0 = time.time()
         self.graph = torch.cuda.CUDAGraph()
         gen = orig = None
@@ -299,6 +323,8 @@ class Collector:
             gen = torch.cuda.default_generators[torch.device(self.r.device).index or 0]
             orig = gen.graphsafe_get_state()
             gen.graphsafe_set_state(self.rng)
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
         try:
             with torch.cuda.graph(self.graph, stream=self.stream if self.overlap else None, capture_error_mode="thread_local"), \
                     wp.ScopedDevice(self.sim.wp_device):  # fmt: skip
@@ -310,6 +336,8 @@ class Collector:
                     finally:
                         self.wp_graph = wp.capture_end(stream=ws)  # keep: it holds the captured kernels' modules
         finally:
+            if gc_was_enabled:
+                gc.enable()
             if gen is not None:
                 gen.graphsafe_set_state(orig)
         torch.cuda.synchronize()

@@ -12,7 +12,8 @@ import torch
 class ReplayBuffer:
     def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str, *,
                  shoe_state_dim: int = 0, contact_target_dim: int = 0, imp_state_dim: int = 0,
-                 cpu_fields: tuple[str, ...] = (), validate_transitions: bool = False):  # fmt: skip
+                 cpu_fields: tuple[str, ...] = (), validate_transitions: bool = False,
+                 store_power: bool = False, store_lm: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         f16 = torch.float16
         self.fields = {
@@ -35,6 +36,10 @@ class ReplayBuffer:
             self.fields["imp_state"] = ((imp_state_dim,), torch.float32)
         if validate_transitions:
             self.fields["valid"] = ((), torch.bool)
+        if store_power:
+            self.fields["power"] = ((), torch.float32)
+        if store_lm:
+            self.fields["lm"] = ((num_muscles,), f16)
         self.cpu_fields = frozenset(cpu_fields) & self.fields.keys()
         pin = bool(self.cpu_fields) and str(device).startswith("cuda")
         self.data = {
@@ -140,11 +145,15 @@ class ReplayBuffer:
         keys = ("s", "act", "a", "s1", "touch1", "done") + (("contact",) if "contact" in self.fields else ())
         if "valid" in self.fields:
             keys += ("valid",)
+        if "power" in self.fields:
+            keys += ("power",)
         out = self._get(ages, env.unsqueeze(-1).expand_as(ages), keys)
         if "shoe_state" in self.fields:
             out["shoe_state"] = self._get_field("shoe_state", t0, env)
         if "contact" in self.fields:
             out["touch"] = self.data["touch"][self._row(t0), env]
+        if "lm" in self.fields:
+            out["lm0"] = self._get_field("lm", t0, env).float()
         out["f0"] = self.data["f"][self._row(t0), env]
         # transition j is valid if no episode ended at transitions 0..j-1
         d = out["done"].float()
@@ -153,18 +162,20 @@ class ReplayBuffer:
             out["mask"] = out["mask"] * out["valid"]
         return out
 
-    def sample_starts(self, B: int, hist: int):
+    def sample_starts(self, B: int, hist: int, *, include_transition: bool = False):
         """Start points for imagination plus their observation history (oldest first, clamped to the episode)."""
         age = self._randint(max(hist, 1), self._size(), B)  # row 0 has no previous action
         env = torch.randint(0, self.N, (B,), device=self.device)
         keys = ("s", "act", "touch", "f", "ep_step")
-        start = self._get(age, env, keys)
+        start = self._get(age, env, keys + (("a", "s1", "done") if include_transition else ()))
         if "valid" in self.fields:
             start["valid"] = self._get_field("valid", age, env)
         if "shoe_state" in self.fields:
             start["shoe_state"] = self._get_field("shoe_state", age, env)
         if "imp_state" in self.fields:
             start["imp_state"] = self.data["imp_state"][self._row(age), env]
+        if "lm" in self.fields:
+            start["lm"] = self._get_field("lm", age, env).float()
         start["last_a"] = self._last_action(age, env)
         back = torch.arange(hist - 1, -1, -1, device=self.device)  # hist-1 ... 0
         back = torch.minimum(back.unsqueeze(0), start["ep_step"].long().unsqueeze(-1))  # stay inside the episode

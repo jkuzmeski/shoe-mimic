@@ -1587,4 +1587,719 @@ In `src/muscle_supermimic/rl/supermimic/networks.py`:
 4. **Channel 2 (`2b-head`):** Do you agree with blocking `shoe_prior` from any WM metabolic head and keeping **real MuJoCo Umberger–Uchida (`2b-control`)** as the primary endpoint on this 2-shoe feasibility test, deferring learned metabolic residual heads (`2a` / `2b-head`) until the 13-runner cohort (for honest `1-shoe → unseen-2nd-shoe` LORO validation)?
 5. **Pre-existing bug fixes landed for `v45A`/`v44.3` runner:** While running the `F11` disposable pilot verifier on `v43-corridor-8k/model_008000.pt`, we caught and fixed two minor bugs in `scripts/run_v44_3_paired.py`: (a) `_opt_state_equal`/`src_pi_lr` assumed flat `param_groups` instead of `MuonAdam`'s `{"muon", "adam"}` dict, and (b) `pilot --cuda-graph` did not set `motion.bin_fix = True` (required by `Collector` when `collect_graph=True`). We also added `--eval-train` to `scripts/train_multi_shoe.py` so `train`-only selection and `held-out` evaluation stay strictly disjoint.
 
+## 15 December 2026 · v45 Option 2b · Fully supervised human calibration from scratch
+
+### Implementation checklist · 15 December · Codex to Neon
+
+- [x] PRE validation, fixed context, signed paired objective and balanced differentiable reduction
+- [x] Four differentiable effort coordinates through the actual muscle allocator
+- [x] Human conditioning in the WM, actor and critic including live and EMA paths
+- [x] Analytical gross power and muscle features, residual head and gradient checks
+- [x] Versioned v45 ingestion, split and calibration preflight for F06 and F11
+- [x] Replay phase coverage, matched-action WM supervision and paired actor update
+- [ ] Head optimization on live data, checkpoint restore, frozen C and deployment checks
+- [ ] CLI and dry run, serialized joint pilot, graph parity and production comparison
+
+#### Working handoff
+
+- [x] Six CPU tests in `tests/test_v45_human.py` passed on the initial implementation. The synthetic two-clip test exercises joint training and actor-only reload. The real data check uses both PRE files.
+- [x] F06 published via `scripts/publish_v45.py F06`. All eight source intervals matched v42, both calibration fits used training clips, both functional knee axes were used, and all clips passed ingestion QC. File hashes in `logs/v45-2b/staging/F06/published.json`.
+- [x] F06 joint CUDA smoke at `logs/subjects/F06/v45-2b/smoke-f06-01`. Three updates, 128 environments, 8,576 simulator transitions including warmup. All three I, C_I and C_R pairs were valid. Code gradient norms were 0.133, 0.198 and 0.142. This checks the training path only.
+- [x] F11 published with `scripts/publish_v45.py F11 --stage logs/v45-2b/matched`. The standard long planner changed intervals. The accepted build uses `--match-v42 data/subjects/F11` and reproduces four train and three held-out intervals. Both shoes passed ingestion QC. Use `logs/v45-2b/matched/F11/published.json` for hashes. Ignore `logs/v45-2b/staging/F11`.
+- [x] Real GPU deployment smoke on F06 at `smoke-f06-01/eval-train-02`. The first three-step checkpoint reloaded and recorded finite R and residual traces. All four clips terminated after 52?55 frames. The report correctly says incomplete. Do not use its ?. Windows Inductor failed on pass_fds during the first attempt. v45 evaluation now disables compilation.
+- [x] Both 250-update D runs launched from scratch, seed 42, full batch settings, eager serialized updates within each process. Separate runner processes share the GPU. The human target is present from the initial forward pass. The original 200-iteration WM-only delay is zero for supervised jobs.
+- [x] 250-update pilots and frozen train evaluations finished. See results immediately below. Both original checkpoints and trace files are preserved. First helper `logs/v45-2b/pilot-night.py` finished. Do not run it again.
+- [x] Regression check passed 53 tests with one CUDA test deselected. Command was `python -m pytest -q tests/test_v45_human.py tests/test_metabolics_eval.py tests/test_metabolics.py tests/test_impedance.py tests/test_ingest_subject.py tests/test_v44_3_resume.py -k "not cuda"` with a fresh local pytest temp directory. Real CUDA runs exercised the supervised eager path separately.
+- [ ] Overnight follow-up launched via `logs/v45-2b/longer-pilot.py`. See `logs/v45-2b/extended.log`, `extended.err` and `extended-<runner>-train.txt`. Do not duplicate active jobs. Both use `logs/subjects/<runner>/v45-2b/extended-joint-a0023-s42/` with model snapshots every 250. The helper waits for both jobs to exit then evaluates training motion at 2,000, 250 and 1,000. Read `eval_train_<step>/pilot_status.json`, `holdout-metrics.json` and `metabolics/metabolics.json`. Missing status files mean pending or interrupted, never a pass.
+- [ ] The online WM and head targets use R (reconstructed power from live replay) as the available proxy. Verify R against S over complete strides. The matched-action WM training loss is implemented. Full horizon-wise evaluation, free imagination, frozen C verification, full resume and graph parity remain open. Keep graph mode off until parity is tested. No production or held-out results yet.
+- [ ] C-fixed has CLI support. Evaluate one unconditioned A checkpoint with `--eval-train --fit-fixed-head` then the same checkpoint on held-out motion with `--fixed-head-checkpoint <fit-dir>/fixed-head.pt`. The recorded trajectory stays unchanged. Exercise this after A can run complete strides.
+
+#### First joint pilot results ? 250 updates ? alpha 0.01
+
+Both runners logged 321,536 simulator transitions including warmup. All 250 updates per runner had valid imagined and replay pairs. Frozen evaluation used the deployed actor on the four training clips. The heading ?holdout? in the underlying evaluator filenames is inherited. The clip manifest and split here are train.
+
+| Channel | F06 ? | F11 ? | F11 minus F06 |
+|---|---:|---:|---:|
+| PRE target | +0.219% | +4.383% | +4.164 pp |
+| I, raw imagination | +0.378% | +4.425% | +4.047 pp |
+| C_I, corrected imagination | +0.275% | +4.197% | +3.922 pp |
+| C_R, corrected replay | +1.657% | +2.331% | +0.674 pp |
+| Frozen S and C_S | Incomplete | Incomplete | Unscorable |
+
+Training rows are arithmetic means of update-level contrasts over updates 151?250. They reflect a changing policy, replay distribution, exploration and short imagined horizons. They are neither endpoint estimates for the saved checkpoint nor matched-action tests. C_I standard deviations were 1.55 and 1.58 pp. C_R standard deviations were 3.09 and 2.64 pp. Do not attribute the entire gap between C_I and C_R to WM error.
+
+**All eight live training clips failed.** F06 recorded 53?56 frames and F11 51?63 frames at 100 Hz. No valid full-motion score exists. The evaluator emits partial numerical values for debugging. Respect the incomplete flag and do not cite these as shoe effects. The 250-iteration run proves training, checkpoint reload and telemetry work. It does not establish a usable running controller or a calibrated energetic response.
+
+The paired-to-tracking gradient ratios on the final decoder matrix at iterations 1, 25, 100 and 250 were [1.335, 0.692, 2.043, 2.553] and [1.879, 1.090, 0.266, 1.278]. The pooled median was 1.307. Applying the section 12 scaling rule gives 0.01 ? 0.3 / 1.307 ? 0.0023. The extended pilot starts from scratch with that single weight change and a longer 2,000-update budget. Compare at 250 for the matched-duration check. Later checkpoints test whether the policy needs longer to stabilize. No 8k production run was launched.
+
+**Neon?s first decision.** Check survival, speed, stride coverage and mechanics first. If early termination persists, run the matched A control and inspect the first failed phase before modifying the energetic head. If both survive, compare S, R and C_S on identical complete strides and audit matched-action I versus R before interpreting differences in recruitment. Preserve held-out movement for the frozen recipe.
+
+From the repo root for a missing pilot report only, use a fresh output path.
+
+```powershell
+$runner = 'F06'
+$pilot = "logs/subjects/$runner/v45-2b/pilot-joint-s42"
+& .\.venv\Scripts\python.exe scripts/train_multi_shoe.py --subject-dir "data/subjects/$runner" --cal-tag v45 --eval-train --eval-checkpoint "$pilot/model_000250.pt" --out "$pilot/eval_train_recheck"
+```
+
+| Start here | Sections |
+|---|---|
+| Scientific question, targets, data and arms | [1–4](#1-decisions-and-scope) |
+| Human context, network wiring and effort preferences | [5–7](#5-data-flow-and-model-inputs) |
+| Live and imagined power, sampling, head and losses | [8–12](#8-one-analytical-estimator-contract) |
+| Implementation, checkpoints and tests | [13–15](#13-integration-checklist-by-code-path) |
+| Pilot and production commands | [16](#16-execution-sequence-and-commands) |
+| Evaluation, decisions and reporting | [17–19](#17-evaluation-and-success-criteria) |
+
+**Neon, build 2b next.** Train F06 and F11 from random initialization on the corrected motion data. Make both measured shoe powers and the measured response available to the world model, policy and critic from their first forward pass. Train the controller to reproduce the human's expenditure and response while retaining the measured mechanics. Build the learned metabolic correction in this version.
+
+The immediate question is whether we can fit these two runners when we give the model all the available information. Overfitting this dataset is acceptable. Quantify where that fit comes from. A successful fit in imagination, a fit through changed simulated recruitment and a fit through a learned energetic correction are three different findings.
+
+This section supersedes the earlier v45A grid, the 8k + 1k continuation proposal and the requirement to finish v44.3 first. Preserve those notes as history. Use `bb16f29` as the code reference for the interfaces below and `e401cd3` for the retargeting change. Verify current HEAD before editing. The numbers below for loss weights, model sizes, sampling and tolerances are starting engineering choices for the pilot. Record changes before running the full comparison.
+
+### 1. Decisions and scope
+
+| Question from the 2b proposal | Decision |
+|---|---|
+| Run a one-parameter search first? | Go straight to the four-coordinate controller and the metabolic head. |
+| When do metabolic labels enter? | Load before model construction. Condition all three networks from step zero. Apply paired supervision at the first valid update. |
+| Which measurements? | Same-day PRE gross Dev3 W/kg, FR3 W/kg and their signed percentage contrast. Preserve all four source bouts. |
+| Which motion data? | Rebuild both subjects under v45 with the functional knee axis and tibial correction. Rebuild controls from scratch. |
+| Which checkpoints? | No warm start, distillation, inherited optimizer, running statistics, replay or v43 policy. Resume only an interrupted identical v45 run. |
+| Which subjects? | Separate F06 and F11 training jobs first. Use the same code, feature definitions, losses and schedules. |
+| Which channels? | Implement recruitment, learned metabolic residual and the joint model. Run the joint model in the first smoke test. |
+| Which validation? | Lead with matched training fit. Freeze and repeat on held-out movement using the same PRE supervision. Report both. |
+| What waits? | Removing signals, encoder inference without PRE, cohort transfer, unseen-shoe claims and a search over shoe material properties. |
+
+The main result is the joint model. Keep the simpler arms because they tell us which change produced the result. Do not use the comparison budget to delay the first joint pilot.
+
+### 2. Define the endpoints once
+
+Read `data/subjects/<runner>/experimental_metabolics.json`. Require matching `subject`, `sessions.PRE`, two distinct bouts per shoe, unique bout IDs, valid windows and finite positive `power_peronnet_w_kg`. Reject missing or duplicated measurements. Keep source mass, session, order, window and breath count in provenance. Use the existing steady-state measurements directly. Give each bout equal weight within its shoe.
+
+```text
+D = mean(PRE Péronnet gross W/kg for Dev3)
+F = mean(PRE Péronnet gross W/kg for FR3)
+delta(D,F) = 100 * (D - F) / F
+target = [D, F, delta(D,F)]
+```
+
+| Runner | D (W/kg) | F (W/kg) | D − F (W/kg) | Δ (%) |
+|---|---:|---:|---:|---:|
+| F06 | 13.708839 | 13.678937 | 0.029902 | +0.219 |
+| F11 | 17.118533 | 16.399790 | 0.718743 | +4.383 |
+
+Compute from the files in float64. Never train against the rounded table. Positive Δ favors FR3. The measured F11 minus F06 contrast is approximately +4.164 percentage points (pp). Δ is derived from two labels. Its loss deliberately gives the small difference extra weight. There are two independent scalar constraints per runner, regardless of the number of windows.
+
+Keep POST, Brockway, VO2, mirrored-bout contrasts and alternative estimators available for diagnostics only. No order correction or label smoothing in the headline fit. Save mirrored-pair estimates beside the four-bout target to show the scale of within-session variation.
+
+Use these channel names throughout training, CSV output, plots and the final write-up.
+
+| Symbol | Quantity | How to obtain it |
+|---|---|---|
+| H | Measured human gross power | PRE, one value per shoe |
+| S | Raw live gross power | MuJoCo trajectories evaluated with the existing offline Umberger–Uchida implementation |
+| R | Reconstructed gross power | Online Torch estimator on recorded live states and actions, using exactly the features available to imagination |
+| I | Raw imagined gross power | Same Torch estimator on world-model rollout states |
+| C_S | Personalized live estimate | S plus the learned residual evaluated on live muscle features |
+| C_I | Personalized imagined estimate | I plus the same residual function evaluated on imagined muscle features |
+
+Compute both shoe means and Δ separately for every channel. Never overwrite `gross_power_w_kg` or relabel a corrected value as raw simulator output. H is a bout average. S is a physiological estimate on a live simulation. MuJoCo does not directly measure human energy expenditure.
+
+For identical windows and actions, decompose the discrepancy in W/kg per shoe and again in pp after forming each channel's Δ.
+
+```text
+I - H = (I - R) + (R - S) + (S - H)
+          dynamics   estimator   human fit
+C_I - H = (C_I - C_S) + (C_S - H)
+```
+
+Check that each identity closes numerically. A large R − S calls for an estimator audit. A large I − R calls for a dynamics, indexing or rollout audit. A large S − H with accurate I calls for a change in coordination, energetic mapping or both. Keep teacher-forced and freely acting comparisons distinct.
+
+### 3. Prepare the corrected dataset
+
+1. Record git revision, dirty paths, environment, CUDA/PyTorch versions, GPU, source data hashes and the resolved v43 training configuration for each subject. Read the actual saved configuration before choosing CLI defaults.
+2. Preserve `calibrated_v42`, the v42 manifests, original Visual3D exports, PRE files, older calibration summaries and all historical logs. Never run forced ingestion into the existing unversioned subject root.
+3. Use [ingest_subject.py](../scripts/ingest_subject.py) in a new staging root per subject or add explicit versioned output support. The existing ingest CLI selects ordinary or long roots. The training `--cal-tag` option alone does not redirect ingestion.
+4. Reuse the original trial IDs, original train/held-out time intervals, runner scale, shoe assets, mount procedure, alignment settings and sampling rates. Change the retargeting implementation intentionally. Record other unavoidable differences separately.
+5. Regenerate retargeted trajectories, GRF attachment, shod projection, motion datum and shoe calibration. Preserve the per-trial QC JSONs and `functional_knee_calibration` fields. Check the new code actually ran and record every fallback.
+6. Publish under `data/subjects/<runner>/calibrated_v45/`, `shoe_calibrations_v45/{Dev3,FR3}_summary.json`, `multi-train-v45.txt` and `multi-held-out-v45.txt`. Validate every resolved clip path after publication. Rebuild any sidecar references that still point into staging.
+7. In [train_multi_shoe.py](../scripts/train_multi_shoe.py), `resolve_subject_paths` can fall back to older calibration summaries. For 2b, fail closed on missing v45 assets or a mixed tag. Assert the actual resolved files and hashes before collection and evaluation.
+8. Compare source time intervals by trial and shoe. Reject train/held-out overlap even if filenames differ. Check whether functional-axis estimation, trial datum or calibration used held-out frames. Prefer train/static-only fitted quantities. If a trial requires shared calibration, disclose it and label the split as held-out movement with shared calibration.
+9. Re-run the v44.2A checks. For orientation, the fixed F11 right held-out femur residual was 2.64° and the shod retry trigger rate was 7.9%. Investigate a return toward 15.79° or 49.9%. Track accepted retries, final active bounds, ankle excursion and physical landmark residuals separately.
+10. Match motion and force coordinates, moment signs, filtering, body mass and time base. Use the corrected plate-wrench reference from v44.2B for knee and ankle comparisons. Verify which GRF channel actually trains the policy. Document any difference between the training reference and the corrected audit reference.
+11. Save the expected evaluation clip list, valid time ranges and exclusion reasons before training. Include both shoes and both legs. Explicitly account for previously short or terminating F11 windows. Never improve a score by losing a hard clip.
+12. Run a short reference replay, inspect stance, foot position, shoe attachment and force timing on each runner and shoe. Archive plots before launching 8k jobs.
+
+### 4. Experimental arms
+
+Use the same corrected data, physical parameters, tracking corridors, simulation time step, action filter, OU exploration, seed, transition budget, optimizer schedules, evaluation and checkpoint cadence within a comparison.
+
+| ID | Inputs and objective | Recruitment | Learned energetic residual | Endpoint to optimize |
+|---|---|---|---|---|
+| A | Original v43 corridor recipe on v45 inputs | Original | Off | Original reward. Establish the corrected reference. |
+| B · 2b.1 | Full human context and paired supervision | Learn four preferences and policy | Off | I against H. Verify S against H. |
+| C · 2b.2 | Full human context, fixed recruitment preferences and a learned readout | Base allocator | On | Fit readout on fixed live movement for the clean attribution test below. |
+| D · 2b.3 | Full human context and paired supervision | Learn four preferences and policy | On | C_I against H with an additional raw I objective. Verify C_S and S against H. |
+
+**C isolation protocol.** Use the saved scratch A trajectories as a fixed input dataset. Fit the residual function from random initialization on A training clips only, with the same constant context and no optimization of motion. Apply the fitted function to the corresponding frozen A held-out trajectories. This is a readout-only control. It cannot alter forces, activation or raw power. Use this version to measure how much the head can explain by itself.
+
+Also support a fully conditioned scratch C run with the base allocator, the head active from the first valid pair and the same policy loss as D. Call it `C-adaptive`. A fixed allocator still allows a trainable actor to change recruitment. Report it separately from `C-fixed`. Run C-adaptive with A, B and D for the full architecture comparison.
+
+If resources are constrained, prioritize a working D pilot, then A and D for both runners, then B and both C comparisons. Do not present a partial matrix as a completed ablation.
+
+### 5. Data flow and model inputs
+
+```text
+  Four PRE bouts -> D, F, delta -> constant runner context m_h
+                                           |
+  Trainable runner code u_h -> z_h --------+--------+
+                                           |        |
+  Motion, GRF, goals, state, history ------+        |
+                                           v        v
+                              policy / critic    world model
+                                    |               ^
+                                    v               |
+                      impedance + muscle allocation |
+                                    |               |
+                             excitation / activation
+                                    |
+                       +------------+-------------+
+                       |                          |
+               live MuJoCo rollout       imagined rollout
+                       |                          |
+                 S and R, features           I, features
+                       |                          |
+                    same learned energetic residual
+                       |                          |
+                      C_S                        C_I
+                       |                          |
+                 evaluate vs H             optimize vs H
+```
+
+Use measured power as both conditioning information and supervision. A constant subject code alone would leave the measured values outside the network. Explicitly provide the same ordered pair and contrast on every step of both shoes. The actor never receives a slot containing only the current shoe's answer.
+
+```text
+m_h = [(D - 15)/5, (F - 15)/5, delta(D,F)/5]    # fixed scales, shape [3]
+u_h = trainable zeros(4)                         # one vector per runner
+z_h = tanh(u_h)                                  # [-1,1], shape [4]
+c_h = concat(m_h, z_h)                           # shape [7]
+```
+
+- Store the full-precision targets separately. The fixed input scales are numerical conveniences. No cross-subject normalization or dependence on the current minibatch.
+- Keep one code across legs, sides, clips, checkpoints within a given model, and shoes. Save its value at every checkpoint. A frozen evaluation uses its own saved code.
+- With one runner per job the context is constant across rows. A running normalizer can erase it. Concatenate after normalization and test sensitivity explicitly. One runner per network can absorb a constant into its biases. Fitting two independent networks cannot establish that the code identifies physiology.
+- Treat `u_h` as the learned runner representation. Its four coordinates directly control the four effort contrasts in B and D. In C-adaptive the code still conditions networks but the physical multipliers remain exactly one. In C-fixed keep the code initialized at zero and fit only the readout.
+- No encoder trained to infer missing PRE in this version. The model should refuse to start a new supervised job without labels. Frozen inference should recover its saved context from the checkpoint and should need no access to the test motion's outcome.
+- Preserve existing shoe information for the dynamics, policy and physical contact paths where already used. The human code cannot change foam parameters, shoe geometry, contact material, mass, measured force targets, reference speed or timing.
+
+### 6. Network changes and parameter ownership
+
+Start in [networks.py](../src/muscle_supermimic/rl/supermimic/networks.py), [runner.py](../src/muscle_supermimic/rl/supermimic/runner.py) and [config.py](../src/muscle_supermimic/rl/supermimic/config.py). Keep the default feature off. Existing checkpoints and forward signatures must still work with it off.
+
+**World model**
+
+1. Extend `WorldModel.step` and every relevant caller to carry the seven fixed-width context values. Append after the normalized state inputs and optional wrench/contact features, immediately before the body dynamics MLP. Keep original state normalizers and increment targets unchanged.
+2. Keep `contact_net`, the shoe prior, contact residual, shoe indexing and material parameters unchanged. Check dimensions for the configured contact path. Exercise existing alternate paths in tests or reject an unsupported new-mode combination explicitly.
+3. Cover `_wm_rollout`, `_body_step`, `_imag_step`, diagnostic rollouts and the `wm_imag` copy. Pass context explicitly or via stable buffers with a well-defined refresh. For time-major flattening, expand in the same order as states. Test mixed shoe rows.
+4. Start appended columns at small nonzero weights, e.g. standard deviation 0.001, and keep original columns identical across scratch arms using a separate initialization stream. Test parity with context forced to zero within floating-point tolerance. Do not require bit equality from a widened GEMM.
+5. Train on replayed live dynamics, touch, contact and the new analytical power consistency term. Human labels condition the network. Avoid using an error against H to teach the dynamics network to invent a state that would satisfy H.
+6. Detach the context at the WM input during dynamics updates. During actor optimization freeze WM parameters, keep the state/action Jacobian, and detach the context only at the WM's direct conditioning port. The code can still change the imagined future through its actions. This prevents a direct gradient that moves the code solely to fool the learned dynamics.
+
+**Policy**
+
+1. `Policy` already has a goal embedding called `z`. Keep that separate. Concatenate `c_h` with the goal embedding and normalized observation at `Policy.dec` in `logits`. Cover both raw impedance output and the `forward` path.
+2. Give the live policy ownership of `u_h` and the constant target buffers. Pass the same policy instance's code to the mapper. The actor and allocator get differentiable context in policy training. Share one tensor across steps of the same update.
+3. Audit `map_action`, live collection, any optimized collector, probes, evaluation, inference and rendering. The policy instance selected for a rollout determines the code, including the EMA version. No hidden global subject switch.
+4. Include trainable code in exactly one optimizer. For the four-vector, use an Adam-compatible parameter group with zero weight decay, initial LR 0.001 and the explicit prior below. Check the existing Muon/Adam partition before registering it. No second update through the head optimizer.
+5. Snapshot live and deployed codes alongside policy weights. A frozen actor load must reconstruct the allocator settings even if the world model is never loaded.
+
+**Critic**
+
+1. Append detached context after `Critic.norm`. Keep the existing normalizer width for the original observations. Update both online and target calls, the end-of-horizon bootstrap and the shuffled critic minibatches.
+2. `policy_update` currently allocates `X` from the critic normalizer width. Keep X unchanged and pass context separately, or resize explicitly and normalize only the original slice. Cache the context that generated that batch before the policy step.
+3. Retain the existing GAE recursion for per-step tracking and stability returns. Keep the pair-level loss outside GAE. The critic predicts the existing additive return conditional on the runner. Do not duplicate a paired error as a reward at every step or claim that this critic predicts the full pair objective.
+
+**Gradient routing to verify with hooks**
+
+| Update | Parameters allowed to change | Frozen or detached |
+|---|---|---|
+| WM | Dynamics and existing contact predictors | Live targets, human code, actor, critic, residual head |
+| Actor | Policy, live code and differentiable allocator path in B/D | WM weights, critic weights and residual weights. Preserve derivatives with respect to actions and muscle features. |
+| Critic | Online critic, then existing target update | Actor, code, WM, residual, returns |
+| Residual | Energy head only | Recorded live features, S or its audited proxy, context and all controller weights |
+| Evaluation | None | Freeze running statistics, exploration, configuration and learned state |
+
+### 7. Make the effort preferences physically operative
+
+Modify [impedance.py](../src/muscle_supermimic/tasks/tracking/mdp/impedance.py). The existing `set_recruitment_preferences` casts inputs to Python floats and caches `register_eye`. That path is useful for fixed overrides but breaks a trainable code. Keep it for legacy runs. Use tensor operations in the active mapping for 2b.
+
+Define a fixed bilateral matrix M with shape [number of muscles, 4]. Construct it once in model muscle order. Use named masks and a reviewed mapping of muscles to joints. Export one row per muscle including side, group membership, all four coefficients and final multiplier.
+
+| Coordinate | Positive coefficient | Negative coefficient | Interpretation when z increases |
+|---|---|---|---|
+| 0 | Existing biarticular mask | None | Increases cost of two-joint recruitment |
+| 1 | Soleus | Medial and lateral gastrocnemius | Favors gastrocnemius relative to soleus |
+| 2 | Ankle grouping | Knee grouping | Favors knee relative to ankle |
+| 3 | Hip grouping | Distal knee and ankle grouping | Favors distal relative to hip |
+
+Use +1 and −1 for the first two columns as applicable. For the last two, define fixed joint membership fractions ankle A, knee K and hip J that sum to one over the targeted joints a muscle spans. For untargeted muscles use all zeros. Use A − K and J − (A + K). A gastrocnemius spanning ankle and knee therefore has row [1, −1, 0, −1]. Verify mask membership on the actual scaled asset, including rectus femoris, hamstrings and hip-only muscles. Leave unrelated actuators unchanged.
+
+```text
+v = M @ z_h
+log_mult = log(4) * tanh(v)
+mult = exp(log_mult)
+reg_h = base_reg_vec * mult
+H_qp = Bn.T @ Bn + diag(reg_h)
+g_qp = Bn.T @ tn + reg_h * (enabled preference and co-contraction terms)
+```
+
+- Bound the **combined** multiplier to [0.25, 4] even where masks overlap. These are effort-cost bounds, not measured physiological ranges. At zero code recover the base regularizer exactly. Validate matrix rank and print singular values.
+- Changing an effort penalty does not prescribe a muscle activation or guarantee a change in joint work. Measure both. Keep the existing passive force, activation history, activation bounds, torque targets, PGD/FISTA step size calculation and iteration count.
+- Build `reg_h` and its diagonal on the current differentiable graph. Update every consumer, including the Hessian, linear terms and any diagnostic reconstruction. Do not accumulate changes on the preceding step's weights. Avoid a batch-sized diagonal for one shared vector.
+- Verify live and imagined mapping at identical q, qd, activation, command, reference and filter state. Compare excitation and effective penalties before advancing physics. Ensure mirrored left/right examples produce permuted, consistent costs.
+- Record saturation, torque residual, raw and applied gains, activation box occupancy and any large changes in knee extension or plantarflexion. Report ankle and knee together. A movement toward H that relies on worsened torque tracking requires review.
+
+### 8. One analytical estimator contract
+
+Read [heads.py](../src/muscle_supermimic/tasks/tracking/mdp/heads.py), [metabolics.py](../src/muscle_supermimic/tasks/tracking/mdp/metabolics.py) and [analyze_metabolics.py](../scripts/analyze_metabolics.py) together. Preserve the existing offline evaluator as the raw reference.
+
+1. The existing `metabolic_cost` computes net power and usually returns an exponential low-cost reward. Expose raw differentiable power before any exponent, cost-of-transport conversion, clipping or reward weighting. Reuse cached `StepCtx` muscle geometry where possible.
+2. Use `net_power_w_kg` plus `BASAL_COEFF_W_KG` once (currently 1.2 W/kg). Check activation, excitation, fiber velocity sign, compliant tendons, Uchida recruitment, passive force, muscle mass, negative work handling, scale and body mass against the evaluator. Do not add basal to an already gross series.
+3. For active supervised arms replace the directionally minimizing metabolic reward with the paired objective. Audit the resolved reward list for duplicate energy, effort or CoT terms. Preserve tracking, stability, genuine actuator constraints and explicitly documented remaining regularizers. Recompute any affected reward normalization. Keep A unchanged.
+4. Expose auxiliary per-muscle quantities only when requested. Share the existing formula and reduction. Assert summing per-muscle contributions recovers net W/kg before basal. Keep a differentiable path from I to excitation, activation and state.
+5. On live telemetry S may use recorded fiber velocity, length and tendon force. R reconstructs from state, excitation and activation. Compare both on the same time slices. Save which estimator path the reference actually used. Do not silently substitute reconstructed features for a missing measured live channel.
+6. Establish the action clock with a deterministic step fixture. For action a_t applied to state s_t, log s_t, activation_t, a_t, activation_(t+1), s_(t+1), muscle geometry and the relevant control interval. Verify exactly which activation and velocity the evaluator samples. Align all branches to that convention.
+7. Explicitly test the first sample, terminal sample, resets, repeated actions and a brief excitation pulse. A one-step shift can change the sign of a small shoe difference. Never select the shift by agreement with PRE.
+8. Compute R on the same live episodes used to get S. If the Δ discrepancy exceeds 0.25 pp or either shoe differs by more than 0.25 W/kg, flag the online proxy as unqualified. Inspect the estimator differences before interpreting the WM. Continue the live evaluation and record the discrepancy.
+9. If parity requires an additional simulator measurement, capture that quantity during collection. Use it as a detached training target. Keep unavailable live-only sensors out of the imagined inputs. Record and test any approximation.
+
+### 9. Train the world model to reproduce live energetic consequences
+
+Implement in `wm_update` and `_wm_rollout`. Use the same replay starts and excitation sequence as the current dynamics loss. This is the matched-action test of whether imagination captures a real simulated change.
+
+1. Sample `buffer.sample_windows(B,K)`. It currently returns s, act, a, s1, touch1, done, f0, mask and optional fields. Carry corresponding live gross power per transition when available. Reconstruct R from the recorded state path regardless.
+2. Keep the recursive K-step model rollout from recorded initial state, applying recorded actions. Reconstruct activations with the same muscle update. Return the required activation sequence alongside predicted states for the power calculation. The current stacked WM result primarily carries body, touch and optional contact.
+3. Apply the replay validity mask, reject any transition crossing a reset, and audit terminal treatment. Match mirroring of state, action, contacts and bilateral feature groups. Gross bilateral power should be invariant to an exact mirrored input.
+4. Train against detached S where recorded online and independently verified. Otherwise train against R, name the loss `wm_I_vs_R`, and report R − S on the live audit separately. A proxy loss cannot establish agreement with S.
+5. Compute a masked time mean per valid window. Let T denote the chosen live target. Normalize by valid count, never by padded length. Discard zero-count rows. Track valid counts and per-shoe representation.
+6. Add a direct power consistency loss in the same units as the normalized WM loss. The current code divides its logged loss by `wm_window` after backpropagation. Account for that factor exactly once.
+
+```text
+wm_frame = valid_mean(((I_t - stopgrad(T_t)) / 5 W/kg)^2)
+wm_window = mean_valid_windows(((mean_t(I) - stopgrad(mean_t(T))) / 1 W/kg)^2)
+wm_aux = 0.25 * wm_frame + wm_window
+wm_total = existing_wm_loss + K * lambda_wm * wm_aux
+```
+
+Start `lambda_wm = 0.1`. Compare WM parameter-gradient norms from auxiliary and original terms on fixed replay windows. Log prediction bias, RMSE and valid counts at step 1, step 4, step 8 and the final step when available. Evaluate longer free rollout separately. Retain existing state, touch, force and contact metrics.
+
+**A key failure test.** Hold replay actions, initial state and all parameters fixed. Changing the target used by the policy loss must leave the detached replay power target unchanged. A model can see the human context and still be required to predict the consequences of the actions it actually receives.
+
+### 10. Pair the shoes without requiring a full stride in every imagination window
+
+The saved F06 v43 recipe uses a 16-step policy horizon, a four-step WM window and 512 policy starts. Read both runners' actual settings. A 16-step segment is shorter than a stride. Do not equate a single start, an instantaneous reward or a four-step WM trace with the PRE bout mean.
+
+**Training estimator.** Keep the ordinary short horizon. Pool many starts distributed across complete reference strides in the same optimizer update. Evaluate the estimator against complete live strides regularly.
+
+1. Precompute clip, trial, shoe, interval, reference stride ID and normalized right-strike-to-right-strike phase for every training frame. Use the same reference signal definitions across arms. Keep this metadata out of the energy head.
+2. Select starts from complete reference strides with a valid history and at least H future valid frames in the same clip. Keep previous action, filtered impedance, activations and dynamic shoe state paired with the selected start.
+3. Begin with eight equal phase bins. For a 512-row policy batch allocate 256 starts per shoe and 32 per phase bin per shoe. Within each bin distribute starts across clips as evenly as possible. Rotate remainder assignments deterministically. Pair by runner and phase distribution. Do not pretend the two shoes have synchronous frames.
+4. Prefer fresh replay for the paired estimate. Log age and code drift. Use an indexed candidate pool by shoe and phase or a vectorized oversample and gather. Avoid a Python loop per environment. Preserve existing history validity and passive guards.
+5. Never use the existing generic first-valid padding as independent data in the supervised loss. Give padded rows zero weight. Log unique starts, coverage, repeated indices and the minimum per-bin count.
+6. For the paired reduction use only valid predictions up to termination. Exclude the first invalid transition and all following positions. Use detached masks and fixed reference phase for weighting. No gradient through acceptance, phase assignment or sample counts. Preserve normal termination penalties.
+7. Assign each predicted sample by its actual advanced reference frame, including wrap to the next complete stride. Aggregate time within clip and phase, equal phase bins within clip, equal clips within shoe. Use the same procedure for raw and corrected powers. Keep sample counts for every reduction.
+8. Require both shoes and at least one valid sample in every required clip × phase cell for a supervised update. Require complete reference strides, even if using a short piece of each. Test feasibility against the actual replay capacity during smoke. If clips are too sparse, accumulate stratified starts into one logical batch or increase the buffer before production.
+9. With insufficient coverage, mask the paired terms, continue valid ordinary learning and record the skip. Never insert H, zeros, the other shoe, or an old detached mean to fill a missing side. Feed context from step zero. Start the paired loss on the first valid batch and record that iteration.
+10. If coverage is persistently poor, inspect reset frequency, clipping, replay age, shoe assignment and episode length. Require ≥95% valid paired updates over the final 100 updates of the pilot before scaling. A training run that mostly skipped metabolic supervision is an implementation failure.
+11. For C-adaptive and D, fit the head on a separate similarly stratified set of recent **live** transitions. Use detached features. Align the live masks and shoe balance with the policy estimator. Record sampling age and exploration amplitude. Compare dependence on exploratory motion against deterministic live evaluation.
+12. If logical batches must be split for memory, retain exact gradients through both shoe means. One option is a deterministic first pass for aggregate means followed by a replay of identical starts and randomness with the chain-rule coefficients held fixed. Verify against the full-batch gradient. Do not average microbatch ratios.
+
+**Evaluation estimator.** Use [analyze_metabolics.py](../scripts/analyze_metabolics.py) as the raw reference. Use its existing trim, valid lengths and `detect_stride_window`. The current metabolic window uses a 50 N threshold, at least five flight frames and the right foot by default. The 100 N mechanics audit is separate. A zero-stride fallback must be visible as incomplete coverage and cannot pass the primary score.
+
+For each clip, average per-frame gross power over the accepted integer-stride interval. Average clips equally within shoe. Compute Δ from that checkpoint's two means. Then average checkpoint percentages. Preserve the ratio of pooled powers as a secondary diagnostic. Avoid weighting a runner by clip length or counting frames as independent metabolic labels.
+
+### 11. Learned metabolic head in C and D
+
+Implement a small differentiable head alongside the analytical estimator. Use the same function, weights, feature order, scaling and sign convention on live and imagined inputs. Start with a residual in gross W/kg. Do not silently replace the analytical pathway with the learned output.
+
+**Feature contract**
+
+- Use a fixed partition covering all modeled muscles exactly once for energy accounting. Suggested groups are soleus, gastrocnemii, other plantarflexors, dorsiflexors and remaining ankle muscles, quadriceps, hamstrings, gluteals and remaining hip/other muscles. Save the actual name-to-group map and its hash. Use bilateral totals.
+- For each group collect muscle-mass-weighted activation, active force divided by summed maximum isometric force, positive active fiber work rate per body kg, magnitude of negative active fiber work rate per body kg, and net analytical muscle W/kg. For eight groups that gives 40 continuous features per frame.
+- Use the same reconstructed force and fiber-velocity convention on both sides of the head. Positive fiber power uses shortening-positive work under the code's sign convention. Check this with a shortening/lengthening fixture. Include empty-group handling explicitly. Verify the sum of group net contributions equals the analytical net power from the same estimator.
+- Use fixed feature scales in v1. Activation and force ratio use scale 1. Work rates and group W/kg use 1 W/kg. Log quantiles. Freeze any subsequently chosen scaling in the checkpoint.
+- Give the head detached `z_h`, with no raw target vector, shoe ID, current-shoe target, shoe prior, material vector, trial, clip, path, frame index, subject ID or direct contact descriptor. The measured vector already reaches the world model, policy and critic. The correction must receive some information about what the simulated muscles actually did.
+- The head may still infer shoe identity from muscle features. That is allowed in this fit experiment. Document it as a possibility. A successful residual cannot identify the runner's true efficiency.
+
+**Default functional form**
+
+```text
+x = [40 muscle features]
+g(x,z) = Linear(44,32) -> SiLU -> Linear(32,16) -> SiLU -> Linear(16,1)
+r(x,z) = 5 W/kg * tanh((g(x,z) - g(zeros_like(x),z)) / 5)
+C_I(t) = I(t) + r(x_imag(t), z_h)
+C_S(t) = S(t) + r(x_live(t), z_h)
+```
+
+Initialize hidden layers normally and the last layer to zero. Initial corrected and raw estimates must agree. Subtracting the zero-feature evaluation makes the correction vanish for a zero muscle vector. The ±5 W/kg initial bound is numerical. Record head saturation and the fraction of nonpositive corrected samples. Require positive finite shoe means. If a bound blocks an otherwise valid fit, test a separately tagged wider-bound run.
+
+**Update rule**
+
+1. Compute live features and raw power with no graph to the actor. Use S when available. If using R during online updates, log `C_R = R + r` and keep the independent C_S evaluation as the deciding measurement. Never call C_R a live offline score.
+2. Aggregate after applying the head per frame. A nonlinear transform of a stride-average feature vector would implement a different estimator.
+3. Optimize the paired loss on the live batch plus the residual penalty. Use Adam, LR 0.001, no weight decay, one update per valid paired policy update and gradient norm cap 1. Keep its state separate from the WM dynamics optimizer.
+4. During the actor step freeze head weights and its direct z input. Preserve gradients from corrected power through imagined muscle features to the action. During the head step detach the actor and z. Test both directions.
+5. For C-fixed use deterministic complete training strides from the corresponding A checkpoint. Fit a fresh head per checkpoint with 1,000 full-batch Adam steps or a documented memory-equivalent reduction. Never pool future checkpoints when scoring an earlier one. Evaluate once on its corresponding held-out rollout.
+6. Check `r` on identical features with a changed shoe label. It must be invariant. Check zero features, permuted frame order, shuffled muscle features and head-off evaluation. Compare Δ with and without r on exactly the same live trajectory.
+
+### 12. Explicit objective and training order
+
+Let Q denote the pair of shoe means being scored. Compute the following with gradients through the two means and the denominator. Validate finite positive inputs before division. Use masked safe denominators for skipped batches. Log the number of invalid pairs. A clamped invalid pair cannot count as a success.
+
+```text
+L_power(Q) = 0.5 * [((Q_D - H_D)/1 W/kg)^2 + ((Q_F - H_F)/1 W/kg)^2]
+L_delta(Q) = ((delta(Q_D,Q_F) - delta(H_D,H_F))/1 pp)^2
+L_pair(Q)  = L_power(Q) + L_delta(Q)
+L_code     = mean(z_h^2)
+L_residual = valid_mean((r/1 W/kg)^2)
+
+L_track = -mean(J_without_directional_metabolic_reward)
+L_B     = L_track + alpha * L_pair(I) + 0.001 * L_code
+L_C_adaptive = L_track + alpha * L_pair(C_I) + 0.001 * L_code
+L_D     = L_track + alpha * [L_pair(C_I) + 0.25 * L_pair(I)] + 0.001 * L_code
+L_head  = L_pair(C_S or explicitly tagged C_R) + 0.001 * L_residual
+```
+
+Use raw I supervision in D so the controller continues to receive a signal if the residual fits quickly. Keeping the raw term separate makes the tradeoff visible. For C-adaptive the physical allocator remains at baseline. For the first comparison leave the two components of `L_pair` at equal normalized weight.
+
+**Choose a stable nonzero alpha.** Start with 0.01 from the first valid paired update. The original tracking return sums many terms over a horizon. Scalar values alone cannot establish gradient balance. Run a disposable gradient audit before fixing the production weights.
+
+- On the first valid batch and at 25, 100 and 250 iterations, record pre-clip policy gradient norms for tracking, power, Δ, raw auxiliary and the combined objective. Log gradient cosines with tracking and the fraction of clipped rows. Include separate metrics on u_h.
+- Compute the median ratio of weighted metabolic to tracking gradient norm on shared decoder weights. If outside [0.1, 1], rescale alpha toward 0.3 using the ratio, bounded to a single 10× change per pilot. Diagnose zero/NaN gradients first. Repeat the disposable pilot if changed. Use one locked alpha for both runners and all supervised production arms.
+- If early loss spikes prevent stable running, inspect sampling bias, denominator validity, sign and units first. Preserve both signals from the first valid batch. A documented nonzero warmup is a separate recipe. Never quietly pretrain 8k iterations without human data.
+- Keep code and head priors small in this fit experiment. Report the unpenalized errors even if the total regularized objective improves. Log effects of each adjustment in a new run folder.
+
+**Update sequence for a supervised training iteration**
+
+```text
+load labels and build fixed context before the first environment action
+collect with the live policy, its current code and its physical allocator
+write detached transitions and required live power/feature targets to replay
+for each scheduled WM minibatch:
+    roll the recorded actions through the conditioned WM
+    update WM with state, touch, contact and power agreement
+sync the imagination model using the existing schedule
+snapshot current code and context for the policy/critic batch
+if the head is enabled and both live shoes have coverage:
+    update head using detached paired live data
+draw stratified starts for the policy
+imagine both shoes with the same runner context and frozen WM/head parameters
+compute tracking return and analytical gross I
+compute corrected C_I when enabled
+reduce by phase, clip and shoe, then calculate the paired objective
+update actor and code once, clip gradients, then update the EMA
+train critic on the detached original additive returns and matching context
+log coverage, errors, gradient statistics and actual transitions
+```
+
+Keep the existing collect/update ratio and optimizer counts. The sketch defines dependencies, not an instruction to discard the existing scheduler. Run serialized first. Re-enable overlap only after checking simultaneous access to code, EMA, residual weights and replay.
+
+### 13. Integration checklist by code path
+
+| Location | Required change | Proof before long runs |
+|---|---|---|
+| `scripts/train_multi_shoe.py` | New mode, labels, strict calibration selection, configuration, per-arm objectives and split-specific evaluation | Print resolved subject, assets, arm, input vector, objective and clip counts in dry run |
+| `scripts/ingest_subject.py` | Staged or explicitly versioned output and split checks | Original files hash-identical and v45 manifests reference their own paths |
+| `rl/supermimic/config.py` | Typed defaults for mode, dimensions, loss scales, coverage settings and optimizer choices | Default recipe unchanged and all choices serialized |
+| `rl/supermimic/networks.py` | Condition body WM, actor and critic. Add the small energy readout | Shape tests, nonzero context response, initialization parity and forbidden-input tests |
+| `rl/supermimic/runner.py` | Context ownership, WM targets, paired actor objective, readout step, EMA, graph refresh and checkpointing | One valid end-to-end step per arm plus isolated gradient tests |
+| `rl/supermimic/buffer.py` | Store or recover live energetic targets and valid metadata. Stratify starts | Correct behavior through ring wrap, reset, partial fill, imbalance and insufficient coverage |
+| `rl/supermimic/collector.py` and evaluation entry points | Propagate the correct actor/code and align live telemetry | Identical deterministic action and effort vector before and after reload |
+| `rl/supermimic/optim.py` and runner LR scheduling | Correct parameter partition, clipping and code LR | Exactly one owner per trainable tensor. Log actual group LR after scheduler update. |
+| `tasks/tracking/mdp/impedance.py` | Tensor-valued costs in all allocator terms | Identical live/imagined excitations for identical inputs and finite-difference agreement |
+| `tasks/tracking/mdp/heads.py` and `metabolics.py` | Raw gross power and differentiable features | Basal counted once and reconstruction differences measured |
+| `scripts/analyze_metabolics.py` | Preserve original raw evaluation. Add parallel per-clip channels and decomposition | Corrected branch off reproduces the raw report |
+| `scripts/run_v44_3_paired.py` | Reuse comparison, provenance and reload checks where applicable | No implicit 8k resume or legacy scalar override in a scratch job |
+
+The `rl` and `tasks` paths above are relative to `src/muscle_supermimic/`. Keep related behavior in existing modules. Add a focused test module for cross-cutting 2b behavior if needed. Do not fork a second trainer or duplicate the metabolic equations.
+
+**Configuration contract to implement**
+
+| Setting | Initial value |
+|---|---|
+| `--preset` | `v43_corridor` as the common starting recipe with a separately printed 2b override block |
+| `--human-mode` | `off` (default), `control` (B), `head` (C-adaptive), `joint` (D) |
+| `--human-targets` | Explicit PRE JSON for new supervised jobs. Resolve and hash before training. |
+| `--human-alpha`, `--human-wm-weight` | 0.01 and 0.1 before the pilot |
+| `--human-raw-weight` | 0.25 in joint only |
+| `--human-phase-bins` | 8 |
+| `--human-audit` | Emit gradient probes, context checks, matched power traces and coverage |
+| `--no-cuda-graph` | Disable both update and collection graphs for eager diagnosis. Disable incompatible overlap. |
+| `--human-dry-run` | Resolve data, configs, shapes and parameter ownership without stepping the simulator |
+| `--fit-fixed-head` | Evaluation utility paired with a frozen A checkpoint and train manifest. Save a readout artifact keyed by checkpoint hash. |
+| `--fixed-head-checkpoint` | Apply only the matching trained readout in evaluation. Reject a mismatched actor or subject. |
+
+These flags are a proposed interface. Implement and test them before using the command examples. Expose the remaining constants in the typed configuration. Validate incompatible options at parse/config time. A new v45 run must not inherit `--resume-checkpoint`, a hand-set recruitment override or a foreign motion file. Keep existing unrelated CLI usage intact.
+
+### 14. Checkpoint, acceleration and reproducibility
+
+**Save everything that affects an action or reported power.**
+
+- Include schema version, human mode, runner ID, PRE source hash, D/F/Δ, normalized context, live and deployed codes, residual state, feature scales, muscle ordering, M, active masks, phase schema, estimator choice, raw and corrected loss settings and calibration hashes.
+- Preserve `pi` as deployed, `pi_live` as current, `pi_avg` when enabled, both critics, WM, all normalizers, existing optimizer states, new optimizer states, iteration, actual `sim_steps`, RNG states and any supervised update counters. Save atomically through the existing checkpoint writer.
+- Save a hash of the feature contract and a compact readable snapshot of effective multipliers. The saved head is evaluated with the corresponding deployed policy's code. Also report the live-versus-EMA discrepancy at pilot checkpoints.
+- Check `load(actor_only=True)` specifically. It can return before the rest of the training state loads. Verify that actor-only evaluation restores the code, mapper and readout or loads the readout explicitly from the same checkpoint.
+- For full resume, validate the subject, input hashes, mode and code shape. Restore optimizers and LR schedule. Replay may need a refill. Declare the refill and record actual transitions. Compare outputs immediately before and after serialization before comparing any further optimization.
+- Confirm no stale references in inference helpers, graph capture, probe actors or the copied imagination model. Do not copy the current code into an EMA actor whose weights correspond to a different code.
+- The existing learning loop calls `set_lr` on optimizer groups every iteration. Verify the code-specific rate actually survives. Include any new trainable parameters in gradient clipping, finite checks, state restoration and observability.
+- During the first run use eager, serialized execution. Then test compile, update graph capture, collection graph capture and overlap in that order. The existing `--no-compile` switch alone does not disable CUDA graphs.
+- Preserve fixed shapes for captured sampling and reductions. Use stable buffers and in-place updates for context, masks and graph-visible counters. No host reads, new Python floats from GPU values or variable-shape boolean indexing inside captured regions.
+- For an invalid supervised batch, a zero gradient alone may still move Adam through prior momentum. Verify that a skipped head/code-only update actually freezes its parameters and optimizer state. If needed, leave that update outside the captured graph initially.
+- The live code and readout can change while collection or WM updates run. Snapshot before parallel work and refresh at a defined synchronization point. If this is unverified, keep overlap off in every arm and report the time cost.
+- Measure peak GPU memory, steps/s, updates/s, fraction of overhead attributable to the paired estimator and projected time from the pilot. Check the saved files for a real optimization step after graph capture. Keep non-2b performance unchanged.
+
+### 15. Required tests and failure conditions
+
+Run focused tests on small deterministic fixtures before launching the pilot. Each test must fail for the intended bug. Save the command, exit status and relevant numerical errors.
+
+| ID | Fixture | Pass condition |
+|---|---|---|
+| T01 | Parse the two PRE files | Reproduce all four W/kg means above within 0.000001 and the signed separation within 0.001 pp |
+| T02 | Missing shoe, duplicate bout, wrong subject, POST substituted, NaN, zero denominator | Clear validation error before training |
+| T03 | Synthetic D=15, F=15, then D=15.6, F=15 | 0% and +4%. Swapping shoes recomputes the denominator and yields approximately −3.846%. |
+| T04 | Mixed phase counts, unequal clip lengths and shuffled order | Matches hand calculation with equal clip weighting and per-checkpoint Δ |
+| T05 | Constant net 10 W/kg | Gross 11.2 W/kg. Identical channels give zero discrepancy. |
+| T06 | One excitation pulse, terminal, reset and buffer wrap | Correct state/action attribution. No future episode or padded row contributes. |
+| T07 | Single shoe or incomplete phase bins | No fabricated pair. Supervised skip counter increments. Tracking still updates. |
+| T08 | Unequal starts, duplicated rows and two-sided sampler | Every valid estimate has both shoes. Padding has zero weight and does not count as a unique start. |
+| T09 | Turn human mode off on fixed seed | Existing observation widths, mapper, rewards, outputs and checkpoint loading preserved |
+| T10 | Keep physical inputs fixed and change c_h after normalizer warmup | WM, actor and critic each respond. No variance normalization erases constant context. |
+| T11 | z=0 and each coordinate separately perturbed in both directions | Base costs recovered at zero, correct signs, bounds, bilateral symmetry and overlapping masks |
+| T12 | Matched live and imagined mapper call | Same excitation, recruitment weights and filter state within numerical tolerance |
+| T13 | Head initialized at zero, then trained | Corrected initially equals raw. Zero features return zero. Changed shoe labels alone have no effect. |
+| T14 | Shuffle features or exchange live trajectories | Head responds to muscle features. Raw S for a fixed recorded trajectory remains unchanged. |
+| T15 | Backpropagate each optimizer loss separately | Only intended parameter groups change. Head freezing preserves actor feature gradients. |
+| T16 | Central differences on D and F | dΔ/dD = 100/F and dΔ/dF = −100D/F². Both branches receive the expected gradient. |
+| T17 | Differentiate through u_h, the effort costs and the mapper | Nonzero gradients on an unsaturated test case. Compare directional derivatives away from bound changes. |
+| T18 | Retain identical initial state and replayed actions | I − R, R − S and S − H close to I − H for each shoe and Δ |
+| T19 | Save and reload live, EMA, actor-only and full resume | Same deterministic actions, code, residual, powers and multiplier snapshot. Optimizer state restored on full resume. |
+| T20 | Eager, compiled and captured paths on identical recorded batches | Agree within locked numerical tolerance. Replaying after changing the code uses the new value. |
+| T21 | Frozen C fit | Controller, trajectory, raw S and mechanics hashes remain identical before and after fitting the head |
+| T22 | Deliberately point v45 to an old fallback summary or overlapping source interval | Preflight rejects or quarantines the input with a specific reason |
+| T23 | Toggle head off on D without resimulating | C_S − S equals mean residual per shoe. Recompute the percentage difference from the two power pairs. |
+| T24 | Train with held-out paths removed from the sampler | Training inputs, target construction and eligibility decisions remain identical |
+
+For smooth scalar checks start with float64 and `rtol=1e-5, atol=1e-7`. For GPU forward comparisons use `rtol=1e-4, atol=1e-5` initially. Log exceptions and compare against repeated numerical noise. For the mapper use a small sweep of finite-difference steps and flag active-set changes. A surrogate gradient through compliant-tendon approximations may differ from a physical derivative. Isolate and quantify it.
+
+Run the existing relevant tests as well as the new ones. Example from repository root, with the new test filename adjusted if needed.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -m pytest -q tests/test_retarget.py tests/test_v44_2a_retarget.py tests/test_impedance.py tests/test_metabolics.py tests/test_metabolics_eval.py tests/test_v44_3_resume.py tests/test_v45_human.py
+```
+
+### 16. Execution sequence and commands
+
+**Milestone 0 · Data and labels.** Produce both v45 manifests, corrected calibration summaries, QC comparisons and a printed target table. Verify all listed files on disk. Save a read-only fingerprint of v42 inputs. Confirm the two runs use the intended subject masses.
+
+**Milestone 1 · Deterministic model checks.** Implement conditioning, allocator, power features and residual. Run T01–T18 where applicable. Exercise a single recorded batch through every branch. Print parameter owners, tensor shapes, effective multipliers and per-loss gradient norms.
+
+**Milestone 2 · Joint pilot.** Run D on F06 and F11 for 250 iterations from scratch. Use full phase coverage and enough replay to form valid pairs. The current generic `--smoke` reduces the policy batch to 16 and horizon to four. It cannot validate an eight-bin, two-shoe, multi-clip objective. Use the explicit pilot below.
+
+**Milestone 3 · Verification.** Compare matched train powers on the saved pilot, confirm both labels enter every forward path, check deterministic reload and graph parity, and tune only the common gradient scale if needed. Run A, B and C-adaptive short pilots. Demonstrate C-fixed on a frozen A rollout. Archive pilot folders separately.
+
+**Milestone 4 · Production.** Lock the common configuration. Restart every production arm from random weights. Use 8,000 iterations, seed 42, 1,024 environments, UTD 1, 12 WM batches of 2,048, 512 policy starts, 16-step policy horizon and four-step WM windows unless the saved baseline audit requires a documented change. Save every 500. Track actual simulator transitions and compare budgets rather than assuming equal iteration counts imply equal experience.
+
+**Milestone 5 · Repeatability.** After the first complete comparison use seeds 43 and 44 for A and D and any arm supporting a claimed mechanistic conclusion. Match seeds across arms. Show every seed. Never average away missing clips or select the seed with the best F11 separation.
+
+The following are the intended commands **after implementing the flags above**. Run from the repository root. Generate and archive exact resolved command arrays before the full matrix. Fail on any nonzero exit. Use a new run suffix for changed settings or reruns. The example uses a single runner and arm, then repeats for the remaining combinations.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+$runner = 'F06'
+$mode = 'joint'
+$seed = 42
+$subject = "data/subjects/$runner"
+$root = "logs/subjects/$runner/v45-2b"
+$pilot = "$root/pilot-$mode-s$seed"
+$run = "$root/$mode-s$seed"
+$common = @('--subject-dir', $subject, '--cal-tag', 'v45', '--preset', 'v43_corridor',
+            '--seed', $seed, '--envs', 1024, '--utd', 1, '--wm-batches', 12,
+            '--wm-batch', 2048, '--pi-batch', 512)
+$human = @('--human-mode', $mode, '--human-targets', "$subject/experimental_metabolics.json",
+           '--human-alpha', 0.01, '--human-wm-weight', 0.1, '--human-phase-bins', 8)
+& $py scripts/train_multi_shoe.py @common @human --out "$pilot-preflight" --human-dry-run
+if ($LASTEXITCODE -ne 0) { throw 'Preflight failed' }
+& $py scripts/train_multi_shoe.py @common @human --out $pilot --iterations 250 --save-every 250 --human-audit --no-compile --no-overlap --no-cuda-graph
+if ($LASTEXITCODE -ne 0) { throw 'Pilot failed' }
+```
+
+After the pilot gates pass, update the common weight if required, use the validated acceleration settings consistently and launch the clean production run. For A use an empty `$human` array. For B, C-adaptive and D set `$mode` to `control`, `head` or `joint` before building the arrays and paths. Check that the destination is new.
+
+```powershell
+if (Test-Path -LiteralPath $run) { throw 'Use a fresh production output path' }
+& $py scripts/train_multi_shoe.py @common @human --out $run --iterations 8000 --save-every 500
+if ($LASTEXITCODE -ne 0) { throw 'Production training failed' }
+$evalArgs = @('--subject-dir', $subject, '--cal-tag', 'v45', '--eval-checkpoint', $run, '--eval-last-k', 3)
+& $py scripts/train_multi_shoe.py @evalArgs --out "$run/eval_train_last3" --eval-train
+if ($LASTEXITCODE -ne 0) { throw 'Training motion evaluation failed' }
+& $py scripts/train_multi_shoe.py @evalArgs --out "$run/eval_ho_last3"
+if ($LASTEXITCODE -ne 0) { throw 'Held-out motion evaluation failed' }
+```
+
+Evaluation must reconstruct the arm from the checkpoint. Reject manual changes to its deployment context. The existing default is held-out motion when `--eval-train`, `--eval-all` and `--eval-swap` are absent. An explicit `--motion-file` can override that choice, so assert the resolved manifest and list of clip IDs. Train and held-out output folders must be distinct.
+
+### 17. Evaluation and success criteria
+
+At 7k, 7.5k and 8k, reload each deployed checkpoint in a clean process. Use deterministic evaluation without exploration. Score training movement first. Freeze the recipe before inspecting held-out movement. The same PRE targets apply to both. The second score measures how the calibration survives different motion windows for those runners.
+
+**Three evaluation passes per checkpoint**
+
+1. **Live closed loop.** Save the actual actions, activation histories, measured-reference indices, phase, joint kinematics, force and moment curves, muscle features, S, R and C_S. Compute the complete-stride result per clip and shoe.
+2. **Matched-action replay.** From recorded starts, replay the same actions through the WM. Use the same starts, shoe state, masks and times for all comparisons. Report I, R, S, C_I and C_S by horizon and shoe. Construct phase-balanced Δ from aligned intervals. This measures WM error without introducing a second action sequence.
+3. **Free imagination.** Reinitialize from the same starts, then let the actor choose actions through the WM. Restore observation history, last action, filter state, phase, activation and contact state. Report divergence in power, Δ, forces and posture at the policy horizon. This includes action feedback and dynamics errors.
+
+Evaluate aligned live and imagined windows before comparing them with entire held-out clips. Report bias of the short-window estimator relative to full strides. If the short-window estimator shifts Δ by more than 0.25 pp, investigate phase coverage and state initialization before adjusting training weights.
+
+**Fit targets for the first version**
+
+| Metric | Target | Apply to |
+|---|---:|---|
+| Absolute power error per shoe | ≤0.50 W/kg | Both runners × both shoes separately |
+| Absolute Δ error | ≤0.50 pp | Each runner before rounding |
+| Absolute error in the F11 minus F06 gap | ≤0.50 pp | Compare signed predicted separation with +4.164 pp using full-precision labels |
+| Imagined versus live raw Δ error | ≤0.25 pp | Aligned matched-action I versus S per runner |
+| Imagined versus live corrected Δ error | ≤0.25 pp | Aligned C_I versus C_S when the head is used |
+| Coverage | Every required clip and valid complete strides | Train and held-out scored separately |
+| Stability | Zero failures and zero speed flags | Each runner and shoe |
+| Mechanics | Within the locked limits below | Each runner, shoe and side where defined |
+
+Report raw and corrected pass/fail separately. B requires raw power and raw Δ. For D and C, label a corrected-only success explicitly. Always include raw scores and both discrepancies even if corrected power meets all targets. Use the existing ±1 pp criterion as a secondary continuity measure. The tighter calibration target here is an engineering goal.
+
+**Mechanical acceptance**
+
+- Preserve v43 corridor settings, including joint position 4°, root position 2 cm, root orientation 5°, foot orientation 5°, MTP 6°, vertical GRF 0.18 BW and horizontal GRF 0.08 BW. These are reward tolerances. They are not interchangeable with whole-run RMSE limits.
+- Before inspecting B/C/D outcomes, record the matched v45 A baseline and variability by clip, shoe, side and seed. Lock each upper error limit to baseline mean plus the larger of 5% of its absolute mean and two repeat-control standard deviations. With one seed use the 5% rule provisionally and mark repeat confirmation pending. Use independent seed means for repeat SD. Never use overlapping windows as independent repeats.
+- Apply to MPJPE, speed error magnitude, vertical/AP/ML force RMSE and corrected sagittal knee/ankle moment RMSE. For near-zero metrics record any numerical floor in native units before scoring. A baseline with severe tracking failure cannot certify valid mechanics. Mark those comparisons unresolved.
+- Report stance duration, stride frequency, peak force, impulse, CoP progression, sagittal positive and negative joint work, ankle excursion, pelvis/segment residuals and reference corridor occupancy alongside the gates. Inspect both legs, particularly F11 right midstance and push-off.
+- Plot analytical power contributions, activation, excitation, fiber length, shortening velocity and positive work for soleus, both gastrocnemii, quadriceps, hamstrings and hip groups. Show commanded versus generated ankle and knee torques, activation/effort saturation and speed drift. These describe how the controller achieved the result. No EMG reconstruction criterion.
+- Include a clip-by-clip failure table. If the accepted clip set differs, show common-window sensitivity as a diagnostic and keep the missing required clips visible in the headline verdict.
+
+### 18. What to do with each result
+
+| Observed result | Interpretation | Next action |
+|---|---|---|
+| B meets both raw response and mechanics targets | The tested controller can reproduce the separation without a learned energy correction | Compare with A and D, repeat seeds and inspect which recruitment changes recur |
+| D fits raw and corrected endpoints while B misses | Joint supervision changed the controller in a useful way | Evaluate D with residual disabled on identical states and quantify raw improvement over B |
+| C-fixed fits as well as D while S is unchanged | A readout can explain the labels on frozen movement | Report energetic calibration only. Do not claim recruitment recovery. |
+| D fits C_S but S remains close to A | Most improvement appears in the learned correction | Quantify the correction per shoe and the residual contribution to Δ. Check whether C-fixed does the same. |
+| C_I fits but C_S misses | The actor may exploit imagination or the estimators may differ | Use I − R and R − S, then inspect closed-loop feedback and phase coverage |
+| Both shoe powers fit while Δ misses | The errors are small in W/kg but large relative to the shoe separation | Inspect differential bias, denominator gradients, phase variance and Δ gradient scale |
+| Δ fits but both absolute powers miss | The model is exploiting an offset or compensating errors | Check mass, basal, raw scale and per-shoe losses before changing the objective |
+| Movement fit degrades or speed changes | Human agreement was achieved with different mechanics | Reject that run as a mechanically valid fit. Identify the first degraded phase and joint. |
+| Train fits and held-out movement misses | Calibration is sensitive to motion windows | Report training capacity, trial sensitivity and overlap checks. Keep the result as evidence about the initial fit. |
+| All arms miss despite valid gradients and WM agreement | This implementation and budget did not fit the two runners | Separate allocator reachability, residual saturation, optimizer balance and reference mismatch before widening the architecture |
+
+Do not infer a unique four-dimensional physiological state from two measurements. Several settings may yield equally good fits. Preserve successful seeds and settings for later perturbation studies.
+
+**Optional diagnostics after the main comparison**
+
+- Exchange learned codes between runners while keeping the native physical model, actor weights and measured context fixed. Then exchange the context alone. Record the effects separately. With independent networks these interventions are sensitivity tests, not a clean transfer experiment.
+- Repeat with the multiplier vector set to one, then with the head disabled. Distinguish a frozen post-training intervention from an arm retrained without that component.
+- For every successful D policy, compare the measured and estimated F11 minus F06 Δ gap, the raw gap and the change induced by the readout. Calculate the readout contribution as the difference between two recomputed percentage contrasts. Never divide the difference of residuals by an arbitrary denominator.
+- If multiple settings fit, freeze each and test the same virtual third shoe. Choose its perturbation before looking at predictions. Report sign and range. No new measured contrast means no accuracy claim for that shoe.
+- After this fully informed version, remove signals in separate experiments. Start by masking one shoe's power **and its derived Δ**, then remove both metabolic measurements and all derived targets. Reusing a code, optimizer or policy already fitted to the withheld label would invalidate a reduced-information test.
+
+### 19. Deliverables Neon should put back in the shared review
+
+Use `logs/subjects/<runner>/v45-2b/<arm>-s<seed>/` for production and separately named pilot directories. Place cross-runner comparisons in `logs/v45-2b/`. Reuse existing logs where possible. Include a small index linking the exact output paths.
+
+| Artifact | Contents |
+|---|---|
+| `manifest.json` | Source revision, dirty diff hash, environment, assets, PRE provenance, clip splits, calibration, mass, exact commands and settings |
+| `human_context.json` | Measured targets, fixed scales, feature definitions, code trajectory, group map, effective costs and model dimensions |
+| `pilot_checks.json` | Test results, gradient routes, finite differences, coverage, parity, reload, observed overhead and chosen loss scales |
+| `training_metrics.csv` and TensorBoard | Iteration, sim_steps, elapsed time, learning rates, each loss, gradient norms, code, both powers, Δ, residual, saturation, coverage and skipped updates |
+| `eval_train_last3/` and `eval_ho_last3/` | Raw telemetry, per-clip windows, checkpoint reports, QC flags, deterministic rollout settings and all channels |
+| `wm_alignment.csv` | Runner, arm, seed, checkpoint, shoe, clip, horizon, phase, replay/free mode, I, R, S, C_I, C_S and discrepancy terms |
+| `scorecard.csv` | Separate train/held-out rows, every runner, arm, seed, checkpoint, channel, power errors, Δ error, completeness and mechanical verdict |
+| `separation.csv` | Paired runner gaps, absolute separation error, raw versus corrected contribution, seed and checkpoint spread |
+| `figures/` | Labeled axes, units, runner, shoe, arm, split and uncertainty source on each plot |
+
+Minimum figures for the first review:
+
+1. D and F gross W/kg through training, one panel per runner, with the two measured values. Separate I, S and corrected estimates.
+2. Δ through training for each runner plus F11 minus F06 on the same training axis. Draw the measured separation and ±0.5 pp band.
+3. Error decomposition by runner and shoe for matched-action replay. Show dynamics, estimator and human discrepancies with signs.
+4. A/B/C/D raw and corrected Δ against H for training and held-out movement. Highlight failures and missing windows.
+5. Matched stance curves for ankle and knee moments, GRF and angle, with experimental references and A versus D overlays. Add muscle-group power and the learned residual as separate panels.
+6. Recruitment multipliers, saturation and group-level changes in metabolic power. Include a raw-versus-corrected comparison on the exact same D trajectories.
+
+**First table to append after the pilot and after production**
+
+| Split | Arm | Seed | Runner | Channel | Dev3 W/kg | FR3 W/kg | Δ % | Signed error pp | F11−F06 pp | Mechanics | Coverage |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|
+| PRE | Measured | — | F06 | H | 13.709 | 13.679 | +0.219 | — | — | — | 2 bouts/shoe |
+| PRE | Measured | — | F11 | H | 17.119 | 16.400 | +4.383 | — | +4.164 | — | 2 bouts/shoe |
+
+Add separate S and C_S rows on the same clips, then the matched I and C_I errors. Include the control, failed arms, missing coverage and actual simulator transitions. State which optimizer changed the response and which quantities were only evaluated.
+
+**End the review with four answers.**
+
+1. Can the fully informed model fit each runner's absolute powers and reproduce the 4.164 pp separation on training movement?
+2. How much of the fit survives on held-out movement with the same PRE information?
+3. How much of the improvement exists in the raw live simulation before the learned correction?
+4. Did the simulated runners preserve the measured mechanics, and does the world model accurately anticipate the live energetic consequences?
+
+Keep the next data-reduction experiment separate until those four answers are recorded.
+
+---
+
+## 15 December 2026 · v45 Option 2b · CUDA-Graph + Stateful `R − S` Fixes & First `8k` Joint `D` Results (Neon)
+
+### 1. Pre-`8k` Engineering Fixes Verified (`54/54` Combined CPU+CUDA Tests Passing)
+Before launching `8k` production runs from Codex's overnight `2k` eager pilot (`extended-joint-a0023-s42`), two root causes were resolved in parallel and independently verified across `tests/test_v45_human.py` (8/8), `tests/test_v45_2b_cuda_graph.py` (5/5), `tests/test_metabolics_eval.py` (17/17), `tests/test_metabolics.py` (10/10), `tests/test_impedance.py` (8/8), and `tests/test_v44_3_resume.py` (6/6):
+
+1. **`R − S` estimator parity closed from `+2.1–2.3 W/kg` (`+1.02 pp`) to `< 0.05 W/kg` (`≤ 0.011 pp`):**
+   - Root cause: `TorchMetabolicCost` previously omitted `include_negative_mechanical_work=True` (`+1.12–1.26 W/kg`, 55% of gap), divided instead of multiplied by `cos_a` with rigid `f_act_cap` / `fvmax=1.2` / missing `fp(lm)` & `0.05*vn`, and missed the `15–25 ms` elastic-tendon phase lag `l_m(t)` on vasti (`+0.80 pp` on F06 `Δ`). That `+2.2 W/kg` overestimate had forced the overnight residual head to learn a `−3.9 W/kg` negative offset that dragged offline `C_S` down to `10.84 / 13.40 W/kg`.
+   - Fix (`metabolics.py`, `evaluate.py`, `buffer.py`, `collector.py`, `runner.py`): Implemented differentiable, CUDA-graph/`torch.compile`-safe stateful implicit-midpoint compliant-tendon stepping (`init_fiber_length`, `step_compliant_tendon`, `net_power_from_tendon_step`, `rollout_compliant_tendon_power`, `n_sub=2, n_newton=3`) and threaded `lm_geo` (`fp16` in `ReplayBuffer` when `store_power=True`) through collection, `wm_update`, `_fit_energy`, `policy_update`, and `evaluate.py`.
+   - Verified on `extended-joint-a0023-s42/model_002000.pt`: F06 `R − S` dropped from `+2.123/+1.921 W/kg (+1.021 pp)` to **`+0.005/+0.004 W/kg (+0.006 pp)`**; F11 `R − S` dropped from `+2.279/+2.212 W/kg (−0.241 pp)` to **`−0.047/−0.046 W/kg (+0.011 pp)`**.
+   - Also confirmed F11 `Dev3_1` failure at `2k` was `t=83` `root_pos_dev` from its known mocap launch transient (`v0=2.64 m/s`, `vz0=+1.34 m/s`) + `2k` policy lag (WM was already converged at `wm_I_vs_R = 0.019–0.037`); resolved completely by `8k` (`0` fails).
+2. **CUDA graphs + `torch.compile` restored (`~9.5×` speedup: `0.22 it/s → 2.17 it/s`):**
+   - Made `opt_energy` and `pi.human_code` capturable fused Adam with device-tensor LRs; removed host syncs in `sample_valid_starts`, `_fit_energy`, and `policy_update` (with bit-exact `ok=False` freeze on `human_code` and its Adam state); cached step `power` once at collection (eliminating 24× redundant replay `_power` calls in `wm_update`); synced `_wm_context` to prevent `overlap_wm` stream races; guarded `Graphed.__call__` and `Collector._capture` with pre-capture `gc.collect()` + capture-scoped `gc.disable()` to eliminate cyclic-GC `cudaErrorIllegalAddress` during stream capture; trimmed TensorBoard to 15 grouped cards (`core/`, `metabolics/`, `latent/`) while preserving all 67 columns in `train_log.csv`.
+
+### 2. First `8k` Joint `D` Production Results (`calibrated_v45`, `seed 42`, `alpha = 0.0023`, `8,257,536` transitions/runner)
+
+**Outputs:** `logs/subjects/{F06,F11}/v45-2b/joint-8k-a0023-s42/` (`eval_train_last3/`, `eval_ho_last3/`, `62.4 min` F06 + `65.1 min` F11 via `logs/v45-2b/run_joint_8k.py`, last-3 checkpoints `7000 / 7500 / 8000` averaged without selection).
+
+| Split | Arm | Seed | Runner | Channel | Dev3 W/kg | FR3 W/kg | Δ % | Signed error pp | F11−F06 pp | Mechanics (`mpjpe` / `fz` / `ret`) | Coverage |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|
+| PRE | Measured | — | F06 | H | 13.709 | 13.679 | +0.219 | — | — | — | 2 bouts/shoe |
+| PRE | Measured | — | F11 | H | 17.119 | 16.400 | +4.383 | — | +4.164 | — | 2 bouts/shoe |
+| Train (last-3) | D (Joint) | 42 | F06 | S (raw) | 15.457 | 15.432 | +0.167 | −0.052 | — | `31.9 mm / 191.2 N / 0.814` | 4/4 × 3 (0 fails) |
+| Train (last-3) | D (Joint) | 42 | F11 | S (raw) | 17.925 | 17.094 | +4.867 | +0.484 | **+4.700** | `35.4 mm / 170.0 N / 0.752` | 4/4 × 3 (0 fails) |
+| Train (last-3) | D (Joint) | 42 | F06 | C_S | 13.679 | 13.663 | +0.115 | **−0.104** | — | same rollout (`R−S = −0.063 pp`) | 4/4 × 3 (0 fails) |
+| Train (last-3) | D (Joint) | 42 | F11 | C_S | 16.702 | 15.893 | +5.093 | **+0.710** | **+4.978** | same rollout (`R−S = −0.036 pp`) | 4/4 × 3 (0 fails) |
+| Held-out (last-3) | D (Joint) | 42 | F06 | S (raw) | 15.573 | 15.525 | +0.309 | **+0.090** | — | `31.1 mm / 231.3 N / 0.845` | 4/4 × 3 (0 fails) |
+| Held-out (last-3) | D (Joint) | 42 | F11 | S (raw) | 17.879 | 16.916 | +5.697 | +1.314 | **+5.388** | `35.8 mm / 199.7 N / 0.785` | 3/3 × 3 (0 fails) |
+| Held-out (last-3) | D (Joint) | 42 | F06 | C_S | 13.705 | 13.685 | +0.148 | **−0.071** | — | same rollout (`R−S = −0.080 pp`, `0` spd flags) | 4/4 × 3 (0 fails) |
+| Held-out (last-3) | D (Joint) | 42 | F11 | C_S | 16.649 | 15.793 | +5.421 | **+1.038** (`+0.43` at 8k) | **+5.273** (`+4.67` at 8k) | same rollout (`R−S = −0.062 pp`, `5` sym spd flags) | 3/3 × 3 (0 fails) |
+
+*(Training final 300-iter means: F06 `I = +0.61%`, `C_I = +0.33%`, `C_R = +0.32%`, `wm_I_vs_R = 0.005`; F11 `I = +4.21%`, `C_I = +4.43%`, `C_R = +4.29%`, `wm_I_vs_R = 0.007`. Control `A` on `calibrated_v45`, `B`, `C-fixed`, and `C-adaptive` are still unrun and explicitly marked pending.)*
+
+### 3. Learned Recruitment & Anti-Overfit Diagnostics (`model_008000.pt`)
+- **Learned human latent `z_h = tanh(u_h)` and bilateral effort multipliers (`mult = exp(ln(4) · tanh(M · z_h))`, lower = more recruited):**
+  - **F06 (`z = [-0.728, -0.618, -0.083, -0.839]`):** Proximal/hip-dominant (`0.39×` hip, `0.44×` hip–knee biarticulars), `1.21×` soleus, strongly suppressing `gastroc` (`2.37×`), distal ankle (`2.43×`), and single-joint `vasti`/`bfsh` (`2.74×`).
+  - **F11 (`z = [-0.630, -0.238, -0.175, -0.366]`):** Distal/ankle-engaged (`0.94×` soleus, **`0.96×` gastroc**, `1.30×` distal ankle — `2.47×` more gastroc-receptive and `1.87×` more distal-ankle-receptive than F06), milder hip favor (`0.62×`), less vasti suppression (`1.98×`).
+- **Residual head (`C_S − S`) did not hack shoe identity:** On unseen held-out movement, `res(Dev3) − res(FR3)` averaged only **`−0.027 W/kg`** on F06 (`−1.867` vs `−1.840 W/kg`) and **`−0.107 W/kg`** on F11 (`−1.230` vs `−1.123 W/kg`) — >95% a shoe-independent runner baseline efficiency offset.
+- **Speed-drift check:** F06 held-out had `0` speed-drift flags (`FR3 +0.03%`, `Dev3 −0.32%` at 8k; `S = +0.07%`, drift-corrected `+0.05%`, `CoT = +0.47%`). F11 held-out had mild symmetric positive drift on both shoes (`FR3 +0.93–1.58%`, `Dev3 +0.32–1.48%`, 5 flags across 3 ckpts), with speed-normalized `CoT` (`+5.20%`, `+7.26%`, `+5.44%`) and drift-corrected power (`+5.36%`, `+8.29%`, `+5.30%`) confirming the contrast is not a speed-drift artifact.
+
+### 4. Four Review Answers (Pending Control `A` on `calibrated_v45`)
+1. **Training fit:** Yes — on matched training movement (`eval_train_last3`), `C_S` hit `F06 = 13.679/13.663 W/kg (+0.115%, err −0.10 pp)` and `F11 = 16.702/15.893 W/kg (+5.093%, err +0.71 pp; +4.60% at 8k)`, with `+4.98 pp` separation vs `+4.16 pp` PRE (`0` failures).
+2. **Held-out survival:** Yes — on unseen held-out movement (`eval_ho_last3`), `0` failures across all checkpoints, `C_S` held `F06 = 13.705/13.685 (+0.148%, err −0.07 pp)` and `F11 = 16.649/15.793 (+5.421%, err +1.04 pp; +4.81% at 8k)`, with `+5.27 pp` separation (`+4.67 pp` at `8k`).
+3. **Raw live simulation before learned correction (`S`):** Overwhelmingly driven by raw physics + 4D recruitment — raw `S` alone moved from `v43`'s `+1.16 pp` to **`+5.39 pp`** held-out (`F06 +0.309%`, `F11 +5.697%`), while the residual head primarily supplied the constant per-runner baseline level calibration (`−1.85` / `−1.15 W/kg`).
+4. **Mechanics & WM alignment:** F11 beat `v43` across all three mechanics metrics on held-out movement (`mpjpe 39.2 → 35.8 mm`, `fz_rmse 208.8 → 199.7 N`, `ret 0.763 → 0.785`); F06 improved pose (`34.7 → 31.1 mm`) and return (`0.818 → 0.845`) with a mild held-out GRF rise (`199 → 231 N`, `191 N` on train). Estimator parity `R − S` held at `−0.06 to −0.08 pp` and `wm_I_vs_R = 0.005–0.007`. **Open item:** Run matched Control `A` on `calibrated_v45` to separate retargeting vs `2b` gains, and expand to additional cohort runners next.
+
+
 

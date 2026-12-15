@@ -569,6 +569,22 @@ def test_long_clip_startup_trim_and_unequal_clip_len_survival(tmp_path: Path):
     )
 
     rep = analyze_metabolics.analyze_rollout(rollout, subject_scale=SubjectScale(), out_dir=None, use_stride_window=False)
+    with np.load(rollout) as archive:
+        energy = np.zeros((T_max, 2, 2), dtype=np.float32)
+        energy[:, :, 0] = [10., 11.]
+        energy[:, :, 1] = [0.1, 0.5]
+        energy[:30] = 100  # outside accepted startup trim
+        np.savez(tmp_path / "human.npz", **archive, human_energy=energy)
+    calibrated = analyze_metabolics.analyze_rollout(
+        tmp_path / "human.npz", subject_scale=SubjectScale(), out_dir=None, use_stride_window=False
+    )
+    h = calibrated["human_power"]
+    assert h["R"]["delta_pct"] == 10.
+    assert not h["complete"]
+    for shoe, offset in (("Dev3", 0.5), ("FR3", 0.1)):
+        true_raw = rep["by_shoe"][shoe]["umberger2010_uchida2016"]["gross_power_w_kg"]
+        assert h["S"][shoe] == true_raw
+        assert np.isclose(h["C_S"][shoe], true_raw + offset)
     # Both unequal-length long clips survived 100% of their clip_len and must be kept (not dropped!).
     assert set(rep["per_clip"].keys()) == {"FR3/held-out/FR3_1", "Dev3/held-out/Dev3_1"}
     # Both clips >= 12 s must use the 3.0 s startup trim (30 frames at 10 Hz).
@@ -1040,30 +1056,29 @@ def test_v39_c3_muscle_overrides_rajagopal_curves_torch_cost_and_preset(tmp_path
     for key in train_multi_shoe.TRAINING_PRESETS["v38"]:
         assert getattr(v39, key) == getattr(v38, key), f"v39/v38 mismatch on {key}"
 
-    # 6. v39b TorchMetabolicCost regression: bounded under bang-bang u != a (no 108 W/kg spike)
-    # and matches NumPy compliant Umberger (include_negative_mechanical_work=False) at steady shortening.
+    # 6. v39b/v45 TorchMetabolicCost regression: bounded under bang-bang u != a (no 108 W/kg spike),
+    # matches NumPy Umberger (include_negative_mechanical_work=True) on eccentric lengthening, and
+    # stateful step_compliant_tendon / rollout_compliant_tendon_power agree across time_dim & autograd.
     u_bang = torch.zeros_like(act)
     u_bang[:, ::2] = 1.0
     p_bang = tmc.net_power_w_kg(L_opt, Ld.detach(), f_cap.detach(), act.detach(), u_bang, compliant_tendons=True)
     assert torch.isfinite(p_bang).all()
     assert float(p_bang.item()) < 50.0, f"Bang-bang TorchMetabolicCost spiked to {p_bang.item():.1f} W/kg"
-    # At steady excitation u == a, compliant TorchMetabolicCost matches NumPy Umberger (non-neg work) closely.
-    p_steady = tmc.net_power_w_kg(L_opt, Ld.detach(), f_cap.detach(), act.detach(), act.detach(), compliant_tendons=True)
+    # Rigid-tendon lengthening must include signed negative mechanical work (include_negative_mechanical_work=True).
+    Ld_len = torch.full_like(Ld, 0.08)
+    L_mid = torch.tensor(0.5 * (params.lr0 + params.lr1), dtype=torch.float32).unsqueeze(0)
+    p_len = tmc.net_power_w_kg(L_mid, Ld_len, f_cap.detach(), act.detach(), act.detach(), compliant_tendons=False)
     a_np = act.detach().numpy()
-    f_t_n = (params.f_max[None, :] * a_np / params.f_max[None, :]) * np.cos(params.pennation_angle_rad)[None, :]
-    dl_t = params.l_t_slack[None, :] * (0.049 / np.log1p(1.0 / 0.20)) * np.log1p(f_t_n / 0.20)
-    dx_np = np.maximum(L_opt.detach().numpy() - params.l_t_slack[None, :] - dl_t, 0.0) / params.l_opt[None, :]
-    lm_np = np.clip(np.sqrt(dx_np**2 + np.sin(params.pennation_angle_rad)[None, :] ** 2), 0.3, 1.8)
-    cos_a_np = np.sqrt(np.maximum(1.0 - np.minimum(np.sin(params.pennation_angle_rad)[None, :] / np.maximum(lm_np, 0.4), 0.90) ** 2, 0.01))
-    vf_np = np.clip(Ld.detach().numpy() / cos_a_np, -params.l_opt[None, :] * params.vmax[None, :], params.l_opt[None, :] * params.vmax[None, :])
-    fl_np = _mujoco_fl(lm_np, 0.5, 1.6)
-    vn_h = np.clip(vf_np / (params.l_opt[None, :] * params.vmax[None, :]), -1.0, 2.0)
-    fv_np = np.where(vn_h <= -1.0, 0.0, np.where(vn_h <= 0.0, (vn_h + 1.0) ** 2, 1.4))
-    ref_net = analyze_metabolics.umberger2010_uchida2016(
-        {"act": a_np, "exc": a_np, "v_fiber": vf_np, "v_norm": vf_np / params.l_opt[None, :], "l_norm": lm_np, "fl": fl_np, "f_act": params.f_max[None, :] * a_np * fl_np * fv_np},
-        params, use_uchida_recruitment=True, include_negative_mechanical_work=False,
+    vf_len_np = Ld_len.detach().numpy()
+    ref_len_inc = analyze_metabolics.umberger2010_uchida2016(
+        {"act": a_np, "exc": a_np, "v_fiber": vf_len_np, "v_norm": vf_len_np / params.l_opt[None, :], "l_norm": np.full_like(a_np, 0.9), "fl": np.ones_like(a_np), "f_act": (f_cap * act).detach().numpy()},
+        params, use_uchida_recruitment=True, include_negative_mechanical_work=True,
     )["net_w"] / params.body_mass_kg
-    assert float(p_steady.item()) == pytest.approx(float(ref_net[0]), rel=0.02)
+    assert float(p_len.item()) == pytest.approx(float(ref_len_inc[0]), rel=1e-3, abs=1e-3)
+    # Steady compliant shortening with u == a stays positive and strictly below rigid-tendon shortening cost.
+    p_steady = tmc.net_power_w_kg(L_opt, Ld.detach(), f_cap.detach(), act.detach(), act.detach(), compliant_tendons=True)
+    p_rigid_short = tmc.net_power_w_kg(L_mid, Ld.detach(), f_cap.detach(), act.detach(), act.detach(), compliant_tendons=False)
+    assert 0.0 < float(p_steady.item()) < float(p_rigid_short.item())
 
 
 

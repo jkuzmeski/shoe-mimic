@@ -50,6 +50,36 @@ def _strip_side_suffix(name: str) -> str:
     return name[:-2] if name.endswith(("_r", "_l")) else name
 
 
+def human_muscle_map(names, device):
+    """Rows in actuator order. The last two columns contrast joint membership fractions."""
+    rows, groups = [], []
+    for name in names:
+        b = _strip_side_suffix(name)
+        gas = b in GASTROC_RECRUITMENT_BASES
+        soleus = b == "soleus"
+        ankle = gas or soleus or b in {"edl", "ehl", "fdl", "fhl", "perbrev", "perlong", "tibant", "tibpost"}
+        knee = gas or b in KNEE_RECRUITMENT_BASES or b in {"grac", "sart"}
+        hip = b.startswith(("Ps_", "add", "glmax", "glmed", "glmin")) or b in {
+            "iliacus", "piri", "tfl", "bflh", "recfem", "semimem", "semiten", "grac", "sart",
+        }
+        n = max(ankle + knee + hip, 1)
+        rows.append([int(b in BIARTICULAR_RECRUITMENT_BASES), soleus - gas, (ankle - knee) / n, (hip - ankle - knee) / n])
+        if soleus:
+            group = 0
+        elif gas:
+            group = 1
+        elif ankle:
+            group = 3 if b in {"edl", "ehl", "tibant"} else 2
+        elif b.startswith("vas") or b == "recfem":
+            group = 4
+        elif b in {"bflh", "bfsh", "semimem", "semiten"}:
+            group = 5
+        else:
+            group = 6 if b.startswith(("glmax", "glmed", "glmin")) else 7
+        groups.append(group)
+    return torch.tensor(rows, device=device), torch.eye(8, device=device)[groups]
+
+
 def _fl_curve(ln: torch.Tensor) -> torch.Tensor:
     """Smooth active force-length curve matching ``CompliantTendonPhysics._fl_curve`` (lmin=0.5, lmax=1.6)."""
     x1 = (ln - 0.5) / 0.25
@@ -270,6 +300,7 @@ class ImpedanceMuscleMapper:
         bi_set = set(BIARTICULAR_RECRUITMENT_BASES)
         sol_set = set(SOLEUS_RECRUITMENT_BASES)
         gas_set = set(GASTROC_RECRUITMENT_BASES)
+        self.human_map, self.energy_groups = human_muscle_map(self.muscle_names, device)
         self.knee_mask = torch.tensor([1.0 if b in knee_set else 0.0 for b in bases], dtype=torch.float32, device=device)
         self.bi_mask = torch.tensor([1.0 if b in bi_set else 0.0 for b in bases], dtype=torch.float32, device=device)
         self.soleus_mask = torch.tensor([1.0 if b in sol_set else 0.0 for b in bases], dtype=torch.float32, device=device)
@@ -587,7 +618,8 @@ class ImpedanceMuscleMapper:
         return a0, (a0 - w_dn * a0).clamp(0.0, 1.0), (a0 + w_up * (1.0 - a0)).clamp(0.0, 1.0)
 
     def __call__(
-        self, S, f_next: torch.Tensor, theta: torch.Tensor, *, prev_theta: torch.Tensor | None = None
+        self, S, f_next: torch.Tensor, theta: torch.Tensor, *, prev_theta: torch.Tensor | None = None,
+        human_code: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute bounded muscle excitations ``u in [0, 1]^nm`` from state ``S``, frame ``f_next``, and ``theta``."""
         q, qd = S[4], S[5]
@@ -645,15 +677,19 @@ class ImpedanceMuscleMapper:
         Bn = (R * self.inv_scale.unsqueeze(-1)) * f_act.unsqueeze(-2)
         tn = tau_tgt * self.inv_scale
         Bt = Bn.transpose(-1, -2)
-        H = torch.matmul(Bt, Bn) + self.register_eye
+        reg, diagonal = self.reg_vec, self.register_eye
+        if human_code is not None:
+            reg = self.base_reg_vec * torch.exp(math.log(4) * torch.tanh(self.human_map @ human_code))
+            diagonal = torch.diag(reg)
+        H = torch.matmul(Bt, Bn) + diagonal
         g = torch.matmul(Bt, tn.unsqueeze(-1)).squeeze(-1)
         if self.recruitment_knee_target > 0.0:
-            g = g + self.reg_vec * self.a_pref
+            g = g + reg * self.a_pref
         u_co = None
         if self.cocontract_scale > 0.0:
             excess_kp = torch.relu(torch.tanh(raw_kp))
             u_co = (self.cocontract_scale * torch.matmul(excess_kp, self.co_basis)).clamp(0.0, 1.0)
-            g = g + self.reg_vec * u_co
+            g = g + reg * u_co
         # Per-muscle Gershgorin majorization step size matches strong plantarflexors and weaker dorsiflexors alike.
         eta = 1.0 / H.abs().sum(-1).clamp(min=1e-4)
 

@@ -2865,6 +2865,7 @@ def main() -> None:
         default="short",
         help="Clip windowing mode: 'short' (legacy 6s windows) or 'long' (~40s train + ~20s held-out in separate *_long dirs)",
     )
+    parser.add_argument("--match-v42", type=Path, help="Reuse exact accepted v42 source intervals from a subject directory")
     parser.add_argument("--train-seconds", type=float, default=40.0, help="Target train clip duration [s] for --clip-mode long")
     parser.add_argument("--eval-seconds", type=float, default=20.0, help="Target held-out eval clip duration [s] for --clip-mode long")
     parser.add_argument("--min-long-train-seconds", type=float, default=15.0, help="Minimum clean train clip duration [s] for --clip-mode long")
@@ -2888,6 +2889,8 @@ def main() -> None:
     parser.add_argument("--skip-calibrate", action="store_true", help="Skip motion datum alignment / shoe calibration")
     args = parser.parse_args()
     is_long = args.clip_mode == "long"
+    if args.match_v42 and (not is_long or args.match_v42.name != args.subject or args.out.resolve() == args.match_v42.resolve()):
+        parser.error("--match-v42 requires long mode, the matching subject root and a separate output directory")
     retarget_root_name = "retargeted_long" if is_long else "retargeted"
     calibrated_root_name = "calibrated_long" if is_long else "calibrated"
     cal_dir_name = "shoe_calibrations_long" if is_long else "shoe_calibrations"
@@ -3025,7 +3028,19 @@ def main() -> None:
         point_hz = float(manifest["point_rate_hz"])
         shoe_r, shoe_l = shoe_artifacts[tr["shoe"]]
 
-        if is_long:
+        if args.match_v42:
+            windows = []
+            for split in ("train", "held-out"):
+                manifest_path = args.match_v42 / f"multi-{split}-v42.txt"
+                for entry in manifest_path.read_text().splitlines():
+                    if Path(entry).stem != tr["name"]:
+                        continue
+                    rel = Path(entry).relative_to(args.match_v42.resolve() / "calibrated_v42")
+                    qc_path = (args.match_v42 / "retargeted_long" / rel).with_suffix(".qc.json")
+                    qc = json.loads(qc_path.read_text(encoding="utf-8"))
+                    windows.append((split, qc["source_start_frame_zero_based"], qc["frames"], rel.parent.name, qc["frames"]))
+            long_clip_plan.append({"trial": tr["name"], "matched_v42_windows": windows})
+        elif is_long:
             spans, plan_diag = plan_long_clips_for_trial(
                 tdir,
                 train_s=float(args.train_seconds),

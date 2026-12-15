@@ -143,6 +143,7 @@ def analyze_rollout(
     names = [str(n) for n in archive["names"]]
     qpos_all = archive["qpos"]  # (T, C, nq)
     act_all = archive["act"]  # (T, C, nu)
+    energy = archive.get("human_energy")
     alive_all = archive["alive"]  # (T, C)
     fps = float(archive["fps"])
     grf_z_all = archive["sim_grf_z_n"] if "sim_grf_z_n" in archive.files else None
@@ -252,6 +253,14 @@ def analyze_rollout(
             "umberger2010": summarize_running_economy(umb_vanilla, root_pos, fps, params, **sum_kw),
             "bhargava2004": summarize_running_economy(bha, root_pos, fps, params, **sum_kw),
         }
+        if energy is not None:
+            reconstructed, correction = energy[start:end, ci, :2].mean(axis=0, dtype=np.float64)
+            raw = clips_report[name]["umberger2010_uchida2016"]["gross_power_w_kg"]
+            clips_report[name]["human_power_w_kg"] = {
+                "S": raw, "R": float(reconstructed), "C_S": float(raw + correction),
+                "residual": float(correction), "complete_stride": bool(n_strides),
+                "full_motion": T_valid >= 0.95 * expected_len,
+            }
         timeseries[name] = {
             "t": np.arange(T_valid) / fps,
             "window": (start, end),
@@ -328,10 +337,26 @@ def analyze_rollout(
         "per_clip": clips_report,
     }
 
+    if energy is not None:
+        paired = {"complete": len(clips_report) == len(names) and all(
+            c["human_power_w_kg"]["complete_stride"] and c["human_power_w_kg"]["full_motion"]
+            for c in clips_report.values()
+        )}
+        for channel in ("S", "R", "C_S"):
+            means = {shoe: float(np.mean([c["human_power_w_kg"][channel]
+                                          for c in clips_report.values() if c["shoe"] == shoe]))
+                     for shoe in shoe_names}
+            if "Dev3" in means and "FR3" in means and all(np.isfinite(v) and v > 0 for v in means.values()):
+                means["delta_pct"] = _pct_delta(means["Dev3"], means["FR3"])
+            else:
+                paired["complete"] = False
+            paired[channel] = means
+        report["human_power"] = paired
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "metabolics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        _save_plots(report, timeseries, out_dir)
+        if timeseries:
+            _save_plots(report, timeseries, out_dir)
     return report
 
 
@@ -449,6 +474,12 @@ def average_metabolics_reports(reports: list[dict], *, out_dir: Path | None = No
         "comparison_dev3_vs_fr3": comp_mean,
         "comparison_dev3_vs_fr3_std": comp_std,
     }
+    if any("human_power" in r for r in reports):
+        if not all("human_power" in r for r in reports):
+            raise ValueError("Mixed 2b and ordinary checkpoint reports")
+        paired = [r["human_power"] for r in reports]
+        avg["human_power"], avg["human_power_std"] = _average_numeric_tree(paired)
+        avg["human_power"]["complete"] = all(p["complete"] for p in paired)
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "metabolics.json").write_text(json.dumps(avg, indent=2) + "\n", encoding="utf-8")
