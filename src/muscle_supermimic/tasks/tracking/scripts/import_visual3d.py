@@ -396,6 +396,8 @@ def project_shod(
     foot_rot: np.ndarray,
     subject_scale: SubjectScale | None = None,
     foot_weight: np.ndarray | None = None,
+    *,
+    trace: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[str], dict]:
     """Solve both locked-MTP foot poses together with a regularized pelvis translation."""
     model = mshuman700.compiled_model(locomotion=True, digital_shoes=True, subject_scale=subject_scale)
@@ -406,6 +408,15 @@ def project_shod(
     joints = np.empty_like(reference)
     position_error = np.empty_like(foot_pos)
     rotation_error = np.empty(foot_pos.shape[:2])
+    if trace is not None:
+        tibiae = [model.body(f"tibia_{side}").id for side in ("r", "l")]
+        n_frames = len(root_pos)
+        tibia_xmat = np.empty((n_frames, 2, 3, 3), dtype=np.float64)
+        calcn_xmat = np.empty((n_frames, 2, 3, 3), dtype=np.float64)
+        nfev_arr = np.empty(n_frames, dtype=np.int32)
+        retry_arr = np.zeros(n_frames, dtype=np.int32)
+        retry_status0_arr = np.zeros(n_frames, dtype=bool)
+        retry_safe_arr = np.zeros(n_frames, dtype=bool)
     prior = np.array([0.0, 0.0, 0.0 if subject_scale is not None else 0.045])
     lo = np.r_[[-0.045, -0.045, -0.04], info.q_lo]
     hi = np.r_[[0.045, 0.045, 0.06 if subject_scale is not None else 0.135], info.q_hi]
@@ -495,12 +506,17 @@ def project_shod(
         args = (root, angles, target_pos, target_rot, prev_x, prev_ref, fw, angle_weight, smooth_angle)
         seed = np.clip(previous, lo + 1e-4, hi - 1e-4)
         result = least_squares(residual, seed, jac=jacobian, args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=55)
+        frame_nfev = int(result.nfev) if trace is not None else 0
         if result.status == 0:
             retries += 1
             restart = np.clip(np.r_[prior, angles], lo + margin, hi - margin)
             if np.linalg.norm(residual(result.x, *args)) <= np.linalg.norm(residual(restart, *args)):
                 restart = result.x
             result = least_squares(residual, restart, jac=jacobian, args=args, bounds=(lo, hi), ftol=1e-5, max_nfev=300)
+            if trace is not None:
+                retry_arr[i] += 1
+                retry_status0_arr[i] = True
+                frame_nfev += int(result.nfev)
         # Surgically re-solve only if TRF drifts onto a joint-bound branch far from mocap or snaps > 8 deg/frame.
         q_res = result.x[3:]
         at_bound = bool(np.any((q_res <= info.q_lo + 1e-3) | (q_res >= info.q_hi - 1e-3)))
@@ -512,6 +528,10 @@ def project_shod(
             res_safe = least_squares(
                 residual, seed_safe, jac=jacobian, args=args_safe, bounds=(lo, hi), ftol=1e-5, max_nfev=120
             )
+            if trace is not None:
+                retry_arr[i] += 1
+                retry_safe_arr[i] = True
+                frame_nfev += int(res_safe.nfev)
             if res_safe.success:
                 result = res_safe
         if not result.success:
@@ -524,6 +544,10 @@ def project_shod(
         position_error[i] = data.xpos[feet] - target_pos
         delta = data.xmat[feet].reshape(2, 3, 3).swapaxes(-1, -2) @ target_rot
         rotation_error[i] = np.rad2deg(Rotation.from_matrix(delta).magnitude())
+        if trace is not None:
+            nfev_arr[i] = frame_nfev
+            tibia_xmat[i] = data.xmat[tibiae].reshape(2, 3, 3)
+            calcn_xmat[i] = data.xmat[feet].reshape(2, 3, 3)
 
     quality = {
         "solver_retries": retries,
@@ -535,6 +559,23 @@ def project_shod(
             (joints <= info.q_lo + 0.001) | (joints >= info.q_hi - 0.001), axis=0
         ).tolist(), strict=True)),
     }
+    if trace is not None:
+        trace.update(
+            indep_names=list(info.indep_names),
+            q_lo=info.q_lo.copy(),
+            q_hi=info.q_hi.copy(),
+            joint_pos=joints.copy(),
+            joint_at_limit=((joints <= info.q_lo + 0.001) | (joints >= info.q_hi - 0.001)),
+            nfev=nfev_arr,
+            retries=retry_arr,
+            retry_status0=retry_status0_arr,
+            retry_safe=retry_safe_arr,
+            position_error_m=position_error.copy(),
+            rotation_error_deg=rotation_error.copy(),
+            tibia_xmat=tibia_xmat,
+            calcn_xmat=calcn_xmat,
+            foot_weight=fw_all.copy(),
+        )
     return positions, joints, info.indep_names, quality
 
 
@@ -958,12 +999,15 @@ def _static_foot_frame_and_sole_z(
     neutral_data: mujoco.MjData | None = None,
     plantar_mesh: Path | None = None,
     toe_rest_deg: float = 0.0,
+    trace: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Compute leveled standing foot frame, mounted anchors, static calcn pos, sole_z, and level pitch [deg]."""
     up = np.array([0.0, 0.0, 1.0])
     heel = static_foot[LOWER_HEEL].mean(axis=0)
     foot_forward = static_foot[3:].mean(axis=0) - heel
     foot_frame = segment_frame(np.cross(up, foot_forward), up)
+    if trace is not None:
+        trace["foot_frame_unleveled"] = foot_frame.copy()
     shoe = scale_shoe_footprint(load_foot_shoe(shoe_artifact, side), foot_scale_from_model(model, side))
     mount = (0.0,) * 6 if shoe_mount is None else shoe_mount
     anchors = mounted_anchors(shoe, side, mount[:3], *mount[3:], model=model)
@@ -981,6 +1025,10 @@ def _static_foot_frame_and_sole_z(
         )
     else:
         level_pitch = _shoe_static_level_pitch_rad(anchors, shoe.column_bed.top_bonded, rest_calcn_rot)
+    if trace is not None:
+        hull_pitch = _shoe_static_level_pitch_rad(anchors, shoe.column_bed.top_bonded, rest_calcn_rot)
+        trace["hull_pitch_deg"] = float(np.rad2deg(hull_pitch))
+        trace["level_pitch_deg"] = float(np.rad2deg(level_pitch))
     c, s = float(np.cos(level_pitch)), float(np.sin(level_pitch))
     foot_frame = foot_frame @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
     static_rotation = foot_frame @ rest_calcn_rot
@@ -1044,7 +1092,7 @@ def estimate_static_shod_ground_offset_m(
 
 
 def import_clip(
-    trial: Path, output: Path, start: int, frames: int | None, speed: float | None,
+    trial: Path, output: Path | None, start: int, frames: int | None, speed: float | None,
     shoe_artifacts: tuple[Path, Path] | None = None, shoe_height_offset: float = 0.0,
     zero_slip: bool = False, subject_scale: SubjectScale | str | Path | None = None,
     *, shoe_mounts: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
@@ -1052,6 +1100,7 @@ def import_clip(
     pelvis_neutral_tilt_roll_deg: tuple[float, float] | None = None,
     shod_ground_offset_m: float | None = None,
     plantar_meshes: tuple[Path, Path] | None = None,
+    stage_trace: dict | None = None,
 ) -> dict:
     if not np.isfinite(shoe_height_offset) or (shoe_artifacts is None and shoe_height_offset != 0.0):
         raise ValueError("A finite shoe height offset requires both shoe artifacts")
@@ -1221,6 +1270,13 @@ def import_clip(
     targets = np.empty((len(clock), *rest_rot.shape))
     shoe_targets = []
     shoe_level_pitches_deg = [0.0, 0.0]
+    if stage_trace is not None:
+        tr_static_shank = np.empty((2, 3, 3), dtype=np.float64)
+        tr_static_foot_unleveled = np.empty((2, 3, 3), dtype=np.float64)
+        tr_static_foot_leveled = np.empty((2, 3, 3), dtype=np.float64)
+        tr_static_outsole_vec = np.empty((2, 3), dtype=np.float64)
+        tr_frames_at_rest = np.empty((2, 3, 3, 3), dtype=np.float64)
+        tr_hull_pitches_deg = [0.0, 0.0]
     leg_markers = static[column:].reshape(2, 4, 3)
     for i in range(2):
         hip, knee, ankle = static_centers[i]
@@ -1235,6 +1291,7 @@ def import_clip(
         anchors = None
         static_calcn = None
         sole_z = 0.0
+        foot_trace: dict | None = {} if stage_trace is not None else None
         if shoe_artifacts is not None:
             foot_frame, anchors, static_calcn, sole_z, level_pitch_deg = _static_foot_frame_and_sole_z(
                 foot,
@@ -1249,6 +1306,7 @@ def import_clip(
                 neutral_data=data,
                 plantar_mesh=None if plantar_meshes is None else plantar_meshes[i],
                 toe_rest_deg=0.0 if shoe_toe_rest_deg is None else float(shoe_toe_rest_deg[i]),
+                trace=foot_trace,
             )
             shoe_level_pitches_deg[i] = level_pitch_deg
         else:
@@ -1260,6 +1318,16 @@ def import_clip(
             segment_frame(np.array([0.0, 1.0, 0.0]), rest_knee - rest_ankle),
             np.eye(3),
         ))
+        if stage_trace is not None:
+            tr_static_shank[i] = shank
+            tr_static_foot_unleveled[i] = (
+                foot_trace["foot_frame_unleveled"] if foot_trace and "foot_frame_unleveled" in foot_trace else foot_frame
+            )
+            tr_static_foot_leveled[i] = foot_frame
+            tr_static_outsole_vec[i] = unit(foot[3:].mean(axis=0) - heel)
+            tr_frames_at_rest[i] = frames_at_rest
+            if foot_trace and "hull_pitch_deg" in foot_trace:
+                tr_hull_pitches_deg[i] = float(foot_trace["hull_pitch_deg"])
         static_targets[i] = np.stack((femur, shank, foot_frame)) @ frames_at_rest.swapaxes(-1, -2) @ rest_rot[i]
         targets[:, i] = np.stack(rotations[1 + 3 * i:4 + 3 * i], axis=1) @ static_targets[i]
         if anchors is not None:
@@ -1315,7 +1383,7 @@ def import_clip(
         seg_weights: np.ndarray | None = None,
         smooth_weight: float = 0.0,
         max_nfev: int = 50,
-    ):
+    ) -> tuple[int, int]:
         nonlocal previous
         data.qpos[3:7] = Rotation.from_matrix(root @ rest_body).as_quat(scalar_first=True)
         directions = unit(np.diff(center, axis=1))
@@ -1334,12 +1402,17 @@ def import_clip(
             return np.concatenate(parts)
 
         result = least_squares(residual, previous, bounds=(info.q_lo[fit], info.q_hi[fit]), ftol=1e-5, max_nfev=max_nfev)
+        nfev = int(result.nfev)
+        n_retry = 0
         if not result.success:
+            n_retry = 1
             result = least_squares(residual, result.x, bounds=(info.q_lo[fit], info.q_hi[fit]), ftol=1e-4, max_nfev=200)
+            nfev += int(result.nfev)
         if not result.success:
             raise RuntimeError(f"Leg pose fit failed: {result.message}")
         previous = result.x
         residual(previous)
+        return nfev, n_retry
 
     fit_pose(pelvis_static, static_targets, static_centers)
     static_root = static_centers[:, 0].mean(axis=0) - pelvis_static @ pelvis_to_hips
@@ -1350,13 +1423,18 @@ def import_clip(
     # traps scipy TRF's trust region for ~15 frames at the start of running clips).
     fit_margin = 0.05 * (info.q_hi[fit] - info.q_lo[fit])
     previous = np.clip(previous, info.q_lo[fit] + fit_margin, info.q_hi[fit] - fit_margin)
+    if stage_trace is not None:
+        tr_ik_nfev = np.empty(len(clock), dtype=np.int32)
+        tr_ik_retries = np.empty(len(clock), dtype=np.int32)
+        tr_ik_tibia_xmat = np.empty((len(clock), 2, 3, 3), dtype=np.float64)
+        tr_ik_calcn_xmat = np.empty((len(clock), 2, 3, 3), dtype=np.float64)
     for i, (root, target, center) in enumerate(zip(root_rotation, targets, hip_knee_ankle, strict=True)):
         data.qpos[:3] = root_pos[i]
         # Smoothly downweight corrupted or flipped marker-cluster orientations so fit_pose tracks
         # clean joint-center bone vectors + continuity without binary threshold snaps.
         sw = leg_weights[i]
         smooth_w = (0.05 + 0.35 * (1.0 - float(np.min(sw)))) if i > 0 else 0.0
-        fit_pose(root, target, center, seg_weights=sw, smooth_weight=smooth_w, max_nfev=200 if i == 0 else 50)
+        ik_nfev, ik_retry = fit_pose(root, target, center, seg_weights=sw, smooth_weight=smooth_w, max_nfev=200 if i == 0 else 50)
         joint_pos[i] = q
         relative = data.xmat[segment_ids].reshape(2, 3, 3, 3).swapaxes(-1, -2) @ target
         segment_error[i] = np.rad2deg(Rotation.from_matrix(relative.reshape(-1, 3, 3)).magnitude()).reshape(2, 3)
@@ -1365,6 +1443,11 @@ def import_clip(
         predicted = data.xpos[center_ids]
         predicted = predicted - predicted[:, 0].mean(axis=0)
         center_error[i] = np.linalg.norm(predicted - measured, axis=-1)
+        if stage_trace is not None:
+            tr_ik_nfev[i] = ik_nfev
+            tr_ik_retries[i] = ik_retry
+            tr_ik_tibia_xmat[i] = data.xmat[segment_ids[:, 1]].reshape(2, 3, 3)
+            tr_ik_calcn_xmat[i] = data.xmat[segment_ids[:, 2]].reshape(2, 3, 3)
 
     root_quat = Rotation.from_matrix(root_rotation).as_quat(scalar_first=True)
     lowest = lowest_foot_point(model, root_pos, root_quat, joint_pos)
@@ -1392,6 +1475,65 @@ def import_clip(
             (np.isclose(joint_pos, info.q_lo, atol=1e-3) | np.isclose(joint_pos, info.q_hi, atol=1e-3)).mean(axis=0)
         ).tolist(), strict=True)),
     }
+    if stage_trace is not None:
+        tr_ik_joint_pos = joint_pos.copy()
+        tr_ik_joint_at_limit = (np.isclose(joint_pos, info.q_lo, atol=1e-3) | np.isclose(joint_pos, info.q_hi, atol=1e-3))
+        tr_ik_shank_rot = np.einsum(
+            "tsij,skj,skl->tsil", tr_ik_tibia_xmat, rest_rot[:, 1], tr_frames_at_rest[:, 1]
+        )
+        tr_ik_calcn_rot = np.einsum("tsij,skj->tsik", tr_ik_calcn_xmat, rest_rot[:, 2])
+        tr_mkr_shank_rot = np.stack(
+            [rotations[2 + 3 * s] @ tr_static_shank[s] for s in range(2)], axis=1
+        )
+        tr_mkr_calcn_rot = np.stack(
+            [rotations[3 + 3 * s] @ tr_static_foot_unleveled[s] for s in range(2)], axis=1
+        )
+        tr_mkr_outsole_vec = np.stack(
+            [rotations[3 + 3 * s] @ tr_static_outsole_vec[s] for s in range(2)], axis=1
+        )
+        tr_lvl_calcn_rot = np.stack(
+            [rotations[3 + 3 * s] @ tr_static_foot_leveled[s] for s in range(2)], axis=1
+        )
+        stage_trace.update(
+            fps=fps,
+            start=start,
+            end=end,
+            frames=len(clock),
+            side_names=("right", "left"),
+            to_world=to_world.copy(),
+            rest_rot=rest_rot.copy(),
+            frames_at_rest=tr_frames_at_rest,
+            shoe_level_pitches_deg=np.asarray(shoe_level_pitches_deg, dtype=np.float64),
+            shoe_hull_pitches_deg=np.asarray(tr_hull_pitches_deg, dtype=np.float64),
+            static_shank_rot=tr_static_shank,
+            static_foot_unleveled_rot=tr_static_foot_unleveled,
+            static_foot_leveled_rot=tr_static_foot_leveled,
+            static_marker_outsole_vec=tr_static_outsole_vec,
+            cluster_rms_m=np.stack(rms, axis=1),
+            leg_weights=leg_weights.copy(),
+            stage_marker_recon={
+                "shank_rot": tr_mkr_shank_rot,
+                "calcn_rot": tr_mkr_calcn_rot,
+                "marker_outsole_vec": tr_mkr_outsole_vec,
+            },
+            stage_static_leveling={
+                "shank_rot": tr_mkr_shank_rot.copy(),
+                "calcn_rot": tr_lvl_calcn_rot,
+            },
+            stage_ik={
+                "shank_rot": tr_ik_shank_rot,
+                "calcn_rot": tr_ik_calcn_rot,
+                "joint_pos": tr_ik_joint_pos,
+                "indep_names": list(info.indep_names),
+                "q_lo": info.q_lo.copy(),
+                "q_hi": info.q_hi.copy(),
+                "joint_at_limit": tr_ik_joint_at_limit,
+                "nfev": tr_ik_nfev,
+                "retries": tr_ik_retries,
+                "segment_error_deg": segment_error.copy(),
+                "center_error_m": center_error.copy(),
+            },
+        )
     joint_names = info.indep_names
     if shoe_artifacts is not None:
         shod_ground_offset = (
@@ -1407,11 +1549,41 @@ def import_clip(
         foot_pos[:, :, 2] += shod_ground_offset
         # Smoothly ramp degraded foot weights (~100 ms) and cube so re-entry stiffness grows gradually.
         foot_w = _smooth_temporal(leg_weights[:, :, 2], max(1, int(round(0.050 * fps)))) ** 3
+        shod_trace: dict | None = {} if stage_trace is not None else None
         root_pos, joint_pos, joint_names, quality = project_shod(
             root_pos, Rotation.from_matrix(root_rotation @ rest_body).as_quat(scalar_first=True),
             joint_pos[:, fit], foot_pos, targets[:, :, 2], subject_scale=resolved_scale,
             foot_weight=foot_w,
+            trace=shod_trace,
         )
+        if stage_trace is not None and shod_trace is not None:
+            tr_shod_shank_rot = np.einsum(
+                "tsij,skj,skl->tsil", shod_trace["tibia_xmat"], rest_rot[:, 1], tr_frames_at_rest[:, 1]
+            )
+            tr_shod_calcn_rot = np.einsum("tsij,skj->tsik", shod_trace["calcn_xmat"], rest_rot[:, 2])
+            shank_delta = shod_trace["tibia_xmat"].swapaxes(-1, -2) @ targets[:, :, 1]
+            shod_shank_err_deg = np.rad2deg(
+                Rotation.from_matrix(shank_delta.reshape(-1, 3, 3)).magnitude()
+            ).reshape(len(clock), 2)
+            stage_trace["stage_shod_projection"] = {
+                "shank_rot": tr_shod_shank_rot,
+                "calcn_rot": tr_shod_calcn_rot,
+                "joint_pos": shod_trace["joint_pos"],
+                "indep_names": shod_trace["indep_names"],
+                "q_lo": shod_trace["q_lo"],
+                "q_hi": shod_trace["q_hi"],
+                "joint_at_limit": shod_trace["joint_at_limit"],
+                "nfev": shod_trace["nfev"],
+                "retries": shod_trace["retries"],
+                "retry_status0": shod_trace["retry_status0"],
+                "retry_safe": shod_trace["retry_safe"],
+                "position_error_m": shod_trace["position_error_m"],
+                "rotation_error_deg": shod_trace["rotation_error_deg"],
+                "shank_rotation_error_deg": shod_shank_err_deg,
+                "foot_weight": shod_trace["foot_weight"],
+                "shod_ground_offset_m": shod_ground_offset,
+                "standing_sole_z_m": np.asarray([z for _, z in shoe_targets], dtype=np.float64),
+            }
         root_pos[:, 2] += shoe_height_offset
         if zero_slip:
             from muscle_supermimic.tasks.tracking.scripts.calibrate_shoe import zero_slip_reference
@@ -1481,15 +1653,30 @@ def import_clip(
                     "right": np.round(np.rad2deg(np.percentile(mtp_angles[:, 0], [5, 50, 95])), 2).tolist(),
                     "left": np.round(np.rad2deg(np.percentile(mtp_angles[:, 1], [5, 50, 95])), 2).tolist(),
                 }
-    report_path = output.with_suffix(".qc.json")
-    report_json = json.dumps(report, indent=2, allow_nan=False) + "\n"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("xb") as stream:
-        np.savez_compressed(stream, fps=fps, root_pos=root_pos, root_quat=root_quat, joint_pos=joint_pos,
-                            joint_names=np.asarray(joint_names))
-    with report_path.open("x", encoding="utf-8") as stream:
-        stream.write(report_json)
+    if output is not None:
+        report_path = output.with_suffix(".qc.json")
+        report_json = json.dumps(report, indent=2, allow_nan=False) + "\n"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("xb") as stream:
+            np.savez_compressed(stream, fps=fps, root_pos=root_pos, root_quat=root_quat, joint_pos=joint_pos,
+                                joint_names=np.asarray(joint_names))
+        with report_path.open("x", encoding="utf-8") as stream:
+            stream.write(report_json)
     return report
+
+
+def _save_stage_trace_npz(path: Path, stage_trace: dict) -> None:
+    """Flatten a stage_trace dict into a compressed .npz archive."""
+    flat: dict[str, np.ndarray] = {}
+    for key, val in stage_trace.items():
+        if isinstance(val, dict):
+            for sub_key, sub_val in val.items():
+                flat[f"{key}__{sub_key}"] = np.asarray(sub_val)
+        else:
+            flat[key] = np.asarray(val)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        np.savez_compressed(stream, **flat)
 
 
 def main() -> None:
@@ -1506,14 +1693,22 @@ def main() -> None:
     parser.add_argument("--zero-slip", action="store_true",
                         help="Remove residual stance sole sliding in world XY after shod projection")
     parser.add_argument("--subject-scale", help="SubjectScale JSON path, inline JSON, or 'auto'")
+    parser.add_argument("--stage-trace", type=Path,
+                        help="Optional new .npz path to write opt-in per-stage retargeting diagnostics")
     args = parser.parse_args()
     if args.output.suffix != ".npz" or args.output.exists() or args.output.with_suffix(".qc.json").exists():
         parser.error("output must be a new .npz path with no existing .qc.json sidecar")
+    if args.stage_trace is not None and (args.stage_trace.suffix != ".npz" or args.stage_trace.exists()):
+        parser.error("--stage-trace must be a new .npz path")
+    stage_trace: dict | None = {} if args.stage_trace is not None else None
     report = import_clip(
         args.trial, args.output, args.start_frame, args.frames, args.belt_speed,
         tuple(args.shoe_artifacts) if args.shoe_artifacts else None, args.shoe_height_offset,
         zero_slip=args.zero_slip, subject_scale=args.subject_scale,
+        stage_trace=stage_trace,
     )
+    if args.stage_trace is not None and stage_trace is not None:
+        _save_stage_trace_npz(args.stage_trace, stage_trace)
     print(f"{args.output}: {report['frames']} frames at {report['fps']:g} Hz")
     print(f"QC: {args.output.with_suffix('.qc.json')}")
 
