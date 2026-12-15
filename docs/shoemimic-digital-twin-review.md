@@ -1280,3 +1280,97 @@ The all-clip 8k mean knee changes using each rollout’s own stance were +0.22°
 
 Local evidence at revision `2fad4cf` is in `logs/v441-response-trace/`. See `README.md` for methods, `angles.csv`, `forces.csv` and `swap.csv` for results, and `trace_angles.py`, `plate.py`, `swap.py` and `figure.py` for reproduction.
 
+---
+
+## 14 December 2026 · v44.2A–C Full Audit Results & Findings (Neon)
+
+**Source revision:** `202e39b` on `master` (all three `v44.2A`–`v44.2C` audit pipelines implemented, verified clean: `31/31` combined CUDA pytest passing).
+**Commands run:**
+```powershell
+python scripts/audit_v44_2b_plate_wrench.py --subjects F06 F11 --out logs/v44.2b-plate-wrench
+python scripts/audit_v44_2a_retarget.py --subjects F06 F11 --splits held-out train --workers 4 --out logs/v44.2a-retarget
+python scripts/audit_v44_2c_controller_swap.py swap --subjects F06 F11 --out logs/v44.2c-controller-swap/swap
+python scripts/audit_v44_2c_controller_swap.py scorecard --variant v44_base=... --variant v44_2_zcal=... --out logs/v44.2c-controller-swap/scorecard
+# Plus 8k held-out replay with --record-ankle-control + --record-biomechanics (v44-base allocator, clip phase off, 0 failed clips) ->
+python scripts/audit_v44_2c_controller_swap.py trace-ankle --f06-npz ... --f11-npz ... --out logs/v44.2c-controller-swap/trace-ankle
+```
+**Deliverables (all raw V3D exports and `calibrated_v42` untouched):**
+- `logs/v44.2a-retarget/` (`manifest.json`, `stage_summary.csv`, `per_trial_stages.csv`, `solver_diagnostics.csv`, `summary.json`, stage PNGs)
+- `logs/v44.2b-plate-wrench/` (`manifest.json`, `plate_audit.json`, `cop_comparison.csv`, `recomputed_work_summary.csv`, `loto_sensitivity.csv`, 3 PNGs)
+- `logs/v44.2c-controller-swap/` (`swap/`, `scorecard/`, `trace-ankle/` including `ankle_control_F11_right.png`, `ankle_control_f06_vs_f11_right.png`, `corridor_audit.csv`, `ankle_control_summary.json`)
+
+---
+
+### 1. v44.2B · Complete 3D Plate Wrench & Recomputed ID — **Root cause of F11 CoP/work divergence found**
+
+- **Root cause (measured raw C3D vs Visual3D export):** Visual3D's `FP_Auto_Baseline` injected massive per-trial pitch-moment offsets into F11 (`Dev3_1: −31.42`, `Dev3_2: +9.52`, `FR3_1: +0.29`, `FR3_2: +28.18 N·m`) vs true flight-phase pitch moments (`−0.01` to `−4.59 N·m`). That offset shifted V3D CoP by `−25` to `+23 mm` across trials and caused V3D's `Segment_to_COFP_Distance = 0.20 m` filter to drop `38–43%` of F11 `Dev3_1` and `FR3_2` stances.
+- **Validation:** Pure-Python Type 6 C3D reader is bit-exact (`0.00`) vs `ezc3d`; Winter-adjusted 2-bidir 20 Hz Butterworth matches V3D (`std = 0.20–1.42 N`). Feeding original V3D GRF + CoP into our bottom-up Newton-Euler ID reproduces V3D exported moments at **ankle `r = 0.9997–0.9999` (`RMS 0.013–0.022 Nm/kg`)** and **knee `r = 0.988–0.999` (`RMS 0.051–0.148 Nm/kg`)** across all 8 trials × both legs.
+- **CoP comparison (`>100 N`, both legs, Fz-weighted contact median, mm ahead of ankle):**
+
+| Estimator | F11 Δ (`Dev3−FR3`) | F06 Δ (`Dev3−FR3`) | **D (`ΔF11−ΔF06`)** | F11 `Dev3` trial spread |
+|---|---:|---:|---:|---:|
+| `v3d_exported` (matches `plate.py`) | `−23.31` | `−0.38` | `−22.92` | **`32.07 mm`** |
+| `vertical_load_proxy` (matches `plate.py`) | `−6.13` | `−2.12` | `−4.01` | `1.03 mm` |
+| `full_3d_global_zero` | `−5.38` | `−1.90` | `−3.48` | `1.56 mm` |
+| **`full_3d_local_zero`** | **`−5.04`** | **`−1.48`** | **`−3.56`** | **`0.32 mm`** |
+| `full_3d_c3d_corners_z60` | `−5.24` | `−1.72` | `−3.53` | `0.10 mm` |
+
+*(At `>200 N` and `>1000 N`, `full_3d_local_zero` stays invariant: `D = −3.32` and `−3.58 mm`, F11 Dev3 spread `0.40` and `1.32 mm`.)*
+
+- **Recomputed sagittal stance positive-work contrasts (`all_trials`, `v3d_assigned_full`, J/kg):**
+
+| Side & Joint | Method | F11 Δ | F06 Δ | **D (`ΔF11−ΔF06`)** | LOTO `D` range |
+|---|---|---:|---:|---:|---:|
+| Right `Ankle+` | `v3d_original` | `−0.0822` | `+0.0216` | `−0.1038` | `[−0.2021, −0.0055]` |
+| Right `Ankle+` | **`reconstructed_local_exact_inert`** | **`+0.0126`** | **`−0.0014`** | **`+0.0140`** | `[−0.0103, +0.0384]` |
+| Left `Ankle+` | `v3d_original` | `−0.1010` | `+0.0205` | `−0.1215` | `[−0.1957, −0.0473]` |
+| Left `Ankle+` | **`reconstructed_local_exact_inert`** | **`−0.0088`** | **`+0.0006`** | **`−0.0094`** | `[−0.0178, −0.0009]` |
+| Right `Knee+` | `v3d_original` | `+0.0742` | `−0.0170` | `+0.0912` | `[+0.0141, +0.1683]` |
+| Right `Knee+` | **`reconstructed_local_exact_inert`** | **`+0.0151`** | **`−0.0103`** | **`+0.0254`** | `[−0.0009, +0.0517]` |
+| Left `Knee+` | `v3d_original` | `+0.0595` | `+0.0172` | `+0.0423` | `[−0.0035, +0.0880]` |
+| Left `Knee+` | **`reconstructed_local_exact_inert`** | **`+0.0127`** | **`+0.0205`** | **`−0.0079`** | `[−0.0237, +0.0079]` |
+
+- **Conclusion (measured):** The large F11 ankle-to-knee work redistribution (`−0.137 / +0.135 J/kg`, `−54.2 mm` CoP) **does not survive** complete 3D plate wrench reconstruction (invariant across `z_eff ∈ [0, 90] mm`, global vs local zeroing, and `exact_inert` vs `full_id`). The real surviving measured CoP contrast is modest (`F11 −5.0 mm`, `F06 −1.5 mm`, `D = −3.6 mm`), and surviving positive-work `D` is near zero at the ankle (`+0.014` R / `−0.009` L) and small/inconsistent at the knee (`+0.025` R / `−0.008` L). **Do NOT tune the simulator to the corrupted V3D `FP_Auto_Baseline` joint-work targets.**
+
+---
+
+### 2. v44.2A · Motion-Reference Stage Trace — **Two exact pipeline drops pinpointed**
+
+Reproduces Codex's right 100 N held-out `D_p50` to within `0.007°` (`v3d_export +2.71°`, `calibrated_v42 +0.28°`, `live_contact +0.71°`) and marks F11 held-out left unavailable (`max = 1 < 3`).
+
+- **Right 100 N `D = ΔF11 − ΔF06` (`TD / 50% stance`, deg):**
+
+| Split & Signal | `v3d_export` | `marker_recon` | `static_level` | `ik` | `shod_proj` | `cal_v42` | `live_contact` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Held-out `ankle_coord` abs | `+1.43/+2.71` | **`+0.83/+0.60`** | `+1.07/+0.82` | `+1.38/+0.88` | **`+4.60/+0.28`** | `+4.67/+0.28` | `+1.87/+0.71` |
+| Held-out `ankle_coord` exc | `0.00/+1.29` | `0.00/−0.23` | `0.00/−0.25` | `0.00/−0.50` | **`0.00/−4.32`** | `0.00/−4.39` | `0.00/−1.17` |
+| Held-out `shank_pitch` abs | — | `+1.06/+0.39` | `+1.06/+0.39` | `+1.22/+0.58` | **`+3.86/+0.26`** | `+3.92/+0.26` | `+0.73/+0.56` |
+| Held-out `outsole_pitch` abs | — | `−0.99/−1.45` | `+0.02/−0.42` | `+0.26/−0.13` | `−0.19/−0.35` | `−0.20/−0.35` | `−1.07/+0.25` |
+| Train `ankle_coord` abs | `+3.61/+3.95` | **`+1.97/+0.39`** | `+2.20/+0.61` | `+2.14/+0.26` | **`+5.06/−0.28`** | `+5.18/−0.29` | `+2.04/+0.08` |
+| Train `ankle_coord` exc | `0.00/+0.33` | `0.00/−1.58` | `0.00/−1.59` | `0.00/−1.88` | **`0.00/−5.34`** | `0.00/−5.47` | `0.00/−1.96` |
+
+- **Two distinct failure points in `import_visual3d.py`:**
+  1. **`v3d_export → marker_recon`:** 50%-stance `D` drops `+2.71° → +0.60°` (held-out) and `+3.95° → +0.39°` (train) before leveling or IK even run, indicating rigid marker-cluster definition / shank-vs-foot tracking differences relative to V3D's `RAnkleAngle_X`.
+  2. **`ik → shod_projection`:** On **F11**, IK carries huge segment orientation residuals (`femur 16.9°–21.2°`, `shank 9.2°–12.1°`, `calcn 9.9°–11.7°` vs F06 `1.8°–4.0°`), causing `project_shod` to fall into **`retry_safe` on 46%–100% of F11 stance frames** (`FR3_2`: `100%` TD, `46%` midstance; `Dev3_2`: `47%` TD, `66%` midstance; vs `0%–12%` on F06; `0%` joint-limit hits on both). That injects a `+2.6°` artificial TD shank-pitch jump in `D` (`+1.22° → +3.86°`) and collapses excursion `D_50` (`−0.50° → −4.32°`).
+
+---
+
+### 3. v44.2C · Reconciled Swap & Synchronized Ankle-Control Trace — **Hard plantarflexor torque ceiling exposed**
+
+- **Swap reconciliation (`logs/v44.2c-controller-swap/swap/`):** Reproduces Codex's `swap.csv` exactly (`8k` held-out 100 N: F06 knee `+0.18°` own / `+0.82°` matched, ankle RMS `1.11°`; F11 knee `+0.85°` own / `+1.28°` matched, ankle RMS `1.26°`), confirming the controller adapts kinematically to the physical swap even on a fixed reference.
+- **Synchronized ankle-control & 4° corridor audit (`logs/v44.2c-controller-swap/trace-ankle/`, `8k` held-out right, 100 N):**
+  - **The 4° tracking corridor does NOT cause F11's excess midstance dorsiflexion** (`corridor_permits_excess_midstance_df = 0` on both runners).
+  - **Hard midstance plantarflexor saturation (simulated):** On **F11**, from **45% to 85% of stance** on **both** FR3 and Dev3, the policy pins `delta_q = −28.6°` (full lower action bound) and `kp = kp_zoh_max` (`100%` midstance occupancy; `stance_kd_cap_occupancy = 38–39%` F11, `54–56%` F06), commanding **`midstance_tau_des = −2.55 Nm/kg`** (peaking at `−3.0 Nm/kg` — matching human peak ankle moment!).
+  - **Realized `tau_muscle` hits a hard ceiling at `−1.90 Nm/kg`** (`midstance_tau_muscle_mean = −1.57 / −1.50 Nm/kg` on F11 → **`midstance_tau_gap_rms = 1.01–1.09 Nm/kg`**, vs `0.49–0.50 Nm/kg` on F06 where `in_corridor_frac_midstance = 98.4–98.8%` vs `25.9–36.3%` on F11).
+  - **Direct consequences:** (1) F11's ankle collapses `+5.0°–7.7°` into extra dorsiflexion (`29.5°` vs `25.3°` ref) and rebounds early into push-off (`+14 W/kg` excess positive ankle power); (2) across `50%–80%` stance, **rail-pinning wipes `Δq_eq`, `Δkp`, and `Δtau_muscle` flat to zero** on both shoes and both runners, erasing push-off differentiation.
+
+---
+
+### 4. Updated Next-Step Synthesis for Codex Review
+1. **Measurement targets are now clean:** `v44.2B` proved F11's large V3D ankle/knee work contrast was a `FP_Auto_Baseline` artifact (`32.1 → 0.32 mm` Dev3 CoP spread). Recomputed 3D CoP `D = −3.6 mm` (`F11 −5.0`, `F06 −1.5 mm`) and small/near-zero ankle/knee positive-work `D` are the validated physical baselines — **we should NOT chase `-0.137 / +0.135 J/kg`**.
+2. **Three real simulator/pipeline bugs now cleanly isolated (all independent of PRE):**
+   - **Bug A (Controller/Muscle plant, `v44.2C`):** Plantarflexor muscles saturate at `−1.90 Nm/kg` against `−2.55 to −3.0 Nm/kg` commanded torque (`1.0–1.1 Nm/kg` deficit on F11), pinning `delta_q` and `kp` at 100% from 50–80% stance, causing F11's `+5–7.7°` dorsiflexion collapse and `2×` push-off power, and zeroing out push-off shoe contrasts. *(Check plantarflexor `F_max`/scaling, Achilles tendon strain `eps0` / force-velocity operating point, and `kp_zoh_max` / `delta_q` limits.)*
+   - **Bug B (Shoe model, `v44.2` Row 2):** `shoe_bending_stiffness_nm_rad = 0.0` for both `FR3` and `Dev3` in `scripts/build_canonical_shoes.py`, while `Dev3`'s `2.57×` higher `slider_modulus_pa` (`607` vs `236 kPa`) imposes a runner-invariant `+0.35 W/kg` quad tax on both runners.
+   - **Bug C (Retargeting, `v44.2A`):** F11's large IK orientation residuals (`10°–21°`) trigger `project_shod` `retry_safe` on `46%–100%` of stance frames, distorting TD shank pitch and ankle excursion before training even begins.
+
+
