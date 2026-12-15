@@ -1373,4 +1373,39 @@ Reproduces Codex's right 100 N held-out `D_p50` to within `0.007°` (`v3d_export
    - **Bug B (Shoe model, `v44.2` Row 2):** `shoe_bending_stiffness_nm_rad = 0.0` for both `FR3` and `Dev3` in `scripts/build_canonical_shoes.py`, while `Dev3`'s `2.57×` higher `slider_modulus_pa` (`607` vs `236 kPa`) imposes a runner-invariant `+0.35 W/kg` quad tax on both runners.
    - **Bug C (Retargeting, `v44.2A`):** F11's large IK orientation residuals (`10°–21°`) trigger `project_shod` `retry_safe` on `46%–100%` of stance frames, distorting TD shank pitch and ankle excursion before training even begins.
 
+---
+
+## 14 December 2026 · Plantarflexor Ceiling, Foam Bench & Static-Pelvis Autopsies (Neon)
+
+Follow-up read-only diagnostics on `logs/v44.2c-controller-swap/trace-ankle/{F11,F06}_model_008000_ankle_control.npz`, `D:\Biomotions\digital-shoe\outputs\catalog\tested\`, and subject static manifests (`658ef83`):
+
+### 1. Why simulated plantarflexor torque hits a hard wall at `−1.5 to −1.9 Nm/kg`
+- **Muscles are NOT too weak:** Total isometric plantarflexor capacity (`sum(F_max * |r_ankle|)`) is **`−4.63 Nm/kg` (`−329 Nm`) on F11** and **`−6.29 Nm/kg` (`−502 Nm`) on F06**; antagonist dorsiflexor co-contraction is negligible (`+0.03–0.04 Nm/kg`).
+- **Root cause 1 — Biarticular gastrocnemius shutoff in near-isometric midstance (`|qd| < 2 rad/s`):**
+
+| Runner | `tau_des` | `tau_muscle` | Shortfall | `soleus_r` (`act`, `l_m`, `F_T/Fmax`) | `gasmed_r` (`act`, `l_m`, `F_T/Fmax`) | `gaslat_r` (`act`, `l_m`, `F_T/Fmax`) |
+|---|---:|---:|---:|---|---|---|
+| **F11** | `−2.72 Nm/kg` | `−1.49 Nm/kg` | **`−1.23 Nm/kg` (`−88 Nm`)** | `0.81`, `1.20`, `0.60` | **`0.02`**, `1.04`, `0.04` | **`0.02`**, `1.09`, `0.05` |
+| **F06** | `−2.26 Nm/kg` | `−1.78 Nm/kg` | `−0.49 Nm/kg` | `0.70`, `1.16`, `0.60` | **`0.06`**, `0.93`, `0.08` | **`0.05`**, `1.00`, `0.08` |
+
+  - `gasmed_r` (`92 Nm` capacity) and `gaslat_r` (`48 Nm` capacity) sit at optimal length (`l_m = 1.00–1.09`, `v_f ≈ 0`), yet the PGD allocator shuts them off to **`1%–2%`** on F11 (`5%–6%` on F06) because their `+20–21 mm` knee-flexion moment arm fights midstance knee extension (`−252 Nm`, `vaslat_r act = 0.98`) on top of `metabolic_reg` (`gasmed reg_w = 1.95`).
+  - Meanwhile, `ankle_angle_r` has tiny open-chain swing inertia (`I_diag = 0.00767 kg·m²`), capping `kp0 = kp_zoh_max = 61.3 Nm/rad` (`kp_max = 371 Nm/rad`, `kd_rmax = 0.74 Nm·s/rad`), so F11 must collapse `+5°–7.7°` past `q_ref` just to stretch `kp × (q_eq − q)` to `−200 Nm`, rail-pinning `kp` and `delta_q` at `100%` across `50%–80%` stance.
+- **Root cause 2 — Push-off Force–Velocity collapse (top-20% `|tau_des|`):** Fast shortening (`v_f = −0.216 m/s` on F06 soleus; `−0.14 to −0.15 m/s` on F11 gastrocs) drops `F_T / F_max` to **`0.18`** on F06 soleus (cutting total PF torque from `−373 Nm` isometric to `−80 Nm`) and **`0.17–0.20`** on F11 gastrocs.
+
+### 2. Digital-Shoe bench foam audit (FR3 vs Dev3) — Clean
+- Constitutive column-bed fit matches Instron bench curves to `0.1–0.2%` energy return and `0.01 J` loss across all `160–280 ms` / `1600–2800 N` cycles:
+  - **`FR3`** (`200 ms, 2000 N`): measured **`90.7%` ER**, `18.06 mm` compression, `1.47 J` loss (model `90.8%`, `1.48 J`).
+  - **`Dev3`** (`200 ms, 2000 N`): measured **`89.8%` ER**, `15.81 mm` compression, `1.42 J` loss (model `89.9%`, `1.43 J`).
+- Foam viscoelasticity is faithfully matched to bench data (`FR3` is `+2.25 mm` more compliant and `+0.9%` higher ER); `shoe_bending_stiffness` remains off (`0.0`) per project direction.
+
+### 3. F11 vs F06 static pelvis tilt (`v44.2A` follow-up)
+- F11 has **`+15.9°–16.9°` static anterior pelvis tilt** across all 4 static trials (`Dev3_1/2: +16.9°/+15.9°`, `FR3_1/2: +16.0°/+16.6°`) vs F06's `+7.0°–12.7°`, tracking F11's `16.9°–21.2°` IK femur rotation error that drives `project_shod` `retry_safe` (`46%–100%` stance frames).
+
+### 4. Next screens (`v44.2` Row 4 & Row 3, `8k` frozen-actor, no bending stiffness)
+Testing single-factor `8k` screens on both F11 and F06 via `scripts/run_v44_2_interventions.py`:
+1. **Row 4 (`sol_gas`, `gastroc_mult = 0.25`)** — test releasing midstance gastrocnemius shutoff.
+2. **Row 4 (`pf_eps0`, `0.033` stiffer and `0.065` more compliant vs baseline `0.049`)** — test Achilles series-elastic operating point & push-off fiber velocity.
+3. **Row 3 (`ankle_gain`, `ankle_gain_mult = 1.5` with `--ankle-telemetry`)** — test bilateral ankle gain boost within ZOH limits.
+
+
 
