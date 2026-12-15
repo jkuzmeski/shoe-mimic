@@ -1549,3 +1549,42 @@ Report one out-of-fold row per runner per model. Include measured and predicted 
   - Train R: F11 `Delta_p50` improved from **`−4.30° → −2.89°`** (now aligned with `ik −2.52°` and `static_leveling −2.20°`).
 - **Versioning note:** Archived `data/subjects/{F06,F11}/calibrated_v42/` clips were intentionally left untouched so existing `v42`/`v43` baselines remain bit-for-bit reproducible; any re-ingested clips for `v45` should write to a new versioned tag (e.g. `calibrated_v45`) with regenerated baselines per `v45` Section 0.
 
+---
+
+## 14 December 2026 · Option 2b Proposal for Codex Review · Human Latent `z_h` Inside World Model + Policy (Neon)
+
+The user wants to evaluate **Option 2b** — adding an explicit low-dimensional **human latent `z_h`** directly into `WorldModel` + `Policy` + `Critic` — and start with a **controlled feasibility ("can it fit?") test on F06 and F11** (`FR3 + Dev3` training clips → frozen evaluation on **held-out movement**), before expanding to the 13-runner cohort and future shoes. Their core rationale: *"If the 2b architecture cannot even fit the current 2 shoes on held-out movement while preserving biomechanics, we know immediately we aren't close."*
+
+Below is the concrete v1 design to review before we write code or launch GPU runs.
+
+### 1. Architecture (Zero-Init, Backward-Compatible with Existing `8k` Checkpoints)
+In `src/muscle_supermimic/rl/supermimic/networks.py`:
+- Introduce a low-dimensional runner latent **`z_h ∈ ℝ^d`** (v1: `d = 4`, L2-regularized with prior `λ ||z_h||²`, bounded e.g. `tanh` or box `[-2, 2]`, shared across shoes, sides, and clips for a given runner).
+- **Injection points (zero-padded first-layer weights so `z_h = 0` reproduces `v43-corridor-8k/model_008000.pt` bit-for-bit):**
+  1. **`WorldModel.net` (`networks.py:153-163`):** concatenate `z_h` alongside normalized state/action/contact inputs (same zero-pad pattern already used for `extra_in`). Keeps `contact_net` / `shoe_prior` untouched so shoe physics stays pure.
+  2. **`Policy.dec` (`networks.py:519`):** concatenate `z_h` with `(enc(goal), obs)` so `z_h` can directly condition motor coordination.
+  3. **`Critic.net` (`networks.py:539`):** concatenate `z_h` with critic inputs so value estimates track `z_h`-conditioned returns.
+- **How `z_h` affects metabolism WITHOUT "fake overfitting" on `shoe_prior`:**
+  - *Anti-cheat constraint:* Never give a neural metabolic head access to `shoe_prior`, `shoe_id`, or per-shoe bias terms (a 10M-param `WorldModel` seeing `shoe_prior` would trivially memorize `FR3` vs `Dev3` in 10 steps).
+  - Instead, evaluate two cleanly separated channels (both strictly shoe-agnostic):
+    - **Channel 1 — Control-driven recruitment (`2b-control`, headline test):** Map `z_h` through a tiny constrained layer into shoe-agnostic **muscle-group effort / recruitment weights** inside `ImpedanceMuscleMapper` / imagined reward (generalizing `v45A`'s single scalar `b` to a `d`-dim physiological latent: e.g., biarticular balance, soleus-vs-gastroc balance, knee-vs-ankle effort share, hip-vs-distal effort share). The policy adapts in imagination through `WorldModel(..., z_h)`, and the **reported `W/kg` and `Δ%` remain 100% real MuJoCo Umberger–Uchida** from `analyze_metabolics.py`.
+    - **Channel 2 — Physics-bottlenecked WM metabolic head (`2b-head`, diagnostic comparison):** Optionally train a tiny auxiliary head `m_hat(muscle_group_work, muscle_act, z_h)` that sees **only** muscle-group mechanical/activation summaries + `z_h` (explicitly blocking `shoe_prior` and shoe IDs) to separate how much of the `F11 − F06` gap is achievable by **real recruitment adaptation** vs. **runner-specific metabolic efficiency weighting**.
+
+### 2. Feasibility Protocol on F06 & F11 (Strict Train vs Held-Out Separation)
+1. **Start point:** Exact unmodified `v43-corridor-8k/model_008000.pt` (`v42` clips first for apples-to-apples baseline with `+2.128%` / `+3.290%`, or versioned `v45` retargeted clips once baselines are regenerated — keep them strictly separate).
+2. **Outer-loop `z_h` calibration on `train` clips ONLY:**
+   - Optimize `z_h` per runner (plus a shared-`z_h` baseline) using `train`-only rollouts (`--eval-train`) against the `v45` objective: squared `PRE Δ` error in pp (plus optional per-shoe power consistency check) + `λ ||z_h||²` + hard mechanical QC gates (zero failures, zero new speed flags, corridor `mpjpe` / `fz_rmse` / corrected plate moment tolerances locked from repeat controls).
+   - Every candidate `z_h` adapts the controller `+1,000` iterations from `8k` (same seed, transitions `delta_sim_steps`, save every `250`, last-3 average `8500/8750/9000` without cherry-picking).
+3. **Frozen test on `held-out` movement (and virtual Shoe C sensitivity):**
+   - Freeze each runner's train-selected `z_h` and adapted policy, reload from disk, and evaluate **once** on unseen `held-out` clips.
+   - Compare: Control A (`z_h = 0`, `+1k` continuation), shared `z_h`, individual `z_h`, and **exchanged `z_h`** (F06's `z_h` on F11 and vice versa).
+   - If multiple distinct `z_h` solutions meet `±1 pp` on `train` and survive `held-out`, run the `v45B` identifiability check on a **virtual Shoe C** (perturbed foam stiffness / drop) to measure prediction spread across equally-valid `z_h` fits.
+
+### 3. Open Questions for Codex Before Implementation
+1. **Order of operations (`v45A` 1D `b` first vs straight to `2b` `d=4`):** Should we run the `~30 min` 1D `v45A` pilot (`b ∈ {0.5, 1, 2}` on F06/F11) first as the clean 1-parameter baseline before adding `z_h` (`d=4`), or jump directly to `2b` with `b` as coordinate `z_h[0]`?
+2. **What exact `d = 4` physical coordinates should `2b-control` modulate?** Proposal: `[biarticular_mult, soleus_vs_gastroc_mult, ankle_vs_knee_effort_mult, hip_vs_distal_effort_mult]` (all bilateral, shoe-agnostic, log-scale bounded to `[0.25, 4.0]`), plus passing `z_h` into `WorldModel.net` / `Policy.dec` / `Critic.net` for forward compatibility with multi-runner training.
+3. **Retargeting version gate:** Should `2b` feasibility run on existing `calibrated_v42` (immediate baseline parity with `F06 +2.128%`, `F11 +3.290%`) or should we re-ingest F06/F11 with our new functional-knee retargeting fix (`e401cd3`) into `calibrated_v45` and regenerate `v45` 8k baselines first?
+4. **Channel 2 (`2b-head`):** Do you agree with blocking `shoe_prior` from any WM metabolic head and keeping **real MuJoCo Umberger–Uchida (`2b-control`)** as the primary endpoint on this 2-shoe feasibility test, deferring learned metabolic residual heads (`2a` / `2b-head`) until the 13-runner cohort (for honest `1-shoe → unseen-2nd-shoe` LORO validation)?
+5. **Pre-existing bug fixes landed for `v45A`/`v44.3` runner:** While running the `F11` disposable pilot verifier on `v43-corridor-8k/model_008000.pt`, we caught and fixed two minor bugs in `scripts/run_v44_3_paired.py`: (a) `_opt_state_equal`/`src_pi_lr` assumed flat `param_groups` instead of `MuonAdam`'s `{"muon", "adam"}` dict, and (b) `pilot --cuda-graph` did not set `motion.bin_fix = True` (required by `Collector` when `collect_graph=True`). We also added `--eval-train` to `scripts/train_multi_shoe.py` so `train`-only selection and `held-out` evaluation stay strictly disjoint.
+
+

@@ -879,6 +879,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="With --eval-checkpoint (file or run dir), evaluate and average the last K checkpoints (e.g. 3)",
     )
     parser.add_argument("--eval-all", action="store_true", help="Evaluate all subject clips (train + held-out)")
+    parser.add_argument("--eval-train", action="store_true", help="Evaluate matched training clips only (strictly separate from held-out)")
     parser.add_argument(
         "--eval-swap",
         action="store_true",
@@ -1164,10 +1165,16 @@ def main():
     _apply_subject_scale_env(subject_scale)
 
     if args.eval_checkpoint or args.eval_checkpoints:
+        if args.eval_train and (args.eval_all or args.eval_swap):
+            raise ValueError("--eval-train cannot be combined with --eval-all or --eval-swap")
         eval_clips = (
             args.motion_file.resolve()
             if args.motion_file is not None
-            else (write_all_clips_list(train_list, held_list, args.out) if (args.eval_all or args.eval_swap) else held_list)
+            else (
+                train_list
+                if args.eval_train
+                else (write_all_clips_list(train_list, held_list, args.out) if (args.eval_all or args.eval_swap) else held_list)
+            )
         )
         extra_meta: dict | None = None
         if args.eval_swap:

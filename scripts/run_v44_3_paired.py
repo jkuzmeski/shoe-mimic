@@ -137,6 +137,12 @@ def _state_dict_all_finite(sd: dict) -> bool:
 
 
 def _opt_state_equal(opt_sd_a: dict, opt_sd_b: dict) -> bool:
+    if set(opt_sd_a.keys()) != set(opt_sd_b.keys()):
+        return False
+    if "muon" in opt_sd_a and "adam" in opt_sd_a:
+        return _opt_state_equal(opt_sd_a["muon"], opt_sd_b["muon"]) and _opt_state_equal(
+            opt_sd_a["adam"], opt_sd_b["adam"]
+        )
     sa, sb = opt_sd_a.get("state", {}), opt_sd_b.get("state", {})
     if set(sa.keys()) != set(sb.keys()):
         return False
@@ -152,6 +158,20 @@ def _opt_state_equal(opt_sd_a: dict, opt_sd_b: dict) -> bool:
             elif va != vb:
                 return False
     return True
+
+
+def _opt_state_empty(opt_sd: dict) -> bool:
+    if "muon" in opt_sd and "adam" in opt_sd:
+        return _opt_state_empty(opt_sd["muon"]) and _opt_state_empty(opt_sd["adam"])
+    return len(opt_sd.get("state", {})) == 0
+
+
+def _opt_first_lr(opt_sd: dict) -> float:
+    if "muon" in opt_sd and "adam" in opt_sd:
+        for sub in (opt_sd["muon"], opt_sd["adam"]):
+            if sub.get("param_groups"):
+                return float(sub["param_groups"][0]["lr"])
+    return float(opt_sd["param_groups"][0]["lr"])
 
 
 def _opt_lrs(opt) -> list[float]:
@@ -230,7 +250,7 @@ def _verify_single_pilot_arm(
     opt_wm_match = _opt_state_equal(runner.opt_wm.state_dict(), src_ck["opt_wm"])
     opt_v_match = _opt_state_equal(runner.opt_v.state_dict(), src_ck["opt_v"])
     if runner.cfg.resume_reset_pi_opt:
-        opt_pi_ok = len(runner.opt_pi.state_dict().get("state", {})) == 0
+        opt_pi_ok = _opt_state_empty(runner.opt_pi.state_dict())
     else:
         opt_pi_ok = _opt_state_equal(runner.opt_pi.state_dict(), src_ck["opt_pi"])
 
@@ -250,7 +270,7 @@ def _verify_single_pilot_arm(
     if runner.cfg.resume_pi_lr_mult is not None or runner.cfg.resume_reset_pi_opt:
         post_load_pi_lr_ok = abs(post_load_lrs["pi"][0] - expected_pi_lr) <= 1e-6 * max(expected_pi_lr, 1.0)
     else:
-        src_pi_lr = float(src_ck["opt_pi"]["param_groups"][0]["lr"])
+        src_pi_lr = _opt_first_lr(src_ck["opt_pi"])
         post_load_pi_lr_ok = abs(post_load_lrs["pi"][0] - src_pi_lr) <= 1e-6 * max(src_pi_lr, 1.0)
 
     no_stale_graphs_post_load = (runner.graphs is None) and (runner.collector is None)
@@ -727,8 +747,8 @@ def build_eval_commands(
     subj_dir = (subject_dir or (ROOT / "data" / "subjects" / subject)).resolve()
     src_ckpt = source_checkpoint.resolve()
     frozen_it = min(iters)
-    batch_flags = {"held_out": [], "all_clips": ["--eval-all"], "swap": ["--eval-swap"]}
-    batch_dir = {"held_out": "eval_ho", "all_clips": "eval_all", "swap": "eval_swap"}
+    batch_flags = {"held_out": [], "train_clips": ["--eval-train"], "all_clips": ["--eval-all"], "swap": ["--eval-swap"]}
+    batch_dir = {"held_out": "eval_ho", "train_clips": "eval_train", "all_clips": "eval_all", "swap": "eval_swap"}
 
     jobs: list[dict[str, Any]] = []
     for arm, run_dir, frozen_extra in (
@@ -1105,6 +1125,7 @@ def build_paired_report(
     splits: dict[str, Any] = {}
     for split_name, sub_dir, swap_sub in (
         ("held_out", "eval_ho", None),
+        ("train_clips", "eval_train", None),
         ("all_clips", "eval_all", "eval_swap"),
     ):
         a_map: dict[int, dict[str, Any]] = {}
@@ -1164,7 +1185,7 @@ def format_paired_report_md(report: dict[str, Any]) -> str:
     def _fmt(v: float | None, fmt: str = "+.3f") -> str:
         return "n/a" if v is None else format(v, fmt)
 
-    for split_name in ("held_out", "all_clips"):
+    for split_name in ("held_out", "train_clips", "all_clips"):
         sp = (report.get("splits") or {}).get(split_name)
         if not sp:
             continue
@@ -1379,6 +1400,7 @@ def main(argv: list[str] | None = None) -> int:
         motion.motion_file = str(tms.balance_shoe_clips(train_list, args.work_dir))
         motion.include_phase = False
         motion.compile = False
+        motion.bin_fix = True
         tms.apply_shoe_mount(motion.shoes, mount)
         cfg.env.scene.num_envs = args.envs
         cfg.env.auto_reset = False
