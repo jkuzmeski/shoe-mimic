@@ -1280,6 +1280,191 @@ def test_static_equilibrium_pitch_preserves_drop_order_and_lr_symmetry():
     assert pitches[("Dev3", "r")] - pitches[("FR3", "r")] > 0.8
 
 
+def test_functional_knee_axis_and_shank_tibial_untorsion(tmp_path: Path):
+    """Twisted epicondyles/malleoli and 15 deg external tibial torsion must be recovered cleanly."""
+    import json
+    import mujoco
+    from scipy.spatial.transform import Rotation
+    from muscle_supermimic.assets.robots.model_info import ModelInfo
+    from muscle_supermimic.tasks.tracking.scripts import import_visual3d as iv3d
+
+    model = mshuman700.compiled_model(locomotion=True)
+    info = ModelInfo(model)
+    data = mujoco.MjData(model)
+    q0 = model.qpos0[model.jnt_qposadr[info.indep_ids]].copy()
+    data.qpos[7:] = info.full_joint_pos(q0)[0]
+    mujoco.mj_kinematics(model, data)
+
+    seg_ids = [[model.body(f"{b}_{s}").id for b in ("femur", "tibia", "calcn")] for s in ("r", "l")]
+    ctr_ids = [[model.body(f"{b}_{s}").id for b in ("femur", "tibia", "talus")] for s in ("r", "l")]
+    rest_rot = np.array([[data.xmat[bid].reshape(3, 3).copy() for bid in row] for row in seg_ids])
+    rest_ctr = np.array([[data.xpos[bid].copy() for bid in row] for row in ctr_ids])
+    pelvis_id = model.body("pelvis").id
+    rest_pelvis_rot = data.xmat[pelvis_id].reshape(3, 3).copy()
+    rest_pelvis_pos = data.xpos[pelvis_id].copy()
+
+    def _write_table(path: Path, src: str, cols: list[tuple[str, str, str, str]], arr: np.ndarray) -> None:
+        with path.open("w", encoding="utf-8", newline="\n") as f:
+            f.write("\t".join(["", *[src for _ in cols]]) + "\n")
+            f.write("\t".join(["", *[c[0] for c in cols]]) + "\n")
+            f.write("\t".join(["", *[c[1] for c in cols]]) + "\n")
+            f.write("\t".join(["", *[c[2] for c in cols]]) + "\n")
+            f.write("\t".join(["ITEM", *[c[3] for c in cols]]) + "\n")
+            for i, row in enumerate(arr):
+                f.write(f"{i + 1}\t" + "\t".join(f"{float(v):.8f}" for v in row) + "\n")
+
+    clusters = (iv3d.PELVIS,) + tuple(
+        tuple(side + name for name in grp)
+        for side in iv3d.SIDES
+        for grp in (("TH1", "TH2", "TH3", "TH4"), ("SH1", "SH2", "SH3", "SH4"), iv3d.FOOT)
+    )
+    dyn_names = sum(clusters, ())
+    landmarks = tuple(side + name for side in iv3d.SIDES for name in ("LFC", "MFC", "LMAL", "MMAL"))
+    ctr_names = tuple(side + name for side in iv3d.SIDES for name in ("HIP", "KNEE", "ANKLE"))
+
+    def _build_trial(
+        name: str,
+        peak_knee_deg: float,
+        *,
+        torsion_deg: tuple[float, float] = (-15.0, 15.0),
+        fem_twist_deg: tuple[float, float] = (12.0, -12.0),
+        shk_twist_deg: tuple[float, float] = (-15.0, 15.0),
+    ) -> tuple[Path, np.ndarray]:
+        tdir = tmp_path / name
+        tdir.mkdir(parents=True, exist_ok=True)
+        fps, n_frames = 200.0, 32
+        (tdir / "visual3d_manifest.json").write_text(json.dumps({
+            "schema": "visual3d_export_manifest_1", "subject": "SYN", "trial": name, "shoe": "FR3",
+            "point_rate_hz": fps, "marker_units": "m", "time_units": "s",
+            "forward_axis": "+X", "up_axis": "+Z", "belt_speed_m_s": 3.0, "marker_time_file": "motion_time.txt",
+        }), encoding="utf-8")
+
+        # Static marker positions in lab frame.
+        p_c = rest_pelvis_pos + np.array([0.0, 0.0, 0.08])
+        sta_m: dict[str, np.ndarray] = {
+            "LASI": p_c + np.array([0.10, +0.12, 0.02]),
+            "RASI": p_c + np.array([0.10, -0.12, 0.02]),
+            "LPSI": p_c + np.array([-0.10, +0.08, 0.03]),
+            "RPSI": p_c + np.array([-0.10, -0.08, 0.03]),
+        }
+        foot_local_offsets: list[dict[str, np.ndarray]] = [{}, {}]
+        for si, (s_up, sign) in enumerate((("R", -1.0), ("L", 1.0))):
+            hip, knee, ank = rest_ctr[si]
+            th_mid, sh_mid = 0.5 * (hip + knee), 0.5 * (knee + ank)
+            sta_m[f"{s_up}TH1"] = th_mid + np.array([0.06, sign * 0.07, 0.05])
+            sta_m[f"{s_up}TH2"] = th_mid + np.array([-0.05, sign * 0.08, 0.03])
+            sta_m[f"{s_up}TH3"] = th_mid + np.array([0.05, sign * 0.07, -0.05])
+            sta_m[f"{s_up}TH4"] = th_mid + np.array([-0.04, sign * 0.06, -0.06])
+            sta_m[f"{s_up}SH1"] = sh_mid + np.array([0.05, sign * 0.06, 0.05])
+            sta_m[f"{s_up}SH2"] = sh_mid + np.array([-0.04, sign * 0.06, 0.04])
+            sta_m[f"{s_up}SH3"] = sh_mid + np.array([0.04, sign * 0.05, -0.05])
+            sta_m[f"{s_up}SH4"] = sh_mid + np.array([-0.04, sign * 0.05, -0.05])
+            rz_tau = Rotation.from_euler("z", torsion_deg[si], degrees=True).as_matrix()
+            base_ft = {
+                "CAL1": np.array([-0.06, 0.00, -0.02]),
+                "CAL2": np.array([-0.07, sign * 0.025, -0.05]),
+                "CAL3": np.array([-0.07, -sign * 0.025, -0.05]),
+                "MT1H": np.array([0.13, -sign * 0.035, -0.04]),
+                "MT5H": np.array([0.11, sign * 0.035, -0.045]),
+            }
+            for lbl, off in base_ft.items():
+                foot_local_offsets[si][lbl] = off
+                sta_m[f"{s_up}{lbl}"] = ank + rz_tau @ off
+            rz_fem = Rotation.from_euler("z", fem_twist_deg[si], degrees=True).as_matrix()
+            rz_shk = Rotation.from_euler("z", shk_twist_deg[si], degrees=True).as_matrix()
+            sta_m[f"{s_up}LFC"] = knee + rz_fem @ np.array([0.0, sign * 0.05, 0.0])
+            sta_m[f"{s_up}MFC"] = knee + rz_fem @ np.array([0.0, -sign * 0.05, 0.0])
+            sta_m[f"{s_up}LMAL"] = ank + rz_shk @ np.array([0.0, sign * 0.04, 0.0])
+            sta_m[f"{s_up}MMAL"] = ank + rz_shk @ np.array([0.0, -sign * 0.04, 0.0])
+
+        # Ground-truth pure-hinge leg kinematics (hip flexion, knee hinge flexion about +Y,
+        # ankle dorsiflexion about +Y) with twisted epicondyles/malleoli and +-15 deg tibial torsion.
+        phase = np.sin(np.pi * np.arange(n_frames) / (n_frames - 1))
+        hip_gt = np.deg2rad(20.0 * phase)
+        knee_gt = np.deg2rad(peak_knee_deg * phase)
+        ankle_gt = np.deg2rad(15.0 * np.sin(2.0 * np.pi * np.arange(n_frames) / (n_frames - 1)))
+        q_gt = np.tile(q0, (n_frames, 1))
+        for s_lo in ("r", "l"):
+            q_gt[:, info.indep_names.index(f"hip_flexion_{s_lo}")] = hip_gt
+            q_gt[:, info.indep_names.index(f"knee_angle_{s_lo}")] = knee_gt
+            q_gt[:, info.indep_names.index(f"ankle_angle_{s_lo}")] = ankle_gt
+
+        dyn_pts = np.zeros((n_frames, len(dyn_names), 3), dtype=np.float64)
+        dyn_ctr = np.zeros((n_frames, len(ctr_names), 3), dtype=np.float64)
+        for fi in range(n_frames):
+            for mi, mname in enumerate(dyn_names):
+                if mname in iv3d.PELVIS:
+                    dyn_pts[fi, mi] = sta_m[mname]
+            r_fem = Rotation.from_euler("y", -hip_gt[fi]).as_matrix()
+            r_tib = Rotation.from_euler("y", -(hip_gt[fi] - knee_gt[fi])).as_matrix()
+            r_cal = Rotation.from_euler("y", -(hip_gt[fi] - knee_gt[fi] + ankle_gt[fi])).as_matrix()
+            for si, s_up in enumerate(iv3d.SIDES):
+                p_hip = rest_ctr[si, 0].copy()
+                p_knee = p_hip + r_fem @ (rest_ctr[si, 1] - rest_ctr[si, 0])
+                p_ank = p_knee + r_tib @ (rest_ctr[si, 2] - rest_ctr[si, 1])
+                dyn_ctr[fi, 3 * si + 0] = p_hip
+                dyn_ctr[fi, 3 * si + 1] = p_knee
+                dyn_ctr[fi, 3 * si + 2] = p_ank
+                shk_sta = iv3d.segment_frame(np.array([0.0, 1.0, 0.0]), rest_ctr[si, 1] - rest_ctr[si, 2])
+                r_sh_cur = r_tib @ shk_sta
+                rz_tau = Rotation.from_euler("z", torsion_deg[si], degrees=True).as_matrix()
+                # Anatomically twisted distal tibia + true ankle motion: R_sh_cur @ Rz(tau) @ R_sh_cur.T @ R_cal.
+                r_ft_human = r_sh_cur @ rz_tau @ r_sh_cur.T @ r_cal
+                for mi, mname in enumerate(dyn_names):
+                    if mname.startswith(f"{s_up}TH"):
+                        dyn_pts[fi, mi] = p_hip + r_fem @ (sta_m[mname] - rest_ctr[si, 0])
+                    elif mname.startswith(f"{s_up}SH"):
+                        dyn_pts[fi, mi] = p_knee + r_tib @ (sta_m[mname] - rest_ctr[si, 1])
+                    elif mname.startswith((f"{s_up}CAL", f"{s_up}MT")):
+                        dyn_pts[fi, mi] = p_ank + r_ft_human @ foot_local_offsets[si][mname[1:]]
+
+        t_arr = np.arange(n_frames, dtype=np.float64) / fps
+        _write_table(tdir / "motion_time.txt", "syn.c3d", [("TIME", "FRAME_NUMBERS", "ORIGINAL", "0")], t_arr[:, None])
+        dyn_cols = [(n, "TARGET", "PROCESSED", ax) for n in dyn_names for ax in ("X", "Y", "Z")]
+        _write_table(tdir / "motion_processed_targets.txt", "syn.c3d", dyn_cols, dyn_pts.reshape(n_frames, -1))
+        sta_names = dyn_names + landmarks
+        sta_pts = np.stack([sta_m[n] for n in sta_names], axis=0)[None].repeat(3, axis=0)
+        sta_cols = [(n, "TARGET", "ORIGINAL", ax) for n in sta_names for ax in ("X", "Y", "Z")]
+        _write_table(tdir / "static_all_targets.txt", "syn_s.c3d", sta_cols, sta_pts.reshape(3, -1))
+        ctr_cols = [(n, "LINK_MODEL_BASED", "ORIGINAL", ax) for n in ctr_names for ax in ("X", "Y", "Z")]
+        _write_table(tdir / "motion_joint_centers.txt", "syn.c3d", ctr_cols, dyn_ctr.reshape(n_frames, -1))
+        sta_ctr = rest_ctr.reshape(6, 3)[None].repeat(3, axis=0)
+        _write_table(tdir / "static_joint_centers.txt", "syn_s.c3d", ctr_cols, sta_ctr.reshape(3, -1))
+        return tdir, q_gt
+
+    # 1. Dynamic running-like flexion (peak 75 deg): twisted landmarks + 15 deg tibial torsion
+    # must produce the exact same retargeted kinematics as an untwisted 0-torsion reference.
+    tdir_ref, q_gt = _build_trial(
+        "run_zero", peak_knee_deg=75.0, torsion_deg=(0.0, 0.0), fem_twist_deg=(0.0, 0.0), shk_twist_deg=(0.0, 0.0)
+    )
+    tdir_run, _ = _build_trial("run_torsion", peak_knee_deg=75.0)
+    out_ref = tmp_path / "ref.npz"
+    out_run = tmp_path / "run.npz"
+    rep_ref = iv3d.import_clip(tdir_ref, out_ref, start=0, frames=32, speed=None)
+    rep = iv3d.import_clip(tdir_run, out_run, start=0, frames=32, speed=None)
+    fkc = rep["functional_knee_calibration"]
+    for side, exp_tau in (("right", -15.0), ("left", 15.0)):
+        assert fkc[side]["used"] is True
+        assert fkc[side]["femur_axis_shift_deg"] == pytest.approx(12.0, abs=0.5)
+        assert fkc[side]["shank_axis_shift_deg"] == pytest.approx(15.0, abs=0.5)
+        assert fkc[side]["tibial_torsion_deg"] == pytest.approx(exp_tau, abs=0.5)
+    np.testing.assert_allclose(rep["segment_median_error_deg"], rep_ref["segment_median_error_deg"], atol=0.1)
+    with np.load(out_ref) as d_ref, np.load(out_run) as d_run:
+        np.testing.assert_allclose(np.rad2deg(d_run["joint_pos"]), np.rad2deg(d_ref["joint_pos"]), atol=0.1)
+        jnames = [str(x) for x in d_run["joint_names"]]
+        for jn in ("knee_angle_r", "ankle_angle_r", "knee_angle_l", "ankle_angle_l"):
+            err_deg = np.rad2deg(np.abs(d_run["joint_pos"][:, jnames.index(jn)] - q_gt[:, info.indep_names.index(jn)]))
+            assert float(np.median(err_deg)) < 2.0, f"{jn} median err {np.median(err_deg):.2f} deg"
+
+    # 2. Low-flexion clip (peak 15 deg < 35 deg): falls back cleanly to anatomical landmarks.
+    tdir_low, _ = _build_trial("low_flex", peak_knee_deg=15.0)
+    rep_low = iv3d.import_clip(tdir_low, tmp_path / "low.npz", start=0, frames=32, speed=None)
+    for side in ("right", "left"):
+        assert rep_low["functional_knee_calibration"][side]["used"] is False
+        assert rep_low["functional_knee_calibration"][side]["tibial_torsion_deg"] == 0.0
+
+
+
 
 
 

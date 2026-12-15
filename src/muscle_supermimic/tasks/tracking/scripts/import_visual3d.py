@@ -1091,6 +1091,61 @@ def estimate_static_shod_ground_offset_m(
     return float(soles[0]), float(soles[1])
 
 
+def _estimate_functional_knee_axis(
+    hip_knee_ankle_side: np.ndarray,
+    thigh_rot: np.ndarray,
+    shank_rot: np.ndarray,
+    thigh_rms: np.ndarray,
+    shank_rms: np.ndarray,
+    static_femur_up: np.ndarray,
+    static_shank_up: np.ndarray,
+    anat_femur_left: np.ndarray,
+    anat_shank_left: np.ndarray,
+    *,
+    min_flex_deg: float = 35.0,
+    min_frames: int = 10,
+    min_concentration: float = 0.70,
+) -> tuple[np.ndarray, np.ndarray, bool, int]:
+    """Estimate the functional knee flexion hinge axis (+Y left) in static thigh and shank frames.
+
+    Falls back to anatomical epicondyle/malleolus axes on static or low-flexion clips.
+    """
+    u_th = unit(hip_knee_ankle_side[:, 0] - hip_knee_ankle_side[:, 1])
+    u_sh = unit(hip_knee_ankle_side[:, 1] - hip_knee_ankle_side[:, 2])
+    cr = np.cross(u_sh, u_th)
+    sin_k = np.linalg.norm(cr, axis=-1)
+    cos_k = np.sum(u_th * u_sh, axis=-1)
+    knee_deg = np.rad2deg(np.arctan2(sin_k, cos_k))
+    w_th = _smooth_rms_weight(thigh_rms, 0.008, 0.016)
+    w_sh = _smooth_rms_weight(shank_rms, 0.008, 0.016)
+    valid = (knee_deg >= min_flex_deg) & (w_th > 0.8) & (w_sh > 0.8) & np.isfinite(sin_k) & (sin_k > 1e-6)
+    n_valid = int(np.sum(valid))
+    if n_valid < min_frames:
+        return anat_femur_left, anat_shank_left, False, n_valid
+
+    n_dyn = cr[valid] / sin_k[valid, None]
+    n_th = np.einsum("tji,tj->ti", thigh_rot[valid], n_dyn)
+    n_sh = np.einsum("tji,tj->ti", shank_rot[valid], n_dyn)
+    w = sin_k[valid] * w_th[valid] * w_sh[valid]
+    w_sum = float(np.sum(w))
+    v_th = np.sum(w[:, None] * n_th, axis=0)
+    v_sh = np.sum(w[:, None] * n_sh, axis=0)
+    norm_th = float(np.linalg.norm(v_th))
+    norm_sh = float(np.linalg.norm(v_sh))
+    if norm_th / max(w_sum, 1e-12) < min_concentration or norm_sh / max(w_sum, 1e-12) < min_concentration:
+        return anat_femur_left, anat_shank_left, False, n_valid
+
+    ax_th = v_th / norm_th
+    ax_sh = v_sh / norm_sh
+    if float(np.dot(ax_th, anat_femur_left)) < 0.0:
+        ax_th = -ax_th
+    if float(np.dot(ax_sh, anat_shank_left)) < 0.0:
+        ax_sh = -ax_sh
+    if abs(float(np.dot(ax_th, unit(static_femur_up)))) > 0.7 or abs(float(np.dot(ax_sh, unit(static_shank_up)))) > 0.7:
+        return anat_femur_left, anat_shank_left, False, n_valid
+    return ax_th, ax_sh, True, n_valid
+
+
 def import_clip(
     trial: Path, output: Path | None, start: int, frames: int | None, speed: float | None,
     shoe_artifacts: tuple[Path, Path] | None = None, shoe_height_offset: float = 0.0,
@@ -1270,6 +1325,7 @@ def import_clip(
     targets = np.empty((len(clock), *rest_rot.shape))
     shoe_targets = []
     shoe_level_pitches_deg = [0.0, 0.0]
+    func_knee_qc: dict[str, dict[str, object]] = {}
     if stage_trace is not None:
         tr_static_shank = np.empty((2, 3, 3), dtype=np.float64)
         tr_static_foot_unleveled = np.empty((2, 3, 3), dtype=np.float64)
@@ -1282,8 +1338,25 @@ def import_clip(
         hip, knee, ankle = static_centers[i]
         lat_knee, med_knee, lat_ankle, med_ankle = leg_markers[i]
         sign = -1 if i == 0 else 1
-        femur = segment_frame(sign * (lat_knee - med_knee), hip - knee)
-        shank = segment_frame(sign * (lat_ankle - med_ankle), knee - ankle)
+        anat_femur_left = sign * (lat_knee - med_knee)
+        anat_shank_left = sign * (lat_ankle - med_ankle)
+        femur_left, shank_left, used_func_knee, n_func_frames = _estimate_functional_knee_axis(
+            hip_knee_ankle[:, i],
+            rotations[1 + 3 * i],
+            rotations[2 + 3 * i],
+            rms[1 + 3 * i],
+            rms[2 + 3 * i],
+            hip - knee,
+            knee - ankle,
+            anat_femur_left,
+            anat_shank_left,
+        )
+        femur = segment_frame(femur_left, hip - knee)
+        shank = segment_frame(shank_left, knee - ankle)
+        anat_femur = segment_frame(anat_femur_left, hip - knee)
+        anat_shank = segment_frame(anat_shank_left, knee - ankle)
+        femur_shift_deg = float(np.rad2deg(Rotation.from_matrix(anat_femur.T @ femur).magnitude()))
+        shank_shift_deg = float(np.rad2deg(Rotation.from_matrix(anat_shank.T @ shank).magnitude()))
         foot_cols = [dynamic_names.index(SIDES[i] + label) for label in FOOT]
         foot = static[foot_cols]
         heel_markers = LOWER_HEEL if shoe_artifacts is not None else slice(0, 3)
@@ -1312,6 +1385,25 @@ def import_clip(
         else:
             foot_forward = foot[3:].mean(axis=0) - heel
             foot_frame = segment_frame(np.cross(up, foot_forward), up)
+        # MS-Human-700 has zero built-in tibial torsion between the knee hinge and calcn;
+        # remove static anatomical tibial torsion about the shank's longitudinal axis so
+        # ankle dorsiflexion and subtalar roll transfer without cross-talk or solver retries.
+        torsion_rad = 0.0
+        foot_frame_ik = foot_frame
+        if used_func_knee:
+            ft_in_shank = shank.T @ foot_frame[:, 0]
+            cand_torsion = float(np.arctan2(ft_in_shank[1], ft_in_shank[0]))
+            if abs(cand_torsion) < np.deg2rad(45.0):
+                torsion_rad = cand_torsion
+                r_z_neg = Rotation.from_euler("z", -torsion_rad).as_matrix()
+                foot_frame_ik = (shank @ r_z_neg @ shank.T) @ foot_frame
+        func_knee_qc["right" if i == 0 else "left"] = {
+            "used": used_func_knee,
+            "valid_frames": n_func_frames,
+            "femur_axis_shift_deg": round(femur_shift_deg, 3),
+            "shank_axis_shift_deg": round(shank_shift_deg, 3),
+            "tibial_torsion_deg": round(float(np.rad2deg(torsion_rad)), 3),
+        }
         rest_hip, rest_knee, rest_ankle = rest_centers[i]
         frames_at_rest = np.stack((
             segment_frame(np.array([0.0, 1.0, 0.0]), rest_hip - rest_knee),
@@ -1328,8 +1420,16 @@ def import_clip(
             tr_frames_at_rest[i] = frames_at_rest
             if foot_trace and "hull_pitch_deg" in foot_trace:
                 tr_hull_pitches_deg[i] = float(foot_trace["hull_pitch_deg"])
-        static_targets[i] = np.stack((femur, shank, foot_frame)) @ frames_at_rest.swapaxes(-1, -2) @ rest_rot[i]
-        targets[:, i] = np.stack(rotations[1 + 3 * i:4 + 3 * i], axis=1) @ static_targets[i]
+        static_targets[i] = np.stack((femur, shank, foot_frame_ik)) @ frames_at_rest.swapaxes(-1, -2) @ rest_rot[i]
+        targets[:, i, 0] = rotations[1 + 3 * i] @ static_targets[i, 0]
+        targets[:, i, 1] = rotations[2 + 3 * i] @ static_targets[i, 1]
+        if torsion_rad != 0.0:
+            r_z_neg = Rotation.from_euler("z", -torsion_rad).as_matrix()
+            r_sh_dyn = rotations[2 + 3 * i] @ shank
+            r_untwist_dyn = r_sh_dyn @ r_z_neg @ r_sh_dyn.swapaxes(-1, -2)
+            targets[:, i, 2] = r_untwist_dyn @ rotations[3 + 3 * i] @ foot_frame @ rest_rot[i, 2]
+        else:
+            targets[:, i, 2] = rotations[3 + 3 * i] @ static_targets[i, 2]
         if anchors is not None:
             assert static_calcn is not None
             heel_dyn = dynamic[:, foot_cols[LOWER_HEEL]]
@@ -1464,6 +1564,7 @@ def import_clip(
         "belt_speed_source": "manifest" if speed is None else "command-line override",
         "static_ground_offset_m": float(ground_offset),
         "shoe_static_level_pitch_deg_r_l": [round(p, 3) for p in shoe_level_pitches_deg],
+        "functional_knee_calibration": func_knee_qc,
         "cluster_median_rms_mm_pelvis_r_thigh_shank_foot_l_thigh_shank_foot": (1000 * np.median(rms, axis=1)).tolist(),
         "leg_segment_order": ["right thigh/shank/foot", "left thigh/shank/foot"],
         "segment_median_error_deg": np.median(segment_error, axis=0).tolist(),

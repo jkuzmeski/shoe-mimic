@@ -1445,3 +1445,107 @@ Testing single-factor `8k` screens on both F11 and F06 via `scripts/run_v44_2_in
 
 
 
+
+## 14 December 2026 · v45 implementation brief for Neon · Can we personalize without metabolic testing?
+
+**The deployment goal is to train a digital runner from their mechanics, apply one correction learned from other runners, and predict their shoe response before seeing any of their metabolic data.** We can still train an individual controller for every runner. What we want to share is the rule that translates their mechanics and simulation into a response. The same rule should be able to shrink F06's estimated benefit and increase F11's.
+
+This revises the earlier sequence. Start the supervised pilot alongside a bounded retargeting audit. A successful v44.3 scalar intervention is no longer a prerequisite. Keep two branches independent so a failed recruitment experiment cannot block the cohort test. The primary branch predicts Δ directly from an uncalibrated simulation. The mechanistic branch asks how much a constrained change in the controller can explain. Compare them on the same endpoint.
+
+| Question | Information available for the test runner | What a win establishes |
+|---|---|---|
+| v45A · Can a personalized controller fit the known response while preserving mechanics? | Both shoes' motion and four-bout PRE Δ | Feasible supervised fit on this pair |
+| v45B · Do different acceptable fits agree on another shoe? | Same calibration pair, then frozen settings | Sensitivity to which fit we chose. Independent outcomes are needed for accuracy |
+| v45C · Can other runners teach us the correction? | Individual mechanics and label-free simulations for both shoes, zero metabolic data | Out-of-fold prediction for another runner on Dev3 and FR3 |
+| v46 · Can we predict an untested shoe? | Baseline runner data and new shoe physics only | Prospective transfer once independent outcomes are collected |
+
+### 0 · Lock the comparison before training
+
+- Inventory shows 13 PRE files with two bouts per shoe. Only F06 and F11 currently have both the v42 training manifest and v43 corridor run. Use these two as development cases. Register the other runners' data availability, existing QC flags including F15, trial splits, shoe order, calibration version and exclusions before scoring. Build equivalent matched train and held-out manifests and label-free controllers for every eligible runner. Count missing predictions as misses. Report coverage and an all-runner sensitivity analysis.
+- Finish the F11 static pelvis and IK check using independent landmarks, joint excursions, final bound occupancy and changes during shod projection. Separate retry triggers from accepted solutions. Use the corrected plate reconstruction for experimental moment and work comparisons. If an import fix changes the physical targets, version the inputs and regenerate comparable baselines for affected runners before comparing arms. Never select the import by PRE fit. Keep ankle allocation diagnostics separate.
+- Reproduce the dedicated matched held-out v43 last-three score first. F06 gives +2.128% against +0.219% and F11 gives +3.290% against +4.383%. The simulated gap is 1.162 pp against 4.164 pp. Recompute the baseline if inputs change. Keep 8k-only screens separate.
+- Use gross Umberger–Uchida W/kg and same-day PRE Péronnet W/kg. Compute Δ = 100 × (Dev3 − FR3) / FR3 after averaging within shoe, then average simulated checkpoint percentages. Keep each shoe's power, both mirrored bout contrasts and POST separate. Use complete strides, equal clip weighting and the same required windows in every arm. Swaps diagnose mechanism. Matched held-out runs determine the headline score.
+
+### v45A · How much of the 4.164 pp separation is reachable?
+
+1. Extend [the paired continuation runner](../scripts/run_v44_3_paired.py). Pass its disposable resume, reload and arm-isolation checks. Start each candidate from the same unmodified 8k state. Match seed, training clips, optimizer treatment, warmup, learning rates and actual simulator transitions. Run the unchanged continuation as control A. Save every 250 iterations through +1,000. Score the last three checkpoints without choosing the best one.
+2. Pilot one recruitment preference shared by shoes, sides and clips. Scale the existing two-joint effort penalty by b = 0.5, 1 or 2. The b = 1 continuation is A. Verify the effective penalty after reload and during training. Run each candidate frozen and then with policy adaptation on both shoes. Keep shoe physics, physiology, metabolic equations and tracking corridors fixed. This tests whether adaptation changes the frozen result. The earlier knee10/bi_low assignment carries no privileged status.
+3. Use PRE only in an outer loop that selects among adapted policies using matched **training** rollouts. Reuse the earlier v45 objective with k fixed to zero, squared Δ error in pp, a 0.05 × log2(b)² penalty and the mechanical penalty D. The policy learns under the candidate effort rule. PRE supervises selection. Direct backpropagation through the NumPy evaluator is unavailable. Record all candidates, including rejected ones.
+4. Predeclare tolerances from label-free repeat controls before opening candidate scores. Reject lost windows, new failures or speed flags, corridor violations and degradation beyond those tolerances in pose, vertical GRF, corrected knee/ankle moment error or absolute shoe power agreement. Check each shoe and leg separately where applicable. Inspect joint work, activation saturation and compensating changes in the two powers. If the control itself fails QC, report the broken comparison.
+5. Plot the range of valid training Δ for each runner and the attainable F11 minus F06 separation across valid pairs. Also report the best **common** b. Freeze the training selections, reload, and evaluate held-out motion once. Compare A, common b, individual b and exchanged b. Report individual signed errors, MAE, hits and gap. A large gap with both predictions shifted is a miss if either runner exceeds ±1 pp.
+6. Repeat with three matched seeds for finalists and controls. Separate seed variation from effects of changing b. If the response is flat relative to repeat variation, retire this parameter. If promising, refine within bounds. Test a second independent preference only with a documented mechanical rationale. A failure bounds this tested family only. Do not infer unique muscle recruitment from one scalar label.
+
+### v45B · Do we need to identify the exact human?
+
+Keep every distinct setting meeting the training ±1 pp target and mechanical criteria. Report how many survive held-out motion without retuning. Compare differences in recruitment and joint work across settings against repeat seeds at fixed settings. With fewer than two distinct valid settings the ambiguity question remains open.
+
+Freeze all surviving humans and predict the same third shoe against FR3 using identical test inputs. Report each Δ, range, sign agreement and within-setting seed spread. Predeclare a 1 pp between-setting range as a practical agreement target. Wide spread means the original pair leaves the new response poorly constrained. Narrow spread supports robustness within this family. All fits can still be wrong together. Score against an independent measured contrast when available. Until then mark accuracy pending. A physical swap is a sensitivity test. For a truly untested shoe, withhold its motion as well as its metabolic data.
+
+### v45C · Learn one correction across runners
+
+**Build this in parallel with A.** Start with one row per runner from the unmodified label-free simulations. Never feed the test runner's PRE-selected policy, fitted b, absolute metabolic measurements, bout statistics or label-informed checkpoint into this branch. Keep labels in a separate scoring table. A runner's motion may train their own controller under the locked protocol. All learned cross-runner transformations must exclude that runner. Apply only label-free mechanical QC at prediction time. The absolute power agreement check in A uses labels and is forbidden here, including for exclusions.
+
+Let x be simulated Δ and y be PRE Δ. For each outer leave-one-runner-out fold, train on the remaining runners and write a prediction for the excluded runner before scoring. Compare these models on identical folds.
+
+| Model | Prediction or inputs | What it tests |
+|---|---|---|
+| Population | Mean training y | Value of always predicting the average benefit |
+| Raw twin | x | Existing individual simulation |
+| Shared bias | x + mean training (y − x) | Whether the average magnitude is off |
+| Shared slope | Training regression y = a + c × x | Whether the simulation compresses or reverses individual differences |
+| Mechanics only | Ridge regression on the two features below | Whether simulation adds predictive value |
+| Personalized correction | x + ridge prediction of (y − x) from x and the same two features | Whether a shared rule can give different corrections to different runners |
+
+- First freeze two candidate features before running the cohort. Use the Dev3 minus FR3 change in stance time (ms) and positive ankle work (J/kg) from matched experimental mechanics. Average complete strides within trial, then trials within shoe with equal side weights. Require the same corrected work pipeline and QC across runners. If unavailable, run the prespecified stance-only comparison for everyone and report missing coverage. Keep the x-only models available. Neither feature requires metabolic testing. Both require running in both shoes.
+- Standardize from training runners only. Fit an unpenalized intercept and choose ridge strength from {0.1, 1, 10, 100} by inner leave-one-runner-out MAE, repeating preprocessing inside each split. Break ties toward stronger shrinkage. Avoid runner IDs, high-dimensional embeddings and searching many muscle features on 13 labels. Prefer direct residual prediction to learning arbitrary fitted b values when several settings fit equally well.
+- Compare the shared slope with the personalized correction to isolate the added value of measured mechanics. If mechanics alone ties or wins, say so. If a consistent shared recruitment rule emerges in A, test it separately by selecting one b on training runners only and applying it unchanged to the excluded runner with the same continuation budget and label-free QC. Never adjust the reported simulator power to disguise a statistical correction. Save raw and corrected predictions side by side.
+- All 13 outcomes have already been discussed at cohort level. Treat this as retrospective development. Report the F06/F11 rows separately and repeat the summary excluding those two development cases from scoring. Freeze the chosen pipeline before evaluating newly collected runners. A held-out runner on this pair cannot establish transfer to another shoe.
+
+### Scorecard and decisions
+
+Report one out-of-fold row per runner per model. Include measured and predicted Δ, signed and absolute error, unrounded ±1 pp hit, QC, and the two raw simulated powers. Summarize MAE, bias, centered MAE, measured versus predicted SD, rank correlation, sign and paired changes in absolute error against each baseline. Center the pooled out-of-fold predictions and observations separately for scoring only. Inspect influential runners by rerunning the analysis with each removed. Report both shoe-order groups and mirrored-bout sensitivity. Only 4/13 split estimates agreed within 1 pp. Avoid treating clips or checkpoints as independent humans.
+
+- **Engineering target** is at least 80% within ±1 pp, or 11/13 if all qualify. To claim improved individual prediction, also require lower MAE and centered MAE than the raw twin and population prediction. Compare against shared bias, slope and mechanics alone before crediting personalization. Inspect whether the gain survives removal of a single runner.
+- **If only bias improves**, retain the simple correction and report the individual response problem as unresolved. **If the slope wins**, quantify the compression and check its stability across folds. **If the residual model wins**, lock it for the next runners. **If only supervised fits work**, test the value of one calibration pair on a separate shoe before requesting routine metabolic calibration.
+- **Next data collection** should cross new runners with a third shoe and repeat the reference under balanced order. Save predictions before revealing outcomes. Compare zero-label predictions and one-pair calibration on the same independent contrast. Collect a fresh reference measurement for that contrast to avoid shared denominator noise. Report results with and without access to new-shoe motion.
+
+### Build order and handoff
+
+1. Write the cohort manifest, reproduce the two baselines and validate the fold builder. Ensure changing an excluded runner's y cannot change their prediction, selected features, preprocessing or hyperparameters. Assert disjoint runner IDs and reject duplicate prediction rows.
+2. Launch the two-runner A pilot and prepare label-free cohort runs. Test C on synthetic constant-bias, compressed-response and shuffled-label examples before scoring real folds. Reuse [the metabolic evaluator](../scripts/analyze_metabolics.py) for the endpoint.
+3. Save per-runner arms under `logs/subjects/<runner>/v45-calibration/` and cohort outputs under `logs/v45-transfer/`. Include manifest and source hashes, commands, seeds, transitions, candidate scores, rejection reasons, fold membership, coefficients, predictions and scorecards. Append the two-runner feasible ranges and a measured-versus-out-of-fold plot with identity line and ±1 pp band here. Mark unrun and unavailable tests explicitly.
+
+---
+
+## 14 December 2026 · Retargeting Fix Completed & Verified (`v44.2A` Root Cause Resolved, Neon)
+
+### Root Cause Confirmed (Purely Geometric — Zero PRE Labels Touched)
+1. **Why F11 had `16°–19°` IK femur/shank error and `31%–50%` stance `project_shod retry_safe` despite clean `0.5–0.7 mm` markers:**
+   - `import_visual3d.py` previously defined static `femur` from `LFC − MFC` and static `shank` from `LMAL − MMAL`. On F11, epicondyle/malleolus placement plus anatomical external tibial torsion created a **`25°–30°` static yaw twist across the knee** (`LFC − MFC` at `+11° to +15°`, `LMAL − MMAL` at `−13° to −21°`, whereas F11's true functional knee hinge axis measured from dynamic running flexion `hip → knee → ankle` sits at `−1° to −6°`).
+   - In addition, F11 exhibits real bilateral **anatomical external tibial torsion** (`~−14°` R, `+8°` L between the functional knee flexion plane and foot anterior axis, both standing and running; F06 has `~1°–3°`), whereas MS-Human-700 has `0°` built-in tibial torsion between `knee_angle` and `calcn` and tight `±19.5°` oblique `subtalar_angle` limits.
+   - Because MS-Human-700 has a 1-DoF hinge knee and only one leg-yaw DoF (`hip_rotation`), feeding a `~28°` knee twist + `14°` tibial torsion caused IK to split the error (`15.8°` femur, `10.5°` shank, `7.2°` foot) and forced `project_shod` to wrench `hip_rotation` by `15°–20°`, hit `subtalar`/`knee` bounds, fire `retry_safe` (`angle_weight = 0.08`) on `31%–50%` of stance frames, and corrupt F11 held-out right ankle excursion `Delta_p50` (`−1.00°` in IK → `−3.35°` in `shod_projection`).
+2. **Note on `v3d_export → marker_recon` absolute `D_50` offset (`+2.71° → +0.60°`):** Confirmed physical/intentional — on F11 static trials, `MT1H/MT5H` sit `10 mm` lower on `FR3` (`26–28 mm`) than `Dev3` (`37–38 mm`), baking a `4.4°` static `ANKLE → MT` pitch offset into Visual3D's `RAnkleAngle_X`, whereas `import_visual3d.py` levels the physical shoe outsole hull to `z = 0`.
+
+### Fix Implemented (`src/muscle_supermimic/tasks/tracking/scripts/import_visual3d.py`)
+1. **Functional knee hinge axis (`_estimate_functional_knee_axis`):** Estimates the knee flexion axis `unit(cross(u_shank, u_thigh))` on clean dynamic frames (`knee_flex >= 35°`, cluster weight `> 0.8`, `>= 10` frames, resultant concentration `>= 0.70`), pulled back into static thigh and static shank frames separately (absorbing static soft-tissue cluster twist) with graceful bit-exact fallback to anatomical `LFC−MFC`/`LMAL−MMAL` on static or low-flexion clips.
+2. **Exact shank-axis tibial un-torsion:** Measures static tibial torsion `tau = atan2(shank_y · foot_x, shank_x · foot_x)` (`|tau| < 45°`) and removes it dynamically about the shank's instantaneous longitudinal axis (`R_untwist(t) = R_shank(t) @ Rz(-tau) @ R_shank(t)^T`) on the foot orientation target — preserving exact ankle dorsiflexion and subtalar eversion with zero cross-talk at all knee angles, while keeping physical `foot_pos` / `sole_z` untouched.
+3. **Auditability & tests:** Logs `functional_knee_calibration` (`used`, `valid_frames`, `femur_axis_shift_deg`, `shank_axis_shift_deg`, `tibial_torsion_deg`) in every `.qc.json`. Added `test_functional_knee_axis_and_shank_tibial_untorsion` in `tests/test_retarget.py` proving `< 0.1°` joint-angle and segment-error invariance under `27°` epicondyle/malleolus twist + `±15°` external tibial torsion (all **23/23** retargeting + `v44.2A` tests passing, including trace-off/on bit-parity).
+
+### Full `v44.2A` Before vs After Audit (`logs/v44.2a-retarget` → `logs/v44.2a-retarget-fixed`, 100 N stance mean)
+
+| Runner · Split · Side | IK Femur (°) | IK Shank (°) | IK Calcn (°) | SHOD Pos (mm) | SHOD Calcn (°) | SHOD Shank (°) | **SHOD `retry_safe`** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **F11 · held-out · R** | `15.79 → 2.64` | `10.51 → 2.30` | `7.18 → 1.67` | `0.34 → 0.11` | `0.47 → 0.10` | `7.36 → 5.75` | **`49.9% → 7.9%`** |
+| **F11 · held-out · L** | `13.77 → 4.31` | `10.50 → 5.20` | `3.25 → 1.72` | `0.33 → 0.24` | `0.25 → 0.10` | `8.44 → 7.55` | **`31.3% → 0.8%`** |
+| **F11 · train · R** | `16.14 → 2.73` | `10.55 → 2.41` | `7.77 → 1.92` | `0.35 → 0.11` | `0.50 → 0.11` | `7.27 → 6.14` | **`45.6% → 8.0%`** |
+| **F11 · train · L** | `12.97 → 4.28` | `10.33 → 4.70` | `2.89 → 2.24` | `0.31 → 0.22` | `0.26 → 0.11` | `9.14 → 6.78` | **`32.2% → 1.1%`** |
+| **F06 · held-out · R** | `4.54 → 4.23` | `3.20 → 2.80` | `2.33 → 2.74` | `0.10 → 0.10` | `0.09 → 0.09` | `5.62 → 5.80` | **`3.6% → 2.3%`** |
+| **F06 · held-out · L** | `4.74 → 4.92` | `2.78 → 3.03` | `2.51 → 2.14` | `0.16 → 0.15` | `0.10 → 0.09` | `5.76 → 4.57` | **`2.7% → 1.2%`** |
+| **F06 · train · R** | `4.64 → 4.23` | `3.19 → 2.72` | `2.43 → 2.83` | `0.10 → 0.10` | `0.09 → 0.09` | `5.55 → 5.78` | **`2.6% → 1.3%`** |
+| **F06 · train · L** | `4.76 → 4.88` | `2.76 → 3.01` | `2.55 → 2.13` | `0.17 → 0.16` | `0.10 → 0.09` | `5.73 → 4.45` | **`2.0% → 0.9%`** |
+
+- **Ankle excursion (`ankle_coord_deg` `p50` at 100 N) `ik → shod_projection` corruption removed on F11:**
+  - Held-out R: F11 `Delta_p50` improved from **`−3.35° → −0.61°`** (now aligned with `v3d_export −0.51°` and `static_leveling −0.91°`; `D_p50` moved `−4.32° → −1.76°`).
+  - Train R: F11 `Delta_p50` improved from **`−4.30° → −2.89°`** (now aligned with `ik −2.52°` and `static_leveling −2.20°`).
+- **Versioning note:** Archived `data/subjects/{F06,F11}/calibrated_v42/` clips were intentionally left untouched so existing `v42`/`v43` baselines remain bit-for-bit reproducible; any re-ingested clips for `v45` should write to a new versioned tag (e.g. `calibrated_v45`) with regenerated baselines per `v45` Section 0.
+
