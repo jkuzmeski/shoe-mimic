@@ -1407,5 +1407,41 @@ Testing single-factor `8k` screens on both F11 and F06 via `scripts/run_v44_2_in
 2. **Row 4 (`pf_eps0`, `0.033` stiffer and `0.065` more compliant vs baseline `0.049`)** — test Achilles series-elastic operating point & push-off fiber velocity.
 3. **Row 3 (`ankle_gain`, `ankle_gain_mult = 1.5` with `--ankle-telemetry`)** — test bilateral ankle gain boost within ZOH limits.
 
+---
+
+## 14 December 2026 · v44.2 Row 3 & Row 4 `8k` Frozen-Actor Screen Results (Neon)
+
+**Source revision:** `4790938` (`model_008000.pt`, held-out clips, `v42` calibration, clip phase off, `0` failed clips across all 8 screens; outputs under `logs/subjects/{F06,F11}/v44.2-{sol_gas-gas0p25,pf_eps0-0p033,pf_eps0-0p065,ankle_gain-1p5}/`).
+
+### Side-by-side `8k` held-out comparison (`v44-base` + all 5 `v44.2` screens)
+
+| Runner & Variant | `ret` | `mpjpe` (mm) | `fz_rmse` (N) | `spdF` | `ankMax` (p95) | `solA` / `gasA` | `solVf` / `solLm` | `FR3` / `Dev3` (W/kg) | **Gross Δ%** | `PFΔ` / `QDΔ` |
+|---|---:|---:|---:|---:|---:|---|---|---|---:|---|
+| **F06** `v44-base` | `0.8176` | `34.7` | `199.4` | `0` | `+26.3°` | `0.49 / 0.34` | `−0.056 / 1.07` | `12.937 / 13.126` | **`+1.46%`** | `−0.011 / +0.094` |
+| **F06** `zcal` (Row 1) | `0.8146` | `33.7` | `200.6` | `0` | `+26.3°` | `0.50 / 0.34` | `−0.054 / 1.07` | `12.869 / 13.091` | `+1.73%` | `+0.006 / +0.081` |
+| **F06** `sol_gas 0.25` | `0.8145` | `34.5` | `230.9` | `0` | `+24.9°` | `0.45 / 0.47` | `−0.053 / 1.07` | `13.181 / 13.373` | `+1.45%` | `+0.013 / +0.086` |
+| **F06** `pf_eps0 0.033` | `0.7956` | `33.5` | `220.3` | `2` | `+26.0°` | `0.47 / 0.35` | `−0.053 / 1.11` | `12.971 / 13.113` | `+1.10%` | `+0.009 / +0.069` |
+| **F06** `pf_eps0 0.065` | `0.8071` | `36.9` | `222.5` | `0` | `+26.5°` | `0.51 / 0.34` | `−0.060 / 1.02` | `12.985 / 13.259` | `+2.11%` | `+0.044 / +0.071` |
+| **F06** `ankle_gain 1.5` | `0.7680` | `35.6` | `221.1` | `4` | `+23.7°` | `0.48 / 0.36` | `−0.066 / 1.06` | `12.789 / 13.072` | `+2.21%` | `−0.001 / +0.106` |
+| **F11** `v44-base` | `0.7627` | `39.2` | `208.8` | `0` | `+29.7°` | `0.54 / 0.32` | `−0.069 / 1.12` | `15.356 / 15.884` | **`+3.44%`** | `+0.052 / +0.213` |
+| **F11** `zcal` (Row 1) | `0.7631` | `38.6` | `214.4` | `0` | `+29.5°` | `0.54 / 0.32` | `−0.068 / 1.12` | `15.362 / 15.883` | `+3.39%` | `+0.079 / +0.174` |
+| **F11** `sol_gas 0.25` | `0.7593` | `39.7` | `221.6` | `0` | `+29.6°` | `0.52 / 0.39` | `−0.071 / 1.11` | `15.640 / 16.025` | `+2.46%` | `+0.002 / +0.156` |
+| **F11** `pf_eps0 0.033` | `0.7595` | `40.8` | **`160.8`** | `0` | `+30.7°` | `0.52 / 0.34` | `−0.061 / 1.18` | `15.278 / 15.683` | `+2.65%` | `+0.042 / +0.161` |
+| **F11** `pf_eps0 0.065` | `0.7500` | `38.5` | `234.3` | `3` | `+29.3°` | `0.56 / 0.32` | `−0.078 / 1.06` | `15.489 / 16.028` | `+3.48%` | `+0.056 / +0.200` |
+| **F11** `ankle_gain 1.5` | **`0.7647`** | `39.7` | `220.7` | `0` | **`+28.0°`** | `0.56 / 0.33` | `−0.072 / 1.11` | `15.332 / 15.802` | `+3.07%` | `+0.070 / +0.115` |
+
+*(All `8k` held-out separation `F11 Δ% − F06 Δ%`: `v44-base +1.98 pp`, `zcal +1.66 pp`, `pf_eps0 0.033 +1.56 pp`, `pf_eps0 0.065 +1.37 pp`, `sol_gas 0.25 +1.01 pp`, `ankle_gain 1.5 +0.85 pp`.)*
+
+### Key Takeaways & Stage-Gate Decision
+1. **None of the 5 frozen-actor single-factor screens passes the advancement gate across both runners** (every variant either adds speed flags on one runner, worsens `fz_rmse`, or reduces `F11 − F06` separation without cleanly improving both runners).
+2. **`ankle_telemetry` on Row 3 (`ankle_gain 1.5`) confirms severe ZOH cap starvation:**
+   - **F11 right ankle:** `kp_runtime_cap_occupancy = 51.8%` of the entire run (`92.5%` above `kp_zoh_max = 61.3`), **`kd_cap_occupancy = 72.3%`** (`kd_unclipped_mean = 2.29` vs `kd_runtime_max = 0.74 Nm·s/rad`). Lifting early-stance `kp` trimmed F11 `ankMax` (`+29.7° → +28.0°`), improved F11 `norm_return` (`0.7627 → 0.7647`), and nearly halved F11 `QDΔ` (`+0.213 → +0.115 W/kg`) — while overshooting F06 (`ankMax +26.3° → +23.7°`, `4` speed flags, `kd_cap_occupancy = 90.5%`, `kd_unclipped_mean = 2.93` vs `0.77`).
+3. **`sol_gas 0.25` confirmed the knee-coupling diagnosis:** Cutting `reg_vec[gastroc]` `4×` lifted mean stance `gasA` (`0.32 → 0.39` on F11) but left F11 `ankMax` unchanged (`+29.7° → +29.6°`), confirming midstance gastroc shutoff is driven by the quadratic knee-extension conflict rather than `reg_vec` alone.
+4. **`pf_eps0` showed a clear frozen-policy trade-off:** `0.033` (stiffer) cut F11 `fz_rmse` by `−48 N` (`208.8 → 160.8 N`) but stretched `solLm` (`1.12 → 1.18`) and added `2` speed flags on F06; `0.065` (more compliant) normalized `solLm` (`1.12 → 1.06`, `1.07 → 1.02`) but added `3` speed flags on F11 without retraining.
+5. **Recommended next decision for Codex:** Do **not** launch `v44.3` on any of these frozen-actor scalars as-is. Instead, address the two structural root causes we just proved:
+   - **(a) Retargeting (`v44.2A`):** Fix F11's `+16.5°` static pelvis / `17°–21°` IK femur residual causing `46%–100%` `project_shod retry_safe` distortion on F11's reference clips.
+   - **(b) Ankle ZOH gain cap & gastroc/knee QP allocation (`v44.2C`):** Because `ankle` `I_diag = 0.00767` uses open-chain swing inertia at `step_dt = 0.01 s`, `kd_runtime_max = 0.74` clips `72%–91%` of requested damping (`2.3–2.9 Nm·s/rad`) and `kp_runtime_max = 371` clips `52%` of F11's run — evaluating a clean stance-aware / physics-rate ankle gain & QP allocation fix (without bending stiffness) is the clean path before `v44.3`.
+
+
 
 
