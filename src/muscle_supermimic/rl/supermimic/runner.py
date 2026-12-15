@@ -311,8 +311,6 @@ class SuperMimicRunner:
             self.imag_step = self._imag_step
             self.wm_err, self.reward_term, self.critic_input = self._wm_err, self._reward_term, self._critic_input
             self.power_fn, self.power_feat_fn = self._power_only, self._power_with_features
-            self._geo_lv_fn = self.heads.geo.length_velocity
-            self._tendon_step_fn = self.heads.metabolics.step_compliant_tendon
             self._fiber_power_fn, self._fiber_power_feat_fn = self._fiber_power_only, self._fiber_power_with_features
             return
         if self.wm_shoe is not None:
@@ -339,8 +337,6 @@ class SuperMimicRunner:
         self.critic_input = torch.compile(self._critic_input)
         self.power_fn = torch.compile(self._power_only)
         self.power_feat_fn = torch.compile(self._power_with_features)
-        self._geo_lv_fn = torch.compile(self.heads.geo.length_velocity)
-        self._tendon_step_fn = torch.compile(self.heads.metabolics.step_compliant_tendon)
         self._fiber_power_fn = torch.compile(self._fiber_power_only)
         self._fiber_power_feat_fn = torch.compile(self._fiber_power_with_features)
 
@@ -811,24 +807,20 @@ class SuperMimicRunner:
         )
         return net + BASAL_COEFF_W_KG, x
 
-    def _rollout_tendon_power(self, q_seq, qd_seq, a_seq, exc_seq, lm0, *, time_dim: int, features: bool = False):
+    def _rollout_tendon_power(self, q0, q_rest, a_seq, exc_seq, lm0, *, time_dim: int, features: bool = False):
         use_comp = torch.is_grad_enabled()
-        lv_fn = self._geo_lv_fn if use_comp else self.heads.geo.length_velocity
-        step_fn = self._tendon_step_fn if use_comp else self.heads.metabolics.step_compliant_tendon
-        L_seq, _ = lv_fn(q_seq, qd_seq)
+        with torch.no_grad():
+            L0 = self.heads.geo.lengths(q0).unsqueeze(time_dim)
+        L_rest = self.heads.geo.lengths(q_rest)
+        L_seq = torch.cat((L0, L_rest), dim=time_dim)
         H = exc_seq.shape[time_dim]
-        L_steps = L_seq.unbind(time_dim)
-        a_steps = a_seq.unbind(time_dim)
         dt = float(self.uenv.step_dt)
-        lm = lm0
-        lms, vfs, fces, fls = [], [], [], []
-        for t in range(H):
-            lm, vf, fce, fl = step_fn(L_steps[t], L_steps[t + 1], a_steps[t], a_steps[t + 1], lm, dt=dt)
-            lms.append(lm), vfs.append(vf), fces.append(fce), fls.append(fl)
-        a_curr = torch.stack(a_steps[1:], dim=time_dim).to(L_seq.dtype).clamp(0.0, 1.0)
+        lms, vfs, fces, fls = self.heads.metabolics.rollout_compliant_tendon_states(
+            L_seq, a_seq, lm0, dt=dt, time_dim=time_dim,
+        )
+        a_curr = a_seq.narrow(time_dim, 1, H).to(L_seq.dtype).clamp(0.0, 1.0)
         u_curr = exc_seq.to(L_seq.dtype).clamp(0.0, 1.0)
-        args = (a_curr, u_curr, torch.stack(lms, dim=time_dim), torch.stack(vfs, dim=time_dim),
-                torch.stack(fces, dim=time_dim), torch.stack(fls, dim=time_dim))
+        args = (a_curr, u_curr, lms, vfs, fces, fls)
         if features:
             return (self._fiber_power_feat_fn if use_comp else self._fiber_power_with_features)(*args)
         return (self._fiber_power_fn if use_comp else self._fiber_power_only)(*args)
@@ -847,20 +839,16 @@ class SuperMimicRunner:
             mask = w["mask"].bool() & ~w["done"].bool()
             if self.stateful_tendon_power and "lm0" in w:
                 s0 = unflatten_body(w["s"][:, 0], self.nq)
-                q_seq = torch.cat((s0[4].unsqueeze(1), S_hat[4]), dim=1)
-                qd_seq = torch.cat((s0[5].unsqueeze(1), S_hat[5]), dim=1)
                 a_seq = torch.cat((w["act"][:, :1], S_hat[-1]), dim=1)
-                pred = self._rollout_tendon_power(q_seq, qd_seq, a_seq, w["a"], w["lm0"], time_dim=1)
+                pred = self._rollout_tendon_power(s0[4], S_hat[4], a_seq, w["a"], w["lm0"], time_dim=1)
                 if "power" in w and self.mirror is None:
                     replay = w["power"]
                 else:
                     with torch.no_grad():
                         s1_b = unflatten_body(w["s1"], self.nq)
-                        q_r = torch.cat((s0[4].unsqueeze(1), s1_b[4]), dim=1)
-                        qd_r = torch.cat((s0[5].unsqueeze(1), s1_b[5]), dim=1)
                         act_last, _ = self.muscle.step(w["act"][:, -1], w["a"][:, -1])
                         a_r = torch.cat((w["act"], act_last.unsqueeze(1)), dim=1)
-                        replay = self._rollout_tendon_power(q_r, qd_r, a_r, w["a"], w["lm0"], time_dim=1)
+                        replay = self._rollout_tendon_power(s0[4], s1_b[4], a_r, w["a"], w["lm0"], time_dim=1)
             else:
                 act = S_hat[-1].flatten(0, 1)
                 action = w["a"].flatten(0, 1)
@@ -954,8 +942,8 @@ class SuperMimicRunner:
             s1_body = unflatten_body(starts["s1"], self.nq)
             if self.stateful_tendon_power and "lm" in starts:
                 s0_body = unflatten_body(starts["s"], self.nq)
-                L_prev, _ = self.heads.geo.length_velocity(s0_body[4], s0_body[5])
-                L_curr, _ = self.heads.geo.length_velocity(s1_body[4], s1_body[5])
+                L_prev = self.heads.geo.lengths(s0_body[4])
+                L_curr = self.heads.geo.lengths(s1_body[4])
                 net, x, _ = self.heads.metabolics.net_power_from_tendon_step(
                     L_prev, L_curr, starts["act"], act, starts["a"], starts["lm"],
                     dt=float(self.uenv.step_dt), energy_groups=self.impedance.energy_groups,
@@ -1084,11 +1072,10 @@ class SuperMimicRunner:
         if context is not None:
             valid = (alive.detach() > 0.5).flatten()
             if self.stateful_tendon_power and "lm" in s:
-                q_seq = torch.stack([S0[4]] + [St[4] for St in Ss], dim=0)
-                qd_seq = torch.stack([S0[5]] + [St[5] for St in Ss], dim=0)
+                q_rest = torch.stack([St[4] for St in Ss], dim=0)
                 a_seq = torch.stack([S0[6]] + [St[6] for St in Ss], dim=0)
                 power_seq, feat_seq = self._rollout_tendon_power(
-                    q_seq, qd_seq, a_seq, torch.stack(As, dim=0), s["lm"], time_dim=0, features=True,
+                    S0[4], q_rest, a_seq, torch.stack(As, dim=0), s["lm"], time_dim=0, features=True,
                 )
                 power, features = power_seq.flatten(0, 1), feat_seq.flatten(0, 1)
             else:
@@ -1219,7 +1206,7 @@ class SuperMimicRunner:
         self._collect_L = self._collect_lm = None
         if self.stateful_tendon_power:
             S0 = self.cmd.read_state()
-            self._collect_L = self.heads.geo.length_velocity(S0[4], S0[5])[0].clone()
+            self._collect_L = self.heads.geo.lengths(S0[4]).clone()
             self._collect_lm = self.heads.metabolics.init_fiber_length(self._collect_L).clone()
         self.obs = self.env.get_observations()
         self.collector = None
@@ -1293,7 +1280,7 @@ class SuperMimicRunner:
                     contact = torch.where(valid[:, None], contact, 0.0)
                 extra["contact"] = contact
             if self.stateful_tendon_power:
-                L_curr, _ = self.heads.geo.length_velocity(S1[4], S1[5])
+                L_curr = self.heads.geo.lengths(S1[4])
                 actual_act, _ = self.muscle.step(S[6], a)
                 net, lm_new = self.heads.metabolics.net_power_from_tendon_step(
                     self._collect_L, L_curr, S[6], actual_act, a, self._collect_lm, dt=float(u.step_dt)
@@ -1331,7 +1318,7 @@ class SuperMimicRunner:
                     self._collect_lm.copy_(lm_new)
                     self._collect_L.copy_(L_curr)
                     S_rst = cmd.read_state()
-                    L_rst, _ = self.heads.geo.length_velocity(S_rst[4][ids], S_rst[5][ids])
+                    L_rst = self.heads.geo.lengths(S_rst[4][ids])
                     self._collect_L[ids] = L_rst
                     self._collect_lm[ids] = self.heads.metabolics.init_fiber_length(L_rst)
             else:

@@ -84,7 +84,7 @@ class Collector:
         self.L_geo = self.lm_geo = None
         if r.stateful_tendon_power:
             S0 = cmd.read_state(fresh_touch=True)
-            self.L_geo = r.heads.geo.length_velocity(S0[4], S0[5])[0].clone()
+            self.L_geo = r.heads.geo.lengths(S0[4]).clone()
             self.lm_geo = r.heads.metabolics.init_fiber_length(self.L_geo).clone()
         self.cuda = str(r.device).startswith("cuda")
         self.warmup, self.calls, self.graph, self.out = warmup, 0, None, None
@@ -208,9 +208,8 @@ class Collector:
             trunc = trunc | fn(u, **p)
         done = fail | trunc
 
-        # forward() (derived quantities of the post-step state; S1, touch included, is what the eager path stores: the
-        # cached pre-forward read), then the motion command's update (every env stepped)
-        mjwarp.forward(sim.wp_model, sim.wp_data)
+        # The post-reset mjwarp.forward() below refreshes all derived fields for every env; nothing between here and
+        # reset reads derived wp_data fields (S1 and shoe_contact targets are already cached).
         T = u.episode_length_buf.float()
         cmd.ep_disc_ret.add_((cmd.cfg.gamma ** (T - 1).clamp(min=0)) * rew)
         cmd.ep_ret.add_(rew)
@@ -227,7 +226,7 @@ class Collector:
             extra["valid"] = valid
             a = torch.where(valid[:, None], a, 0.0)
         if self.lm_geo is not None:
-            L_curr, _ = heads.geo.length_velocity(S1[4], S1[5])
+            L_curr = heads.geo.lengths(S1[4])
             actual_act, _ = r.muscle.step(S[6], a)
             net, lm_new = heads.metabolics.net_power_from_tendon_step(
                 self.L_geo, L_curr, S[6], actual_act, a, self.lm_geo, dt=float(u.step_dt)
@@ -280,7 +279,7 @@ class Collector:
         fresh_S = cmd.read_state(fresh_touch=True)
         self.touch.copy_(torch.where(done.any(), fresh_S[7], S1[7]))
         if self.lm_geo is not None:
-            L_after, _ = heads.geo.length_velocity(fresh_S[4], fresh_S[5])
+            L_after = heads.geo.lengths(fresh_S[4])
             lm_reset = heads.metabolics.init_fiber_length(L_after)
             self.lm_geo.copy_(torch.where(dm, lm_reset, lm_new))
             self.L_geo.copy_(torch.where(dm, L_after, L_curr))

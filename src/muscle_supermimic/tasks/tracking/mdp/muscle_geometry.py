@@ -20,12 +20,1050 @@ import math
 import mujoco
 import numpy as np
 import torch
+import warp as wp
+
+wp.set_module_options({"fast_math": True})
 
 from muscle_supermimic.utils.rotations import mm3, mv3
 
 from .kinematics import SkeletonKinematics
 
 MINVAL = 1e-15  # mjMINVAL
+_WP_MINVAL = wp.constant(1.0e-15)
+_WP_EPS30 = wp.constant(1.0e-30)
+_WP_TWO_PI = wp.constant(2.0 * math.pi)
+_WP_BWD_BLOCK = wp.constant(128)
+_WP_MAX_SMEM_BODIES = 64
+_WP_READY = False
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+__syncthreads();
+#endif
+""")
+def _wp_syncthreads(): ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+__shared__ float mg_wf[192];
+int base = idx * 3;
+if (mode == 1) {
+    mg_wf[base] = v[0]; mg_wf[base + 1] = v[1]; mg_wf[base + 2] = v[2];
+} else if (mode == 2) {
+    atomicAdd(&mg_wf[base], v[0]); atomicAdd(&mg_wf[base + 1], v[1]); atomicAdd(&mg_wf[base + 2], v[2]);
+} else if (mode == 3) {
+    mg_wf[base] += v[0]; mg_wf[base + 1] += v[1]; mg_wf[base + 2] += v[2];
+}
+return wp::vec3(mg_wf[base], mg_wf[base + 1], mg_wf[base + 2]);
+#else
+return v;
+#endif
+""")
+def _smem_wf(idx: int, v: wp.vec3, mode: int) -> wp.vec3: ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+__shared__ float mg_wt[192];
+int base = idx * 3;
+if (mode == 1) {
+    mg_wt[base] = v[0]; mg_wt[base + 1] = v[1]; mg_wt[base + 2] = v[2];
+} else if (mode == 2) {
+    atomicAdd(&mg_wt[base], v[0]); atomicAdd(&mg_wt[base + 1], v[1]); atomicAdd(&mg_wt[base + 2], v[2]);
+} else if (mode == 3) {
+    mg_wt[base] += v[0]; mg_wt[base + 1] += v[1]; mg_wt[base + 2] += v[2];
+}
+return wp::vec3(mg_wt[base], mg_wt[base + 1], mg_wt[base + 2]);
+#else
+return v;
+#endif
+""")
+def _smem_wt(idx: int, v: wp.vec3, mode: int) -> wp.vec3: ...
+
+
+def _warp_stream(dev, torch_dev):
+    cur = torch.cuda.current_stream(torch_dev)
+    return dev.stream if dev.has_stream and dev.stream.cuda_stream == cur.cuda_stream else wp.stream_from_torch(cur)
+
+
+@wp.func
+def _wp_rodrigues(axis: wp.vec3, angle: float) -> wp.mat33:
+    x = axis[0]
+    y = axis[1]
+    z = axis[2]
+    c = wp.cos(angle)
+    s = wp.sin(angle)
+    C = 1.0 - c
+    return wp.mat33(
+        c + x * x * C, x * y * C - z * s, x * z * C + y * s,
+        y * x * C + z * s, c + y * y * C, y * z * C - x * s,
+        z * x * C - y * s, z * y * C + x * s, c + z * z * C,
+    )
+
+
+@wp.func
+def _wp_norm3(v: wp.vec3) -> float:
+    return wp.sqrt(wp.max(wp.dot(v, v), _WP_EPS30))
+
+
+@wp.func
+def _wp_norm2(x: float, y: float) -> float:
+    return wp.sqrt(wp.max(x * x + y * y, _WP_EPS30))
+
+
+@wp.func
+def _wp_is_intersect2(p1x: float, p1y: float, p2x: float, p2y: float, p3x: float, p3y: float, p4x: float, p4y: float) -> int:
+    det = (p4y - p3y) * (p2x - p1x) - (p4x - p3x) * (p2y - p1y)
+    if wp.abs(det) < _WP_MINVAL:
+        return 0
+    a = ((p4x - p3x) * (p1y - p3y) - (p4y - p3y) * (p1x - p3x)) / det
+    b = ((p2x - p1x) * (p1y - p3y) - (p2y - p1y) * (p1x - p3x)) / det
+    if a >= 0.0 and a <= 1.0 and b >= 0.0 and b <= 1.0:
+        return 1
+    return 0
+
+
+@wp.func
+def _wp_wrap_circle(
+    e0x: float, e0y: float, e1x: float, e1y: float, sx: float, sy: float, has_side: int, r: float
+) -> tuple[float, float, float, float, float]:
+    sq0 = e0x * e0x + e0y * e0y
+    sq1 = e1x * e1x + e1y * e1y
+    sqr = r * r
+    dx = e1x - e0x
+    dy = e1y - e0y
+    dd = dx * dx + dy * dy
+    if sq0 < sqr or sq1 < sqr or r < _WP_MINVAL or dd < _WP_MINVAL:
+        return -1.0, 0.0, 0.0, 0.0, 0.0
+    a = wp.clamp(-(dx * e0x + dy * e0y) / wp.max(dd, _WP_MINVAL), 0.0, 1.0)
+    nx = a * dx + e0x
+    ny = a * dy + e0y
+    if nx * nx + ny * ny > sqr and (has_side == 0 or (sx * nx + sy * ny) >= 0.0):
+        return -1.0, 0.0, 0.0, 0.0, 0.0
+    s0 = wp.sqrt(wp.max(sq0 - sqr, _WP_EPS30))
+    s1 = wp.sqrt(wp.max(sq1 - sqr, _WP_EPS30))
+    q0 = wp.max(sq0, _WP_MINVAL)
+    q1 = wp.max(sq1, _WP_MINVAL)
+    # sg = +1
+    t00x = (e0x * sqr + r * e0y * s0) / q0
+    t00y = (e0y * sqr - r * e0x * s0) / q0
+    t01x = (e1x * sqr - r * e1y * s1) / q1
+    t01y = (e1y * sqr + r * e1x * s1) / q1
+    # sg = -1
+    t10x = (e0x * sqr - r * e0y * s0) / q0
+    t10y = (e0y * sqr + r * e0x * s0) / q0
+    t11x = (e1x * sqr + r * e1y * s1) / q1
+    t11y = (e1y * sqr - r * e1x * s1) / q1
+
+    if has_side != 0:
+        m0x = t00x + t01x
+        m0y = t00y + t01y
+        n0 = _wp_norm2(m0x, m0y)
+        good0 = (m0x * sx + m0y * sy) / n0
+        m1x = t10x + t11x
+        m1y = t10y + t11y
+        n1 = _wp_norm2(m1x, m1y)
+        good1 = (m1x * sx + m1y * sy) / n1
+    else:
+        d0x = t00x - t01x
+        d0y = t00y - t01y
+        good0 = -(d0x * d0x + d0y * d0y)
+        d1x = t10x - t11x
+        d1y = t10y - t11y
+        good1 = -(d1x * d1x + d1y * d1y)
+    if _wp_is_intersect2(e0x, e0y, t00x, t00y, e1x, e1y, t01x, t01y) != 0:
+        good0 = -10000.0
+    if _wp_is_intersect2(e0x, e0y, t10x, t10y, e1x, e1y, t11x, t11y) != 0:
+        good1 = -10000.0
+    first = good0 > good1
+    if first:
+        p0x, p0y, p1x, p1y = t00x, t00y, t01x, t01y
+    else:
+        p0x, p0y, p1x, p1y = t10x, t10y, t11x, t11y
+    if _wp_is_intersect2(e0x, e0y, p0x, p0y, e1x, e1y, p1x, p1y) != 0:
+        return -1.0, p0x, p0y, p1x, p1y
+    np0 = _wp_norm2(p0x, p0y)
+    np1 = _wp_norm2(p1x, p1y)
+    cos_a = wp.clamp((p0x * p1x + p0y * p1y) / (np0 * np1), -1.0 + 1.0e-7, 1.0 - 1.0e-7)
+    ang = wp.acos(cos_a)
+    cross = p0y * p1x - p0x * p1y
+    if (cross > 0.0 and not first) or (cross < 0.0 and first):
+        ang = _WP_TWO_PI - ang
+    return r * ang, p0x, p0y, p1x, p1y
+
+
+@wp.func
+def _wp_wrap_inside(e0x: float, e0y: float, e1x: float, e1y: float, r: float) -> tuple[float, float, float]:
+    len0 = _wp_norm2(e0x, e0y)
+    len1 = _wp_norm2(e1x, e1y)
+    dx = e1x - e0x
+    dy = e1y - e0y
+    dd = dx * dx + dy * dy
+    if len0 <= r or len1 <= r or r < _WP_MINVAL or len0 < _WP_MINVAL or len1 < _WP_MINVAL:
+        return -1.0, 0.0, 0.0
+    a = -(dx * e0x + dy * e0y) / wp.max(dd, _WP_MINVAL)
+    if dd > _WP_MINVAL and a > 0.0 and a < 1.0:
+        if _wp_norm2(e0x + a * dx, e0y + a * dy) <= r:
+            return -1.0, 0.0, 0.0
+    mx = 0.5 * (e0x + e1x)
+    my = 0.5 * (e0y + e1y)
+    mn = _wp_norm2(mx, my)
+    pntx = (mx / mn) * r
+    pnty = (my / mn) * r
+    A = r / wp.max(len0, _WP_MINVAL)
+    B = r / wp.max(len1, _WP_MINVAL)
+    cosG = (len0 * len0 + len1 * len1 - dd) / wp.max(2.0 * len0 * len1, _WP_MINVAL)
+    if cosG < -1.0 + _WP_MINVAL:
+        return -1.0, pntx, pnty
+    if cosG > 1.0 - _WP_MINVAL:
+        return 0.0, pntx, pnty
+    G = wp.acos(wp.clamp(cosG, -1.0, 1.0))
+    z = 1.0 - 1.0e-7
+    f = wp.asin(wp.clamp(A * z, -1.0, 1.0)) + wp.asin(wp.clamp(B * z, -1.0, 1.0)) - 2.0 * wp.asin(wp.clamp(z, -1.0, 1.0)) + G
+    if f > 0.0:
+        return 0.0, pntx, pnty
+    tol = 1.0e-6
+    done = int(0)
+    for _ in range(20):
+        if done == 0 and wp.abs(f) > tol:
+            sz = z * z
+            df = (
+                A / wp.max(wp.sqrt(wp.max(1.0 - sz * A * A, 0.0)), _WP_MINVAL)
+                + B / wp.max(wp.sqrt(wp.max(1.0 - sz * B * B, 0.0)), _WP_MINVAL)
+                - 2.0 / wp.max(wp.sqrt(wp.max(1.0 - sz, 0.0)), _WP_MINVAL)
+            )
+            if df > -_WP_MINVAL:
+                done = 1
+            else:
+                z1 = z - f / df
+                if z1 > z:
+                    done = 1
+                else:
+                    f1 = (
+                        wp.asin(wp.clamp(A * z1, -1.0, 1.0))
+                        + wp.asin(wp.clamp(B * z1, -1.0, 1.0))
+                        - 2.0 * wp.asin(wp.clamp(z1, -1.0, 1.0))
+                        + G
+                    )
+                    if f1 > tol:
+                        done = 1
+                    else:
+                        z = z1
+                        f = f1
+    if done != 0 or wp.abs(f) > tol:
+        return 0.0, pntx, pnty
+    pos = (e0x * e1y - e0y * e1x) > 0.0
+    if pos:
+        vx, vy, ab = e0x, e0y, A
+    else:
+        vx, vy, ab = e1x, e1y, B
+    vn = _wp_norm2(vx, vy)
+    vx = vx / vn
+    vy = vy / vn
+    ang = wp.asin(wp.clamp(z, -1.0, 1.0)) - wp.asin(wp.clamp(ab * z, -1.0, 1.0))
+    cs = wp.cos(ang)
+    sn = wp.sin(ang)
+    return 0.0, r * (cs * vx - sn * vy), r * (sn * vx + cs * vy)
+
+
+@wp.func
+def _wp_wrap_cyl_outside(
+    x0: wp.vec3, x1: wp.vec3, gpos: wp.vec3, gR: wp.mat33, sd: wp.vec3, has_side: int, r: float
+) -> tuple[float, wp.vec3, wp.vec3]:
+    gRt = wp.transpose(gR)
+    p0 = gRt * (x0 - gpos)
+    p1 = gRt * (x1 - gpos)
+    if _wp_norm3(p0) < _WP_MINVAL or _wp_norm3(p1) < _WP_MINVAL:
+        return -1.0, gpos, gpos
+    sp = gRt * (sd - gpos)
+    e0x, e0y = p0[0], p0[1]
+    e1x, e1y = p1[0], p1[1]
+    sn = _wp_norm2(sp[0], sp[1])
+    s2x = (sp[0] / sn) * r
+    s2y = (sp[1] / sn) * r
+    wl, q0x, q0y, q1x, q1y = _wp_wrap_circle(e0x, e0y, e1x, e1y, s2x, s2y, has_side, r)
+    if wl < 0.0:
+        return -1.0, gpos, gpos
+    L0 = _wp_norm2(p0[0] - q0x, p0[1] - q0y)
+    L1 = _wp_norm2(p1[0] - q1x, p1[1] - q1y)
+    tot = wp.max(L0 + wl + L1, _WP_MINVAL)
+    z0 = p0[2] + (p1[2] - p0[2]) * (L0 / tot)
+    z1 = p0[2] + (p1[2] - p0[2]) * ((L0 + wl) / tot)
+    wl_h = wp.sqrt(wp.max(wl * wl + (z1 - z0) * (z1 - z0), _WP_EPS30))
+    return wl_h, gR * wp.vec3(q0x, q0y, z0) + gpos, gR * wp.vec3(q1x, q1y, z1) + gpos
+
+
+@wp.func
+def _wp_wrap_triple(
+    x0: wp.vec3, x1: wp.vec3, gpos: wp.vec3, gR: wp.mat33, sd: wp.vec3, has_side: int, is_cyl: int, r: float
+) -> tuple[float, wp.vec3, wp.vec3]:
+    gRt = wp.transpose(gR)
+    p0 = gRt * (x0 - gpos)
+    p1 = gRt * (x1 - gpos)
+    if _wp_norm3(p0) < _WP_MINVAL or _wp_norm3(p1) < _WP_MINVAL:
+        return -1.0, gpos, gpos
+    sp = gRt * (sd - gpos)
+    if is_cyl != 0:
+        e0x, e0y = p0[0], p0[1]
+        e1x, e1y = p1[0], p1[1]
+        sn = _wp_norm2(sp[0], sp[1])
+        s2x = (sp[0] / sn) * r
+        s2y = (sp[1] / sn) * r
+        inside = has_side != 0 and _wp_norm3(sp) < r
+        if inside:
+            wl, q0x, q0y = _wp_wrap_inside(e0x, e0y, e1x, e1y, r)
+            q1x, q1y = q0x, q0y
+        else:
+            wl, q0x, q0y, q1x, q1y = _wp_wrap_circle(e0x, e0y, e1x, e1y, s2x, s2y, has_side, r)
+        if wl < 0.0:
+            return -1.0, gpos, gpos
+        L0 = _wp_norm2(p0[0] - q0x, p0[1] - q0y)
+        L1 = _wp_norm2(p1[0] - q1x, p1[1] - q1y)
+        tot = wp.max(L0 + wl + L1, _WP_MINVAL)
+        z0 = p0[2] + (p1[2] - p0[2]) * (L0 / tot)
+        z1 = p0[2] + (p1[2] - p0[2]) * ((L0 + wl) / tot)
+        wl_h = wp.sqrt(wp.max(wl * wl + (z1 - z0) * (z1 - z0), _WP_EPS30))
+        res0 = wp.vec3(q0x, q0y, z0)
+        res1 = wp.vec3(q1x, q1y, z1)
+        return wl_h, gR * res0 + gpos, gR * res1 + gpos
+
+    ax0 = p0 / _wp_norm3(p0)
+    normal = wp.cross(p0, p1)
+    if _wp_norm3(normal) < _WP_MINVAL:
+        ax = wp.abs(ax0[0])
+        ay = wp.abs(ax0[1])
+        az = wp.abs(ax0[2])
+        if ax >= ay and ax >= az:
+            alt = wp.vec3(0.0, 1.0, 1.0)
+        elif ay >= az:
+            alt = wp.vec3(1.0, 0.0, 1.0)
+        else:
+            alt = wp.vec3(1.0, 1.0, 0.0)
+        normal = wp.cross(ax0, alt)
+    normal = normal / _wp_norm3(normal)
+    ax1 = wp.cross(normal, ax0)
+    ax1 = ax1 / _wp_norm3(ax1)
+    e0x, e0y = wp.dot(p0, ax0), wp.dot(p0, ax1)
+    e1x, e1y = wp.dot(p1, ax0), wp.dot(p1, ax1)
+    spx, spy = wp.dot(sp, ax0), wp.dot(sp, ax1)
+    sn = _wp_norm2(spx, spy)
+    s2x = (spx / sn) * r
+    s2y = (spy / sn) * r
+    inside = has_side != 0 and _wp_norm3(sp) < r
+    if inside:
+        wl, q0x, q0y = _wp_wrap_inside(e0x, e0y, e1x, e1y, r)
+        q1x, q1y = q0x, q0y
+    else:
+        wl, q0x, q0y, q1x, q1y = _wp_wrap_circle(e0x, e0y, e1x, e1y, s2x, s2y, has_side, r)
+    if wl < 0.0:
+        return -1.0, gpos, gpos
+    res0 = ax0 * q0x + ax1 * q0y
+    res1 = ax0 * q1x + ax1 * q1y
+    return wl, gR * res0 + gpos, gR * res1 + gpos
+
+
+@wp.func
+def _wp_eval_joint(
+    q: wp.array2d[float],
+    b: int,
+    jt: int,
+    j_is_coupled: wp.array[int],
+    j_src_col: wp.array[int],
+    j_q0: wp.array[float],
+    c_src: wp.array[int],
+    c_coef: wp.array2d[float],
+    c_q0: wp.array[float],
+    c_src_q0: wp.array[float],
+) -> tuple[float, float, int]:
+    col = j_src_col[jt]
+    if j_is_coupled[jt] == 0:
+        return q[b, col] - j_q0[jt], 1.0, col
+    src = c_src[col]
+    d = q[b, src] - c_src_q0[col]
+    c0 = c_coef[col, 0]
+    c1 = c_coef[col, 1]
+    c2 = c_coef[col, 2]
+    c3 = c_coef[col, 3]
+    c4 = c_coef[col, 4]
+    qc = c_q0[col] + c0 + d * (c1 + d * (c2 + d * (c3 + d * c4)))
+    dqc = c1 + d * (2.0 * c2 + d * (3.0 * c3 + d * 4.0 * c4))
+    return qc - j_q0[jt], dqc, src
+
+
+@wp.kernel
+def _fk_bodies_kernel(
+    q: wp.array2d[float],
+    nb: int,
+    parent: wp.array[int],
+    off_p: wp.array[wp.vec3],
+    off_R: wp.array[wp.mat33],
+    R_off_T: wp.array[wp.mat33],
+    body_jnt_adr: wp.array[int],
+    body_jnt_num: wp.array[int],
+    j_slide: wp.array[int],
+    j_axis: wp.array[wp.vec3],
+    j_pos: wp.array[wp.vec3],
+    j_has_pos: wp.array[int],
+    j_q0: wp.array[float],
+    j_is_coupled: wp.array[int],
+    j_src_col: wp.array[int],
+    c_src: wp.array[int],
+    c_coef: wp.array2d[float],
+    c_q0: wp.array[float],
+    c_src_q0: wp.array[float],
+    P_out: wp.array2d[wp.vec3],
+    R_out: wp.array2d[wp.mat33],
+):
+    b = wp.tid()
+    eye = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    for i in range(nb):
+        par = parent[i]
+        if par < 0:
+            P_out[b, i] = wp.vec3(0.0, 0.0, 0.0)
+            R_out[b, i] = eye
+        else:
+            pp = P_out[b, par]
+            Rp = R_out[b, par]
+            pi = pp + Rp * off_p[i]
+            Ri = Rp * off_R[i]
+            adr = body_jnt_adr[i]
+            num = body_jnt_num[i]
+            for k in range(num):
+                jt = adr + k
+                qj, _dqc, _src = _wp_eval_joint(q, b, jt, j_is_coupled, j_src_col, j_q0, c_src, c_coef, c_q0, c_src_q0)
+                if j_slide[jt] != 0:
+                    pi = pi + (Ri * j_axis[jt]) * qj
+                elif j_has_pos[jt] == 0:
+                    Ri = Ri * _wp_rodrigues(j_axis[jt], qj)
+                else:
+                    jp = j_pos[jt]
+                    anchor = pi + Ri * jp
+                    Ri = Ri * _wp_rodrigues(j_axis[jt], qj)
+                    pi = anchor - Ri * jp
+            P_out[b, i] = pi
+            R_out[b, i] = Ri
+
+
+@wp.kernel
+def _muscle_lengths_fwd_cyl_kernel(
+    P: wp.array2d[wp.vec3],
+    R: wp.array2d[wp.mat33],
+    M: int,
+    site_body: wp.array[int],
+    site_pos: wp.array[wp.vec3],
+    geom_body: wp.array[int],
+    geom_pos: wp.array[wp.vec3],
+    geom_R: wp.array[wp.mat33],
+    geom_radius: wp.array[float],
+    m_pair_adr: wp.array[int],
+    pair_s0: wp.array[int],
+    pair_s1: wp.array[int],
+    m_tri_adr: wp.array[int],
+    tri_s0: wp.array[int],
+    tri_g: wp.array[int],
+    tri_s1: wp.array[int],
+    tri_side: wp.array[int],
+    tri_has_side: wp.array[int],
+    L_out: wp.array2d[float],
+):
+    tid = wp.tid()
+    b = tid // M
+    m = tid - b * M
+    total = float(0.0)
+    p0_i = m_pair_adr[m]
+    p1_i = m_pair_adr[m + 1]
+    for k in range(p0_i, p1_i):
+        s0 = pair_s0[k]
+        s1 = pair_s1[k]
+        b0 = site_body[s0]
+        b1 = site_body[s1]
+        x0 = P[b, b0] + R[b, b0] * site_pos[s0]
+        x1 = P[b, b1] + R[b, b1] * site_pos[s1]
+        total = total + _wp_norm3(x1 - x0)
+    t0_i = m_tri_adr[m]
+    t1_i = m_tri_adr[m + 1]
+    for k in range(t0_i, t1_i):
+        s0 = tri_s0[k]
+        g = tri_g[k]
+        s1 = tri_s1[k]
+        ss = tri_side[k]
+        b0 = site_body[s0]
+        bg = geom_body[g]
+        b1 = site_body[s1]
+        bs = site_body[ss]
+        x0 = P[b, b0] + R[b, b0] * site_pos[s0]
+        x1 = P[b, b1] + R[b, b1] * site_pos[s1]
+        sd = P[b, bs] + R[b, bs] * site_pos[ss]
+        gpos = P[b, bg] + R[b, bg] * geom_pos[g]
+        gR = R[b, bg] * geom_R[g]
+        wl, tp0, tp1 = _wp_wrap_cyl_outside(x0, x1, gpos, gR, sd, tri_has_side[k], geom_radius[g])
+        if wl >= 0.0:
+            total = total + _wp_norm3(tp0 - x0) + wl + _wp_norm3(x1 - tp1)
+        else:
+            total = total + _wp_norm3(x1 - x0)
+    L_out[b, m] = total
+
+
+@wp.kernel
+def _muscle_lengths_bwd_wrenches_cyl_tiled(
+    P: wp.array2d[wp.vec3],
+    R: wp.array2d[wp.mat33],
+    grad_L: wp.array2d[float],
+    nb: int,
+    n_pairs: int,
+    n_tris: int,
+    site_body: wp.array[int],
+    site_pos: wp.array[wp.vec3],
+    geom_body: wp.array[int],
+    geom_pos: wp.array[wp.vec3],
+    geom_R: wp.array[wp.mat33],
+    geom_radius: wp.array[float],
+    pair_col: wp.array[int],
+    pair_s0: wp.array[int],
+    pair_s1: wp.array[int],
+    tri_col: wp.array[int],
+    tri_s0: wp.array[int],
+    tri_g: wp.array[int],
+    tri_s1: wp.array[int],
+    tri_side: wp.array[int],
+    tri_has_side: wp.array[int],
+    W_f: wp.array2d[wp.vec3],
+    W_t: wp.array2d[wp.vec3],
+):
+    b, lane = wp.tid()
+    z3 = wp.vec3(0.0, 0.0, 0.0)
+    if lane < nb:
+        _smem_wf(lane, z3, 1)
+        _smem_wt(lane, z3, 1)
+    _wp_syncthreads()
+
+    for k in range(lane, n_pairs, 64):
+        gl = grad_L[b, pair_col[k]]
+        if gl != 0.0:
+            s0 = pair_s0[k]
+            s1 = pair_s1[k]
+            b0 = site_body[s0]
+            b1 = site_body[s1]
+            r0 = R[b, b0] * site_pos[s0]
+            r1 = R[b, b1] * site_pos[s1]
+            x0 = P[b, b0] + r0
+            x1 = P[b, b1] + r1
+            d = x1 - x0
+            u = d * (gl / _wp_norm3(d))
+            _smem_wf(b1, u, 2)
+            _smem_wt(b1, wp.cross(r1, u), 2)
+            _smem_wf(b0, -u, 2)
+            _smem_wt(b0, wp.cross(u, r0), 2)
+
+    for k in range(lane, n_tris, 64):
+        gl = grad_L[b, tri_col[k]]
+        if gl != 0.0:
+            s0 = tri_s0[k]
+            g = tri_g[k]
+            s1 = tri_s1[k]
+            ss = tri_side[k]
+            b0 = site_body[s0]
+            bg = geom_body[g]
+            b1 = site_body[s1]
+            bs = site_body[ss]
+            r0 = R[b, b0] * site_pos[s0]
+            r1 = R[b, b1] * site_pos[s1]
+            x0 = P[b, b0] + r0
+            x1 = P[b, b1] + r1
+            sd = P[b, bs] + R[b, bs] * site_pos[ss]
+            gp = P[b, bg]
+            gpos = gp + R[b, bg] * geom_pos[g]
+            gR = R[b, bg] * geom_R[g]
+            wl, tp0, tp1 = _wp_wrap_cyl_outside(x0, x1, gpos, gR, sd, tri_has_side[k], geom_radius[g])
+            if wl >= 0.0:
+                da = tp0 - x0
+                db = x1 - tp1
+                ua = da * (gl / _wp_norm3(da))
+                ub = db * (gl / _wp_norm3(db))
+                _smem_wf(b0, -ua, 2)
+                _smem_wt(b0, wp.cross(ua, r0), 2)
+                _smem_wf(b1, ub, 2)
+                _smem_wt(b1, wp.cross(r1, ub), 2)
+                _smem_wf(bg, ua - ub, 2)
+                _smem_wt(bg, wp.cross(tp0 - gp, ua) - wp.cross(tp1 - gp, ub), 2)
+            else:
+                ds = x1 - x0
+                us = ds * (gl / _wp_norm3(ds))
+                _smem_wf(b0, -us, 2)
+                _smem_wt(b0, wp.cross(us, r0), 2)
+                _smem_wf(b1, us, 2)
+                _smem_wt(b1, wp.cross(r1, us), 2)
+
+    _wp_syncthreads()
+    if lane < nb:
+        W_f[b, lane] = _smem_wf(lane, z3, 0)
+        W_t[b, lane] = _smem_wt(lane, z3, 0)
+
+
+@wp.kernel
+def _muscle_lengths_bwd_joints_only_kernel(
+    q: wp.array2d[float],
+    P: wp.array2d[wp.vec3],
+    R: wp.array2d[wp.mat33],
+    W_f: wp.array2d[wp.vec3],
+    W_t: wp.array2d[wp.vec3],
+    nb: int,
+    nq: int,
+    parent: wp.array[int],
+    off_p: wp.array[wp.vec3],
+    off_R: wp.array[wp.mat33],
+    body_jnt_adr: wp.array[int],
+    body_jnt_num: wp.array[int],
+    j_slide: wp.array[int],
+    j_axis: wp.array[wp.vec3],
+    j_pos: wp.array[wp.vec3],
+    j_has_pos: wp.array[int],
+    j_q0: wp.array[float],
+    j_is_coupled: wp.array[int],
+    j_src_col: wp.array[int],
+    c_src: wp.array[int],
+    c_coef: wp.array2d[float],
+    c_q0: wp.array[float],
+    c_src_q0: wp.array[float],
+    grad_q: wp.array2d[float],
+):
+    b = wp.tid()
+    for j in range(nq):
+        grad_q[b, j] = 0.0
+    for rev in range(nb - 1):
+        i = nb - 1 - rev
+        par = parent[i]
+        if par < 0:
+            continue
+        fi = W_f[b, i]
+        ti = W_t[b, i]
+        Pi = P[b, i]
+        pp = P[b, par]
+        Rp = R[b, par]
+        W_f[b, par] = W_f[b, par] + fi
+        W_t[b, par] = W_t[b, par] + ti + wp.cross(Pi - pp, fi)
+        num = body_jnt_num[i]
+        if num == 0:
+            continue
+        pi = pp + Rp * off_p[i]
+        Ri = Rp * off_R[i]
+        adr = body_jnt_adr[i]
+        for k in range(num):
+            jt = adr + k
+            qj, dqc, src = _wp_eval_joint(q, b, jt, j_is_coupled, j_src_col, j_q0, c_src, c_coef, c_q0, c_src_q0)
+            axis_w = Ri * j_axis[jt]
+            if j_slide[jt] != 0:
+                g_jt = wp.dot(fi, axis_w)
+                pi = pi + axis_w * qj
+            else:
+                anchor = pi
+                if j_has_pos[jt] != 0:
+                    anchor = pi + Ri * j_pos[jt]
+                g_jt = wp.dot(ti + wp.cross(Pi - anchor, fi), axis_w)
+                Ri = Ri * _wp_rodrigues(j_axis[jt], qj)
+                if j_has_pos[jt] != 0:
+                    pi = anchor - Ri * j_pos[jt]
+            grad_q[b, src] = grad_q[b, src] + g_jt * dqc
+
+
+@wp.kernel
+def _muscle_lengths_fwd_kernel(
+    P: wp.array2d[wp.vec3],
+    R: wp.array2d[wp.mat33],
+    M: int,
+    site_body: wp.array[int],
+    site_pos: wp.array[wp.vec3],
+    geom_body: wp.array[int],
+    geom_pos: wp.array[wp.vec3],
+    geom_R: wp.array[wp.mat33],
+    geom_radius: wp.array[float],
+    m_pair_adr: wp.array[int],
+    pair_s0: wp.array[int],
+    pair_s1: wp.array[int],
+    m_tri_adr: wp.array[int],
+    tri_s0: wp.array[int],
+    tri_g: wp.array[int],
+    tri_s1: wp.array[int],
+    tri_side: wp.array[int],
+    tri_has_side: wp.array[int],
+    tri_cyl: wp.array[int],
+    L_out: wp.array2d[float],
+):
+    tid = wp.tid()
+    b = tid // M
+    m = tid - b * M
+    total = float(0.0)
+    p0_i = m_pair_adr[m]
+    p1_i = m_pair_adr[m + 1]
+    for k in range(p0_i, p1_i):
+        s0 = pair_s0[k]
+        s1 = pair_s1[k]
+        b0 = site_body[s0]
+        b1 = site_body[s1]
+        x0 = P[b, b0] + R[b, b0] * site_pos[s0]
+        x1 = P[b, b1] + R[b, b1] * site_pos[s1]
+        total = total + _wp_norm3(x1 - x0)
+    t0_i = m_tri_adr[m]
+    t1_i = m_tri_adr[m + 1]
+    for k in range(t0_i, t1_i):
+        s0 = tri_s0[k]
+        g = tri_g[k]
+        s1 = tri_s1[k]
+        ss = tri_side[k]
+        b0 = site_body[s0]
+        bg = geom_body[g]
+        b1 = site_body[s1]
+        bs = site_body[ss]
+        x0 = P[b, b0] + R[b, b0] * site_pos[s0]
+        x1 = P[b, b1] + R[b, b1] * site_pos[s1]
+        sd = P[b, bs] + R[b, bs] * site_pos[ss]
+        gpos = P[b, bg] + R[b, bg] * geom_pos[g]
+        gR = R[b, bg] * geom_R[g]
+        wl, tp0, tp1 = _wp_wrap_triple(x0, x1, gpos, gR, sd, tri_has_side[k], tri_cyl[k], geom_radius[g])
+        if wl >= 0.0:
+            total = total + _wp_norm3(tp0 - x0) + wl + _wp_norm3(x1 - tp1)
+        else:
+            total = total + _wp_norm3(x1 - x0)
+    L_out[b, m] = total
+
+
+@wp.kernel
+def _muscle_lengths_bwd_kernel(
+    q: wp.array2d[float],
+    P: wp.array2d[wp.vec3],
+    R: wp.array2d[wp.mat33],
+    grad_L: wp.array2d[float],
+    W_f: wp.array2d[wp.vec3],
+    W_t: wp.array2d[wp.vec3],
+    nb: int,
+    nq: int,
+    n_pairs: int,
+    n_tris: int,
+    parent: wp.array[int],
+    off_p: wp.array[wp.vec3],
+    off_R: wp.array[wp.mat33],
+    body_jnt_adr: wp.array[int],
+    body_jnt_num: wp.array[int],
+    j_slide: wp.array[int],
+    j_axis: wp.array[wp.vec3],
+    j_pos: wp.array[wp.vec3],
+    j_has_pos: wp.array[int],
+    j_q0: wp.array[float],
+    j_is_coupled: wp.array[int],
+    j_src_col: wp.array[int],
+    c_src: wp.array[int],
+    c_coef: wp.array2d[float],
+    c_q0: wp.array[float],
+    c_src_q0: wp.array[float],
+    site_body: wp.array[int],
+    site_pos: wp.array[wp.vec3],
+    geom_body: wp.array[int],
+    geom_pos: wp.array[wp.vec3],
+    geom_R: wp.array[wp.mat33],
+    geom_radius: wp.array[float],
+    pair_col: wp.array[int],
+    pair_s0: wp.array[int],
+    pair_s1: wp.array[int],
+    tri_col: wp.array[int],
+    tri_s0: wp.array[int],
+    tri_g: wp.array[int],
+    tri_s1: wp.array[int],
+    tri_side: wp.array[int],
+    tri_has_side: wp.array[int],
+    tri_cyl: wp.array[int],
+    grad_q: wp.array2d[float],
+):
+    b = wp.tid()
+    z3 = wp.vec3(0.0, 0.0, 0.0)
+    for i in range(nb):
+        W_f[b, i] = z3
+        W_t[b, i] = z3
+    for k in range(n_pairs):
+        gl = grad_L[b, pair_col[k]]
+        if gl != 0.0:
+            s0 = pair_s0[k]
+            s1 = pair_s1[k]
+            b0 = site_body[s0]
+            b1 = site_body[s1]
+            r0 = R[b, b0] * site_pos[s0]
+            r1 = R[b, b1] * site_pos[s1]
+            x0 = P[b, b0] + r0
+            x1 = P[b, b1] + r1
+            d = x1 - x0
+            u = d * (gl / _wp_norm3(d))
+            W_f[b, b1] = W_f[b, b1] + u
+            W_t[b, b1] = W_t[b, b1] + wp.cross(r1, u)
+            W_f[b, b0] = W_f[b, b0] - u
+            W_t[b, b0] = W_t[b, b0] + wp.cross(u, r0)
+    for k in range(n_tris):
+        gl = grad_L[b, tri_col[k]]
+        if gl != 0.0:
+            s0 = tri_s0[k]
+            g = tri_g[k]
+            s1 = tri_s1[k]
+            ss = tri_side[k]
+            b0 = site_body[s0]
+            bg = geom_body[g]
+            b1 = site_body[s1]
+            bs = site_body[ss]
+            r0 = R[b, b0] * site_pos[s0]
+            r1 = R[b, b1] * site_pos[s1]
+            x0 = P[b, b0] + r0
+            x1 = P[b, b1] + r1
+            sd = P[b, bs] + R[b, bs] * site_pos[ss]
+            gp = P[b, bg]
+            gpos = gp + R[b, bg] * geom_pos[g]
+            gR = R[b, bg] * geom_R[g]
+            wl, tp0, tp1 = _wp_wrap_triple(x0, x1, gpos, gR, sd, tri_has_side[k], tri_cyl[k], geom_radius[g])
+            if wl >= 0.0:
+                da = tp0 - x0
+                db = x1 - tp1
+                ua = da * (gl / _wp_norm3(da))
+                ub = db * (gl / _wp_norm3(db))
+                W_f[b, b0] = W_f[b, b0] - ua
+                W_t[b, b0] = W_t[b, b0] + wp.cross(ua, r0)
+                W_f[b, b1] = W_f[b, b1] + ub
+                W_t[b, b1] = W_t[b, b1] + wp.cross(r1, ub)
+                W_f[b, bg] = W_f[b, bg] + (ua - ub)
+                W_t[b, bg] = W_t[b, bg] + wp.cross(tp0 - gp, ua) - wp.cross(tp1 - gp, ub)
+            else:
+                ds = x1 - x0
+                us = ds * (gl / _wp_norm3(ds))
+                W_f[b, b0] = W_f[b, b0] - us
+                W_t[b, b0] = W_t[b, b0] + wp.cross(us, r0)
+                W_f[b, b1] = W_f[b, b1] + us
+                W_t[b, b1] = W_t[b, b1] + wp.cross(r1, us)
+    for j in range(nq):
+        grad_q[b, j] = 0.0
+    for rev in range(nb - 1):
+        i = nb - 1 - rev
+        par = parent[i]
+        if par < 0:
+            continue
+        fi = W_f[b, i]
+        ti = W_t[b, i]
+        Pi = P[b, i]
+        pp = P[b, par]
+        Rp = R[b, par]
+        W_f[b, par] = W_f[b, par] + fi
+        W_t[b, par] = W_t[b, par] + ti + wp.cross(Pi - pp, fi)
+        num = body_jnt_num[i]
+        if num == 0:
+            continue
+        pi = pp + Rp * off_p[i]
+        Ri = Rp * off_R[i]
+        adr = body_jnt_adr[i]
+        for k in range(num):
+            jt = adr + k
+            qj, dqc, src = _wp_eval_joint(q, b, jt, j_is_coupled, j_src_col, j_q0, c_src, c_coef, c_q0, c_src_q0)
+            axis_w = Ri * j_axis[jt]
+            if j_slide[jt] != 0:
+                g_jt = wp.dot(fi, axis_w)
+                pi = pi + axis_w * qj
+            else:
+                anchor = pi
+                if j_has_pos[jt] != 0:
+                    anchor = pi + Ri * j_pos[jt]
+                g_jt = wp.dot(ti + wp.cross(Pi - anchor, fi), axis_w)
+                Ri = Ri * _wp_rodrigues(j_axis[jt], qj)
+                if j_has_pos[jt] != 0:
+                    pi = anchor - Ri * j_pos[jt]
+            grad_q[b, src] = grad_q[b, src] + g_jt * dqc
+
+
+@torch.library.custom_op("shoemimic::muscle_lengths_fwd", mutates_args=())
+def _muscle_lengths_fwd_op(
+    q: torch.Tensor,
+    parent: torch.Tensor, off_p: torch.Tensor, off_R: torch.Tensor, R_off_T: torch.Tensor,
+    body_jnt_adr: torch.Tensor, body_jnt_num: torch.Tensor,
+    j_slide: torch.Tensor, j_axis: torch.Tensor, j_pos: torch.Tensor, j_has_pos: torch.Tensor,
+    j_q0: torch.Tensor, j_is_coupled: torch.Tensor, j_src_col: torch.Tensor,
+    c_src: torch.Tensor, c_coef: torch.Tensor, c_q0: torch.Tensor, c_src_q0: torch.Tensor,
+    site_body: torch.Tensor, site_pos: torch.Tensor,
+    geom_body: torch.Tensor, geom_pos: torch.Tensor, geom_R: torch.Tensor, geom_radius: torch.Tensor,
+    m_pair_adr: torch.Tensor, pair_col: torch.Tensor, pair_s0: torch.Tensor, pair_s1: torch.Tensor,
+    m_tri_adr: torch.Tensor, tri_col: torch.Tensor, tri_s0: torch.Tensor, tri_g: torch.Tensor, tri_s1: torch.Tensor,
+    tri_side: torch.Tensor, tri_has_side: torch.Tensor, tri_cyl: torch.Tensor,
+    num_muscles: int, n_pairs: int, n_tris: int, cyl_only: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    q_c = q.float().contiguous()
+    B = q_c.shape[0]
+    nb = parent.shape[0]
+    P = q_c.new_empty((B, nb, 3))
+    R = q_c.new_empty((B, nb, 3, 3))
+    L = q_c.new_empty((B, num_muscles))
+    dev = wp.device_from_torch(q_c.device)
+    st = _warp_stream(dev, q_c.device)
+    wf = lambda t, dt: wp.from_torch(t, dtype=dt, requires_grad=False)
+    wp.launch(
+        _fk_bodies_kernel, dim=B,
+        inputs=[
+            wf(q_c, wp.float32), nb, wf(parent, wp.int32), wf(off_p, wp.vec3), wf(off_R, wp.mat33), wf(R_off_T, wp.mat33),
+            wf(body_jnt_adr, wp.int32), wf(body_jnt_num, wp.int32),
+            wf(j_slide, wp.int32), wf(j_axis, wp.vec3), wf(j_pos, wp.vec3), wf(j_has_pos, wp.int32),
+            wf(j_q0, wp.float32), wf(j_is_coupled, wp.int32), wf(j_src_col, wp.int32),
+            wf(c_src, wp.int32), wf(c_coef, wp.float32), wf(c_q0, wp.float32), wf(c_src_q0, wp.float32),
+            wf(P, wp.vec3), wf(R, wp.mat33),
+        ],
+        stream=st, device=dev,
+    )
+    if cyl_only:
+        wp.launch(
+            _muscle_lengths_fwd_cyl_kernel, dim=B * num_muscles,
+            inputs=[
+                wf(P, wp.vec3), wf(R, wp.mat33), num_muscles,
+                wf(site_body, wp.int32), wf(site_pos, wp.vec3),
+                wf(geom_body, wp.int32), wf(geom_pos, wp.vec3), wf(geom_R, wp.mat33), wf(geom_radius, wp.float32),
+                wf(m_pair_adr, wp.int32), wf(pair_s0, wp.int32), wf(pair_s1, wp.int32),
+                wf(m_tri_adr, wp.int32), wf(tri_s0, wp.int32), wf(tri_g, wp.int32), wf(tri_s1, wp.int32),
+                wf(tri_side, wp.int32), wf(tri_has_side, wp.int32),
+                wf(L, wp.float32),
+            ],
+            stream=st, device=dev,
+        )
+    else:
+        wp.launch(
+            _muscle_lengths_fwd_kernel, dim=B * num_muscles,
+            inputs=[
+                wf(P, wp.vec3), wf(R, wp.mat33), num_muscles,
+                wf(site_body, wp.int32), wf(site_pos, wp.vec3),
+                wf(geom_body, wp.int32), wf(geom_pos, wp.vec3), wf(geom_R, wp.mat33), wf(geom_radius, wp.float32),
+                wf(m_pair_adr, wp.int32), wf(pair_s0, wp.int32), wf(pair_s1, wp.int32),
+                wf(m_tri_adr, wp.int32), wf(tri_s0, wp.int32), wf(tri_g, wp.int32), wf(tri_s1, wp.int32),
+                wf(tri_side, wp.int32), wf(tri_has_side, wp.int32), wf(tri_cyl, wp.int32),
+                wf(L, wp.float32),
+            ],
+            stream=st, device=dev,
+        )
+    return L, P, R
+
+
+@_muscle_lengths_fwd_op.register_fake
+def _(q, parent, off_p, off_R, R_off_T, body_jnt_adr, body_jnt_num, j_slide, j_axis, j_pos, j_has_pos,
+      j_q0, j_is_coupled, j_src_col, c_src, c_coef, c_q0, c_src_q0, site_body, site_pos,
+      geom_body, geom_pos, geom_R, geom_radius, m_pair_adr, pair_col, pair_s0, pair_s1,
+      m_tri_adr, tri_col, tri_s0, tri_g, tri_s1, tri_side, tri_has_side, tri_cyl,
+      num_muscles, n_pairs, n_tris, cyl_only):
+    B = q.shape[0]
+    nb = parent.shape[0]
+    return (
+        q.new_empty((B, num_muscles), dtype=torch.float32),
+        q.new_empty((B, nb, 3), dtype=torch.float32),
+        q.new_empty((B, nb, 3, 3), dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("shoemimic::muscle_lengths_bwd", mutates_args=())
+def _muscle_lengths_bwd_op(
+    q: torch.Tensor, P: torch.Tensor, R: torch.Tensor, grad_L: torch.Tensor,
+    parent: torch.Tensor, off_p: torch.Tensor, off_R: torch.Tensor,
+    body_jnt_adr: torch.Tensor, body_jnt_num: torch.Tensor,
+    j_slide: torch.Tensor, j_axis: torch.Tensor, j_pos: torch.Tensor, j_has_pos: torch.Tensor,
+    j_q0: torch.Tensor, j_is_coupled: torch.Tensor, j_src_col: torch.Tensor,
+    c_src: torch.Tensor, c_coef: torch.Tensor, c_q0: torch.Tensor, c_src_q0: torch.Tensor,
+    site_body: torch.Tensor, site_pos: torch.Tensor,
+    geom_body: torch.Tensor, geom_pos: torch.Tensor, geom_R: torch.Tensor, geom_radius: torch.Tensor,
+    pair_col: torch.Tensor, pair_s0: torch.Tensor, pair_s1: torch.Tensor,
+    tri_col: torch.Tensor, tri_s0: torch.Tensor, tri_g: torch.Tensor, tri_s1: torch.Tensor,
+    tri_side: torch.Tensor, tri_has_side: torch.Tensor, tri_cyl: torch.Tensor,
+    n_pairs: int, n_tris: int, cyl_only: bool,
+) -> torch.Tensor:
+    q_c = q.float().contiguous()
+    P_c = P.float().contiguous()
+    R_c = R.float().contiguous()
+    gL_c = grad_L.float().contiguous()
+    B, nq = q_c.shape[0], q_c.shape[1]
+    nb = parent.shape[0]
+    grad_q = torch.empty_like(q_c)
+    dev = wp.device_from_torch(q_c.device)
+    st = _warp_stream(dev, q_c.device)
+    wf = lambda t, dt: wp.from_torch(t, dtype=dt, requires_grad=False)
+    W_f = q_c.new_empty((B, nb, 3))
+    W_t = q_c.new_empty((B, nb, 3))
+    if cyl_only and nb <= _WP_MAX_SMEM_BODIES:
+        wp.launch_tiled(
+            _muscle_lengths_bwd_wrenches_cyl_tiled, dim=B, block_dim=64,
+            inputs=[
+                wf(P_c, wp.vec3), wf(R_c, wp.mat33), wf(gL_c, wp.float32),
+                nb, n_pairs, n_tris,
+                wf(site_body, wp.int32), wf(site_pos, wp.vec3),
+                wf(geom_body, wp.int32), wf(geom_pos, wp.vec3), wf(geom_R, wp.mat33), wf(geom_radius, wp.float32),
+                wf(pair_col, wp.int32), wf(pair_s0, wp.int32), wf(pair_s1, wp.int32),
+                wf(tri_col, wp.int32), wf(tri_s0, wp.int32), wf(tri_g, wp.int32), wf(tri_s1, wp.int32),
+                wf(tri_side, wp.int32), wf(tri_has_side, wp.int32),
+                wf(W_f, wp.vec3), wf(W_t, wp.vec3),
+            ],
+            stream=st, device=dev,
+        )
+        wp.launch(
+            _muscle_lengths_bwd_joints_only_kernel, dim=B,
+            inputs=[
+                wf(q_c, wp.float32), wf(P_c, wp.vec3), wf(R_c, wp.mat33), wf(W_f, wp.vec3), wf(W_t, wp.vec3),
+                nb, nq, wf(parent, wp.int32), wf(off_p, wp.vec3), wf(off_R, wp.mat33),
+                wf(body_jnt_adr, wp.int32), wf(body_jnt_num, wp.int32),
+                wf(j_slide, wp.int32), wf(j_axis, wp.vec3), wf(j_pos, wp.vec3), wf(j_has_pos, wp.int32),
+                wf(j_q0, wp.float32), wf(j_is_coupled, wp.int32), wf(j_src_col, wp.int32),
+                wf(c_src, wp.int32), wf(c_coef, wp.float32), wf(c_q0, wp.float32), wf(c_src_q0, wp.float32),
+                wf(grad_q, wp.float32),
+            ],
+            stream=st, device=dev,
+        )
+        return grad_q
+    wp.launch(
+        _muscle_lengths_bwd_kernel, dim=B,
+        inputs=[
+            wf(q_c, wp.float32), wf(P_c, wp.vec3), wf(R_c, wp.mat33), wf(gL_c, wp.float32),
+            wf(W_f, wp.vec3), wf(W_t, wp.vec3), nb, nq, n_pairs, n_tris,
+            wf(parent, wp.int32), wf(off_p, wp.vec3), wf(off_R, wp.mat33),
+            wf(body_jnt_adr, wp.int32), wf(body_jnt_num, wp.int32),
+            wf(j_slide, wp.int32), wf(j_axis, wp.vec3), wf(j_pos, wp.vec3), wf(j_has_pos, wp.int32),
+            wf(j_q0, wp.float32), wf(j_is_coupled, wp.int32), wf(j_src_col, wp.int32),
+            wf(c_src, wp.int32), wf(c_coef, wp.float32), wf(c_q0, wp.float32), wf(c_src_q0, wp.float32),
+            wf(site_body, wp.int32), wf(site_pos, wp.vec3),
+            wf(geom_body, wp.int32), wf(geom_pos, wp.vec3), wf(geom_R, wp.mat33), wf(geom_radius, wp.float32),
+            wf(pair_col, wp.int32), wf(pair_s0, wp.int32), wf(pair_s1, wp.int32),
+            wf(tri_col, wp.int32), wf(tri_s0, wp.int32), wf(tri_g, wp.int32), wf(tri_s1, wp.int32),
+            wf(tri_side, wp.int32), wf(tri_has_side, wp.int32), wf(tri_cyl, wp.int32),
+            wf(grad_q, wp.float32),
+        ],
+        stream=st, device=dev,
+    )
+    return grad_q
+
+
+@_muscle_lengths_bwd_op.register_fake
+def _(q, P, R, grad_L, parent, off_p, off_R, body_jnt_adr, body_jnt_num, j_slide, j_axis, j_pos, j_has_pos,
+      j_q0, j_is_coupled, j_src_col, c_src, c_coef, c_q0, c_src_q0, site_body, site_pos,
+      geom_body, geom_pos, geom_R, geom_radius, pair_col, pair_s0, pair_s1,
+      tri_col, tri_s0, tri_g, tri_s1, tri_side, tri_has_side, tri_cyl, n_pairs, n_tris, cyl_only):
+    return q.new_empty(q.shape, dtype=torch.float32)
+
+
+def _muscle_lengths_setup_context(ctx, inputs, output):
+    q = inputs[0]
+    _, P, R = output
+    # Skip R_off_T (4), m_pair_adr (24), m_tri_adr (28), and the 4 trailing scalars.
+    ctx.save_for_backward(
+        q, P, R,
+        inputs[1], inputs[2], inputs[3],
+        *inputs[5:24],
+        inputs[25], inputs[26], inputs[27],
+        *inputs[29:36],
+    )
+    ctx.meta = (int(inputs[37]), int(inputs[38]), bool(inputs[39]))
+
+
+def _muscle_lengths_autograd(ctx, grad_L, _grad_P, _grad_R):
+    saved = ctx.saved_tensors
+    q, P, R = saved[0], saved[1], saved[2]
+    n_pairs, n_tris, cyl_only = ctx.meta
+    grad_q = _muscle_lengths_bwd_op(q, P, R, grad_L, *saved[3:], n_pairs, n_tris, cyl_only)
+    return (grad_q,) + (None,) * 39
+
+
+_muscle_lengths_fwd_op.register_autograd(_muscle_lengths_autograd, setup_context=_muscle_lengths_setup_context)
 
 
 def _sqrt(x: torch.Tensor) -> torch.Tensor:
@@ -211,6 +1249,119 @@ class MuscleGeometry:
         self.b_range0, self.b_range1, self.b_F0 = t(b[:, 0], dtype=dtype), t(b[:, 1], dtype=dtype), t(b[:, 2], dtype=dtype)
         self.b_lmax, self.b_fpmax = t(b[:, 5], dtype=dtype), t(b[:, 7], dtype=dtype)
         self.lr0, self.lr1 = t(m.actuator_lengthrange[:, 0], dtype=dtype), t(m.actuator_lengthrange[:, 1], dtype=dtype)
+        self._all_cyl = bool(self.tri_cyl.all().item()) if len(triples) > 0 else False
+        if len(triples) > 0:
+            same_body = self.tri_has_side & (self.site_body[self.tri_side] == self.geom_body[self.tri_g])
+            if bool(same_body.any().item()):
+                d_side = self.site_pos[self.tri_side] - self.geom_pos[self.tri_g]
+                never_inside_same = d_side.norm(dim=-1) >= self.geom_radius[self.tri_g]
+            else:
+                never_inside_same = torch.zeros_like(same_body)
+            self._can_wrap_inside = bool((self.tri_has_side & ~(same_body & never_inside_same)).any().item())
+        else:
+            self._can_wrap_inside = False
+        self._wp_args = self._build_warp_args(device, dtype) if str(device).startswith("cuda") and dtype == torch.float32 else None
+
+    def _build_warp_args(self, device: str, dtype: torch.dtype) -> tuple:
+        k = self.kin
+        i32 = lambda x: torch.tensor(np.asarray(x, dtype=np.int32), dtype=torch.int32, device=device).contiguous()
+        f32 = lambda x: torch.as_tensor(x, dtype=torch.float32, device=device).contiguous()
+        body_jnt_adr, body_jnt_num = [], []
+        j_slide, j_axis, j_pos, j_has_pos, j_q0, j_is_coupled, j_src_col = [], [], [], [], [], [], []
+        for js in k.joints:
+            body_jnt_adr.append(len(j_slide))
+            body_jnt_num.append(len(js))
+            for jt in js:
+                j_slide.append(1 if jt["slide"] else 0)
+                j_axis.append(jt["axis"].detach().cpu().numpy())
+                if jt["pos"] is None:
+                    j_pos.append(np.zeros(3, dtype=np.float32))
+                    j_has_pos.append(0)
+                else:
+                    j_pos.append(jt["pos"].detach().cpu().numpy())
+                    j_has_pos.append(1)
+                j_q0.append(float(jt["qpos0"]))
+                kind, c_idx = jt["src"]
+                j_is_coupled.append(0 if kind == "q" else 1)
+                j_src_col.append(int(c_idx))
+        if not j_slide:
+            j_axis_arr = np.zeros((1, 3), dtype=np.float32)
+            j_pos_arr = np.zeros((1, 3), dtype=np.float32)
+            j_slide, j_has_pos, j_q0, j_is_coupled, j_src_col = [0], [0], [0.0], [0], [0]
+        else:
+            j_axis_arr = np.asarray(j_axis, dtype=np.float32)
+            j_pos_arr = np.asarray(j_pos, dtype=np.float32)
+        if len(k.c_src) == 0:
+            c_src = i32([0])
+            c_coef = torch.zeros((1, 5), dtype=torch.float32, device=device)
+            c_q0 = torch.zeros((1,), dtype=torch.float32, device=device)
+            c_src_q0 = torch.zeros((1,), dtype=torch.float32, device=device)
+        else:
+            c_src = k.c_src.to(torch.int32).contiguous()
+            c_coef = f32(k.c_coef)
+            c_q0 = f32(k.c_q0)
+            c_src_q0 = f32(k.c_src_q0)
+        # Map tracked-body indices into full SkeletonKinematics body indices (0..k.num_bodies-1).
+        tracked_map = torch.tensor(k.tracked_idx, dtype=torch.int32, device=device)
+        site_body_full = tracked_map[self.site_body].contiguous()
+        geom_body_full = tracked_map[self.geom_body].contiguous() if len(self.geom_body) else i32([0])
+        geom_pos_f = f32(self.geom_pos) if len(self.geom_pos) else torch.zeros((1, 3), dtype=torch.float32, device=device)
+        geom_R_f = f32(self.geom_R) if len(self.geom_R) else torch.eye(3, dtype=torch.float32, device=device).unsqueeze(0)
+        geom_r_f = f32(self.geom_radius) if len(self.geom_radius) else torch.ones((1,), dtype=torch.float32, device=device)
+        # Group straight pairs and wrap triples by muscle in CSR format for atomic-free forward.
+        M = self.num_muscles
+        p_col = self.pair_col.detach().cpu().numpy()
+        p_s0 = self.pair_s0.detach().cpu().numpy()
+        p_s1 = self.pair_s1.detach().cpu().numpy()
+        p_order = np.argsort(p_col, kind="stable")
+        p_counts = np.bincount(p_col, minlength=M)
+        m_pair_adr = np.zeros(M + 1, dtype=np.int32)
+        np.cumsum(p_counts, out=m_pair_adr[1:])
+        pair_col_csr = i32(p_col[p_order]) if len(p_order) else i32([0])
+        pair_s0_csr = i32(p_s0[p_order]) if len(p_order) else i32([0])
+        pair_s1_csr = i32(p_s1[p_order]) if len(p_order) else i32([0])
+
+        t_col = self.tri_col.detach().cpu().numpy()
+        t_order = np.argsort(t_col, kind="stable")
+        t_counts = np.bincount(t_col, minlength=M)
+        m_tri_adr = np.zeros(M + 1, dtype=np.int32)
+        np.cumsum(t_counts, out=m_tri_adr[1:])
+        if len(t_order):
+            tri_col_csr = i32(t_col[t_order])
+            tri_s0_csr = i32(self.tri_s0.detach().cpu().numpy()[t_order])
+            tri_g_csr = i32(self.tri_g.detach().cpu().numpy()[t_order])
+            tri_s1_csr = i32(self.tri_s1.detach().cpu().numpy()[t_order])
+            tri_side_csr = i32(self.tri_side.detach().cpu().numpy()[t_order])
+            tri_hs_csr = i32(self.tri_has_side.detach().cpu().numpy().astype(np.int32)[t_order])
+            tri_cyl_csr = i32(self.tri_cyl.detach().cpu().numpy().astype(np.int32)[t_order])
+        else:
+            tri_col_csr = tri_s0_csr = tri_g_csr = tri_s1_csr = tri_side_csr = tri_hs_csr = tri_cyl_csr = i32([0])
+        R_off_T = k.R_off.T.contiguous().unsqueeze(0).to(torch.float32)
+        return (
+            i32(k.parent), f32(k.off_p), f32(k.off_R), R_off_T,
+            i32(body_jnt_adr), i32(body_jnt_num),
+            i32(j_slide), f32(j_axis_arr), f32(j_pos_arr), i32(j_has_pos),
+            f32(j_q0), i32(j_is_coupled), i32(j_src_col),
+            c_src, c_coef, c_q0, c_src_q0,
+            site_body_full, f32(self.site_pos),
+            geom_body_full, geom_pos_f, geom_R_f, geom_r_f,
+            i32(m_pair_adr), pair_col_csr, pair_s0_csr, pair_s1_csr,
+            i32(m_tri_adr), tri_col_csr, tri_s0_csr, tri_g_csr, tri_s1_csr, tri_side_csr, tri_hs_csr, tri_cyl_csr,
+            M, len(p_order), len(t_order), bool(self._all_cyl and not self._can_wrap_inside),
+        )
+
+    def lengths(self, q: torch.Tensor) -> torch.Tensor:
+        """Muscle (= tendon) lengths ``(..., nm)`` from independent joint positions ``(..., nq)``."""
+        if self._wp_args is not None and q.is_cuda and q.dtype == torch.float32:
+            global _WP_READY
+            if not _WP_READY:
+                wp.init()
+                _WP_READY = True
+            lead = q.shape[:-1]
+            q_flat = q.reshape(-1, q.shape[-1])
+            L, _, _ = _muscle_lengths_fwd_op(q_flat, *self._wp_args)
+            return L.reshape(*lead, self.num_muscles)
+        return self.length_velocity(q, torch.zeros_like(q))[0]
 
     def length_velocity(self, q: torch.Tensor, qd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Muscle (= tendon) lengths and velocities, (..., nm) each, from the independent joints (..., nq)."""
@@ -305,6 +1456,29 @@ class MuscleGeometry:
         r = self.geom_radius[self.tri_g].expand(x0.shape[:-1])
         gRt = gR.transpose(-1, -2)
         p0, p1, sp = mv3(gRt, x0 - gpos), mv3(gRt, x1 - gpos), mv3(gRt, side - gpos)
+        has_side = self.tri_has_side.expand(r.shape)
+        if self._all_cyl:
+            e0, e1 = p0[..., :2], p1[..., :2]
+            s2 = _unit(sp[..., :2]) * r.unsqueeze(-1)
+            wl, q0, q1 = wrap_circle(e0, e1, s2, has_side, r)
+            if self._can_wrap_inside:
+                inside = has_side & (_norm(sp) < r)
+                wl_i, ci = wrap_inside(e0, e1, r)
+                wl = torch.where(inside, wl_i, wl)
+                q0 = torch.where(inside.unsqueeze(-1), ci.detach(), q0)
+                q1 = torch.where(inside.unsqueeze(-1), ci.detach(), q1)
+            tooclose = (_norm(p0) < MINVAL) | (_norm(p1) < MINVAL)
+            wl = torch.where(tooclose, -torch.ones_like(wl), wl)
+            L0 = _norm(e0 - q0)
+            L1 = _norm(e1 - q1)
+            tot = (L0 + wl + L1).clamp(min=MINVAL)
+            z0 = p0[..., 2] + (p1[..., 2] - p0[..., 2]) * L0 / tot
+            z1 = p0[..., 2] + (p1[..., 2] - p0[..., 2]) * (L0 + wl) / tot
+            res0 = torch.cat((q0, z0.unsqueeze(-1)), -1)
+            res1 = torch.cat((q1, z1.unsqueeze(-1)), -1)
+            wl = torch.where(wl >= 0, _sqrt(wl * wl + (z1 - z0) ** 2), wl)
+            return wl, mv3(gR, res0) + gpos, mv3(gR, res1) + gpos
+
         cyl = self.tri_cyl.expand(r.shape).unsqueeze(-1)
         # 2D frame: sphere - plane of (0, p0, p1); cylinder - local xy
         ax0 = _unit(p0)
@@ -320,21 +1494,21 @@ class MuscleGeometry:
         ax0, ax1 = torch.where(cyl, ex, ax0), torch.where(cyl, ey, ax1)
         e0 = torch.stack(((p0 * ax0).sum(-1), (p0 * ax1).sum(-1)), -1)
         e1 = torch.stack(((p1 * ax0).sum(-1), (p1 * ax1).sum(-1)), -1)
-        has_side = self.tri_has_side.expand(r.shape)
         s2 = _unit(torch.stack(((sp * ax0).sum(-1), (sp * ax1).sum(-1)), -1)) * r.unsqueeze(-1)
-        inside = has_side & (_norm(sp) < r)
-        wl_c, c0, c1 = wrap_circle(e0, e1, s2, has_side, r)
-        wl_i, ci = wrap_inside(e0, e1, r)
-        wl = torch.where(inside, wl_i, wl_c)
-        q0 = torch.where(inside.unsqueeze(-1), ci, c0)
-        q1 = torch.where(inside.unsqueeze(-1), ci, c1)
+        wl, q0, q1 = wrap_circle(e0, e1, s2, has_side, r)
+        if self._can_wrap_inside:
+            inside = has_side & (_norm(sp) < r)
+            wl_i, ci = wrap_inside(e0, e1, r)
+            wl = torch.where(inside, wl_i, wl)
+            q0 = torch.where(inside.unsqueeze(-1), ci, q0)
+            q1 = torch.where(inside.unsqueeze(-1), ci, q1)
         tooclose = (_norm(p0) < MINVAL) | (_norm(p1) < MINVAL)
         wl = torch.where(tooclose, -torch.ones_like(wl), wl)
         res0 = ax0 * q0[..., :1] + ax1 * q0[..., 1:]
         res1 = ax0 * q1[..., :1] + ax1 * q1[..., 1:]
-        # inside wraps: the solved point stays fixed in the geom frame (the length is stationary in it)
-        res0 = torch.where(inside.unsqueeze(-1), res0.detach(), res0)
-        res1 = torch.where(inside.unsqueeze(-1), res1.detach(), res1)
+        if self._can_wrap_inside:
+            res0 = torch.where(inside.unsqueeze(-1), res0.detach(), res0)
+            res1 = torch.where(inside.unsqueeze(-1), res1.detach(), res1)
         # cylinder: heights of the tangent points by arc length, helix length
         L0 = _norm(p0[..., :2] - res0[..., :2])
         L1 = _norm(p1[..., :2] - res1[..., :2])

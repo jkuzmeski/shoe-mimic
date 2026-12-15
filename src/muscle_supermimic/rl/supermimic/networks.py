@@ -228,6 +228,11 @@ class WorldModel(nn.Module):
                 self.register_buffer("shoe_arm_mtp", arm_mtp.clone(), persistent=False)
                 self.register_buffer("shoe_axis", p_axis.clone(), persistent=False)
                 self.register_buffer("shoe_tilted", tilted.clone(), persistent=False)
+                from muscle_supermimic.tasks.tracking.mdp.shoe_contact import compute_shoe_prior_bounds
+
+                self.register_buffer(
+                    "shoe_bounds", compute_shoe_prior_bounds(anchors, area, gap0, arm_mtp), persistent=False
+                )
                 if mat_props is not None:
                     mat_props = promo(mat_props, 3)
                     self.register_buffer("shoe_mat_props", mat_props.clone())
@@ -262,6 +267,12 @@ class WorldModel(nn.Module):
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
+        if hasattr(self, "shoe_bounds") and self.shoe_bounds is not None:
+            from muscle_supermimic.tasks.tracking.mdp.shoe_contact import compute_shoe_prior_bounds
+
+            self.shoe_bounds.copy_(
+                compute_shoe_prior_bounds(self.shoe_anchors, self.shoe_area, self.shoe_gap, self.shoe_arm_mtp)
+            )
 
     @staticmethod
     def _resolve_shoe_id(B: int, device, shoe_id: torch.Tensor | None) -> torch.Tensor:
@@ -280,7 +291,7 @@ class WorldModel(nn.Module):
                 Pf, Rf, Vf, Wf, H_t, self.shoe_anchors, self.shoe_rest, self.shoe_area, self.shoe_fore,
                 self.shoe_com, self.shoe_ground_h, self.shoe_params, self.shoe_total_area,
                 0.5 * self.dt, self._solid_modulus_pa, q_mtp, self.shoe_gap, self.shoe_arm_mtp,
-                self.shoe_axis, self.shoe_tilted, self._mtp_cutoff, shoe_id=sid,
+                self.shoe_axis, self.shoe_tilted, self._mtp_cutoff, shoe_id=sid, bounds=self.shoe_bounds,
             )
         off_w = torch.einsum("bfik,bfck->bfci", Rf, self.shoe_anchors[sid])
         com_w = mv3(Rf, self.shoe_com[sid])

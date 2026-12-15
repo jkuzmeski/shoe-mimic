@@ -1879,366 +1879,541 @@ def _ogden_p_and_dp(stretch: float, mu: float, a: float, beta: float, om2nu: flo
 
 _PRIOR_MIN_UP_Z = wp.constant(0.10)
 _PRIOR_FULL_UP_Z = wp.constant(0.45)
-_PRIOR_GROUPS_PY = 16
-_PRIOR_GROUPS = wp.constant(16)
 
 
-@wp.kernel
-def _shoe_prior_fwd_chunk(
-    Pf: wp.array2d[wp.vec3],
-    Rf: wp.array2d[wp.mat33],
-    Vf: wp.array2d[wp.vec3],
-    Wf: wp.array2d[wp.vec3],
-    H_t: wp.array[wp.mat33],
-    q_mtp: wp.array2d[float],
-    shoe_id: wp.array[int],
-    anc: wp.array3d[wp.vec3],
-    rest: wp.array3d[float],
-    area: wp.array3d[float],
-    fore: wp.array3d[float],
-    gap0: wp.array3d[float],
-    arm_mtp: wp.array3d[float],
-    p_axis: wp.array2d[wp.vec3],
-    tilted: wp.array2d[float],
-    com: wp.array2d[wp.vec3],
-    ground_h: wp.array2d[float],
-    params: wp.array3d[float],
-    dt_half: float,
-    solid_pa: float,
-    cutoff: float,
-    B: int,
-    C_cols: int,
-    part: wp.array3d[float],
-    part_col: wp.array2d[int],
+def compute_shoe_prior_bounds(
+    anc: torch.Tensor, area: torch.Tensor, gap0: torch.Tensor, arm_mtp: torch.Tensor
+) -> torch.Tensor:
+    """Per-(shoe, foot) conservative column-bed bounds of shape ``(S, 2, 10)`` for exact swing-phase early exit."""
+    if anc.ndim == 3:
+        anc, area, gap0, arm_mtp = (t.unsqueeze(0) for t in (anc, area, gap0, arm_mtp))
+    active = area > 0.0
+    inf = 1.0e9
+    a_min = torch.where(active.unsqueeze(-1), anc, anc.new_full((), inf)).amin(dim=-2)
+    a_max = torch.where(active.unsqueeze(-1), anc, anc.new_full((), -inf)).amax(dim=-2)
+    max_r = torch.where(active, torch.linalg.norm(anc, dim=-1), anc.new_zeros(())).amax(dim=-1, keepdim=True)
+    min_gap = torch.where(active, gap0, gap0.new_full((), inf)).amin(dim=-1, keepdim=True)
+    min_arm = torch.where(active, arm_mtp, arm_mtp.new_full((), inf)).amin(dim=-1, keepdim=True)
+    max_arm = torch.where(active, arm_mtp, arm_mtp.new_full((), -inf)).amax(dim=-1, keepdim=True)
+    any_act = active.any(dim=-1, keepdim=True)
+    a_max = torch.where(any_act, a_max, a_min)
+    min_arm = torch.where(any_act, min_arm, torch.zeros_like(min_arm))
+    max_arm = torch.where(any_act, max_arm, torch.zeros_like(max_arm))
+    return torch.cat((a_min, a_max, max_r, min_gap, min_arm, max_arm), dim=-1).float().contiguous()
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    int inst = base / (B * 2);
+    int rem = base - inst * (B * 2);
+    int bi = rem >> 1;
+    int f = rem & 1;
+    int s = shoe_id.data[bi];
+    int sf = s * 2 + f;
+    int bf = bi * 2 + f;
+    float t_off = (float)inst * dt_half;
+
+    int pf_off = bf * 3;
+    float pf_z = Pf.data[pf_off + 2];
+    int rf_off = bf * 9;
+    float r00 = Rf.data[rf_off + 0], r01 = Rf.data[rf_off + 1], r02 = Rf.data[rf_off + 2];
+    float r10 = Rf.data[rf_off + 3], r11 = Rf.data[rf_off + 4], r12 = Rf.data[rf_off + 5];
+    float r20 = Rf.data[rf_off + 6], r21 = Rf.data[rf_off + 7], r22 = Rf.data[rf_off + 8];
+    float vf_z = Vf.data[pf_off + 2];
+    float wfx = Wf.data[pf_off + 0];
+    float wfy = Wf.data[pf_off + 1];
+    float gh = ground_h.data[sf];
+
+    int out_off = base * 7;
+    float w_up = 1.0f;
+    if (tilted.data[sf] != 0.0f) {
+        int pa_off = sf * 3;
+        float up_z = r20 * p_axis.data[pa_off] + r21 * p_axis.data[pa_off + 1] + r22 * p_axis.data[pa_off + 2];
+        if (up_z <= 0.10f) {
+            if (lane == 0) {
+                for (int k = 0; k < 7; ++k) out.data[out_off + k] = 0.0f;
+                ms_col_out.data[base] = -1;
+            }
+            return;
+        }
+        float t_up = fminf(fmaxf((up_z - 0.10f) / 0.35f, 0.0f), 1.0f);
+        w_up = t_up * t_up * (3.0f - 2.0f * t_up);
+    }
+
+    float sin_qm = sinf(q_mtp.data[bf]);
+    int bd_off = sf * 10;
+    float ax0 = bounds.data[bd_off + 0], ay0 = bounds.data[bd_off + 1], az0 = bounds.data[bd_off + 2];
+    float ax1 = bounds.data[bd_off + 3], ay1 = bounds.data[bd_off + 4], az1 = bounds.data[bd_off + 5];
+    float max_r = bounds.data[bd_off + 6];
+    float min_gap0 = bounds.data[bd_off + 7];
+    float min_arm = bounds.data[bd_off + 8], max_arm = bounds.data[bd_off + 9];
+    float lb_z = pf_z
+               + fminf(r20 * ax0, r20 * ax1)
+               + fminf(r21 * ay0, r21 * ay1)
+               + fminf(r22 * az0, r22 * az1);
+    if (inst != 0) {
+        lb_z += t_off * (vf_z - sqrtf(wfx * wfx + wfy * wfy) * max_r);
+    }
+    float lb_gap = min_gap0 + fminf(min_arm * sin_qm, max_arm * sin_qm);
+    if (gh - lb_z - lb_gap <= 0.0f) {
+        if (lane == 0) {
+            for (int k = 0; k < 7; ++k) out.data[out_off + k] = 0.0f;
+            ms_col_out.data[base] = -1;
+        }
+        return;
+    }
+
+    int ht_off = bi * 9;
+    float h00 = H_t.data[ht_off + 0], h01 = H_t.data[ht_off + 1], h02 = H_t.data[ht_off + 2];
+    float h10 = H_t.data[ht_off + 3], h11 = H_t.data[ht_off + 4], h12 = H_t.data[ht_off + 5];
+    int com_off = sf * 3;
+    float cx = com.data[com_off + 0], cy = com.data[com_off + 1], cz = com.data[com_off + 2];
+    float com_wx = r00 * cx + r01 * cy + r02 * cz;
+    float com_wy = r10 * cx + r11 * cy + r12 * cz;
+    float com_wz = r20 * cx + r21 * cy + r22 * cz;
+
+    int p_off = sf * 9;
+    float g_eq = params.data[p_off + 0];
+    float alpha = params.data[p_off + 1];
+    float g_eq2 = params.data[p_off + 2];
+    float alpha2 = params.data[p_off + 3];
+    float beta = params.data[p_off + 4];
+    float om2nu = params.data[p_off + 5];
+    float s_floor = params.data[p_off + 6];
+    float onset_s = params.data[p_off + 7];
+    float onset_p = params.data[p_off + 8];
+    bool floor_cap = (onset_s > 0.0f) && (onset_s < s_floor);
+    bool has_g2 = g_eq2 != 0.0f;
+    float ab1 = alpha * beta * om2nu;
+    float ab2 = alpha2 * beta * om2nu;
+    bool small_a1 = fabsf(alpha) < 1.0e-3f;
+    bool small_a2 = fabsf(alpha2) < 1.0e-3f;
+    float fac_small = -beta * om2nu - 1.0f;
+
+    float fz_sum = 0.0f, ff_sum = 0.0f, mx_sum = 0.0f, my_sum = 0.0f, af_sum = 0.0f;
+    float ms_val = 0.0f;
+    int ms_col = -1;
+
+    int col_base = sf * C_cols;
+    for (int c = lane; c < C_cols; c += 64) {
+        int ci = col_base + c;
+        float ar = area.data[ci];
+        if (ar <= 0.0f) continue;
+        float arm_m = arm_mtp.data[ci];
+        float gap_c = gap0.data[ci] + arm_m * sin_qm;
+        if (arm_m != 0.0f && gap_c > cutoff) continue;
+        int ai = ci * 3;
+        float acx = anc.data[ai + 0], acy = anc.data[ai + 1], acz = anc.data[ai + 2];
+        float ox = r00 * acx + r01 * acy + r02 * acz;
+        float oy = r10 * acx + r11 * acy + r12 * acz;
+        float oz = r20 * acx + r21 * acy + r22 * acz;
+        float zc = pf_z + oz;
+        if (inst != 0) {
+            zc += t_off * (vf_z + wfx * oy - wfy * ox);
+        }
+        float pen = gh - zc - gap_c;
+        if (pen > 0.0f) {
+            float strain = pen / rest.data[ci];
+            if (strain > ms_val) {
+                ms_val = strain;
+                ms_col = c;
+            }
+            af_sum += ar * w_up;
+            float stretch = fmaxf(1.0f - strain, s_floor);
+            float log_s = logf(stretch);
+            float p;
+            if (small_a1) {
+                p = (2.0f * g_eq / stretch) * (fac_small * log_s);
+            } else {
+                p = (2.0f * g_eq / (alpha * stretch)) * (expf(-ab1 * log_s) - expf(alpha * log_s));
+            }
+            if (has_g2) {
+                if (small_a2) {
+                    p += (2.0f * g_eq2 / stretch) * (fac_small * log_s);
+                } else {
+                    p += (2.0f * g_eq2 / (alpha2 * stretch)) * (expf(-ab2 * log_s) - expf(alpha2 * log_s));
+                }
+            }
+            if (floor_cap) {
+                if (strain > (1.0f - s_floor)) {
+                    p += solid_pa * (strain - (1.0f - s_floor));
+                }
+            } else if ((1.0f - strain) < onset_s) {
+                p = onset_p + solid_pa * (strain - (1.0f - onset_s));
+            }
+            float fn = p * ar * w_up;
+            fz_sum += fn;
+            ff_sum += fn * fore.data[ci];
+            float dx = ox - com_wx, dy = oy - com_wy, dz = oz - com_wz;
+            float arm_x = h00 * dx + h01 * dy + h02 * dz;
+            float arm_y = h10 * dx + h11 * dy + h12 * dz;
+            mx_sum += fn * arm_y;
+            my_sum -= fn * arm_x;
+        }
+    }
+
+    // 2-warp block reduction (64 threads).
+    unsigned int mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) {
+        fz_sum += __shfl_down_sync(mask, fz_sum, off);
+        ff_sum += __shfl_down_sync(mask, ff_sum, off);
+        mx_sum += __shfl_down_sync(mask, mx_sum, off);
+        my_sum += __shfl_down_sync(mask, my_sum, off);
+        af_sum += __shfl_down_sync(mask, af_sum, off);
+        float omv = __shfl_down_sync(mask, ms_val, off);
+        int omc = __shfl_down_sync(mask, ms_col, off);
+        if (omc >= 0 && (omv > ms_val || (omv == ms_val && (ms_col < 0 || omc < ms_col)))) {
+            ms_val = omv;
+            ms_col = omc;
+        }
+    }
+    __shared__ float s_sum[12];
+    __shared__ int s_col[2];
+    int wid = lane >> 5;
+    if ((lane & 31) == 0) {
+        s_sum[wid * 6 + 0] = fz_sum;
+        s_sum[wid * 6 + 1] = ff_sum;
+        s_sum[wid * 6 + 2] = mx_sum;
+        s_sum[wid * 6 + 3] = my_sum;
+        s_sum[wid * 6 + 4] = af_sum;
+        s_sum[wid * 6 + 5] = ms_val;
+        s_col[wid] = ms_col;
+    }
+    __syncthreads();
+    if (lane == 0) {
+        fz_sum = s_sum[0] + s_sum[6];
+        ff_sum = s_sum[1] + s_sum[7];
+        mx_sum = s_sum[2] + s_sum[8];
+        my_sum = s_sum[3] + s_sum[9];
+        af_sum = s_sum[4] + s_sum[10];
+        ms_val = s_sum[5];
+        ms_col = s_col[0];
+        float mv1 = s_sum[11];
+        int mc1 = s_col[1];
+        if (mc1 >= 0 && (mv1 > ms_val || (mv1 == ms_val && (ms_col < 0 || mc1 < ms_col)))) {
+            ms_val = mv1;
+            ms_col = mc1;
+        }
+        out.data[out_off + 0] = fz_sum * 1.0e-3f;
+        out.data[out_off + 1] = (fz_sum - ff_sum) * 1.0e-3f;
+        out.data[out_off + 2] = ff_sum * 1.0e-3f;
+        out.data[out_off + 3] = mx_sum * 1.0e-2f;
+        out.data[out_off + 4] = my_sum * 1.0e-2f;
+        out.data[out_off + 5] = af_sum / tot_area.data[sf];
+        out.data[out_off + 6] = fminf(ms_val, 1.5f);
+        ms_col_out.data[base] = ms_col;
+    }
+#endif
+""")
+def _shoe_prior_fwd_native(
+    base: int, lane: int,
+    Pf: wp.array[float], Rf: wp.array[float], Vf: wp.array[float], Wf: wp.array[float],
+    H_t: wp.array[float], q_mtp: wp.array[float], shoe_id: wp.array[int],
+    anc: wp.array[float], rest: wp.array[float], area: wp.array[float], fore: wp.array[float],
+    gap0: wp.array[float], arm_mtp: wp.array[float], p_axis: wp.array[float], tilted: wp.array[float],
+    com: wp.array[float], ground_h: wp.array[float], params: wp.array[float], tot_area: wp.array[float],
+    bounds: wp.array[float], dt_half: float, solid_pa: float, cutoff: float, B: int, C_cols: int,
+    out: wp.array[float], ms_col_out: wp.array[int],
+): ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    int bi = bf >> 1;
+    int f = bf & 1;
+    int ms0 = ms_col_in.data[bf];
+    int ms1 = ms_col_in.data[B * 2 + bf];
+    if (ms0 < 0 && ms1 < 0) {
+        if (lane == 0) {
+            int p3 = bf * 3;
+            g_Pf.data[p3 + 0] = 0.0f; g_Pf.data[p3 + 1] = 0.0f; g_Pf.data[p3 + 2] = 0.0f;
+            g_Vf.data[p3 + 0] = 0.0f; g_Vf.data[p3 + 1] = 0.0f; g_Vf.data[p3 + 2] = 0.0f;
+            g_Wf.data[p3 + 0] = 0.0f; g_Wf.data[p3 + 1] = 0.0f; g_Wf.data[p3 + 2] = 0.0f;
+            int r9 = bf * 9;
+            for (int k = 0; k < 9; ++k) g_Rf.data[r9 + k] = 0.0f;
+            g_qmtp.data[bf] = 0.0f;
+        }
+        return;
+    }
+
+    int s = shoe_id.data[bi];
+    int sf = s * 2 + f;
+    int pf_off = bf * 3;
+    float pf_z = Pf.data[pf_off + 2];
+    int rf_off = bf * 9;
+    float r00 = Rf.data[rf_off + 0], r01 = Rf.data[rf_off + 1], r02 = Rf.data[rf_off + 2];
+    float r10 = Rf.data[rf_off + 3], r11 = Rf.data[rf_off + 4], r12 = Rf.data[rf_off + 5];
+    float r20 = Rf.data[rf_off + 6], r21 = Rf.data[rf_off + 7], r22 = Rf.data[rf_off + 8];
+    float vf_z = Vf.data[pf_off + 2];
+    float wfx = Wf.data[pf_off + 0], wfy = Wf.data[pf_off + 1];
+    int ht_off = bi * 9;
+    float h00 = H_t.data[ht_off + 0], h01 = H_t.data[ht_off + 1], h02 = H_t.data[ht_off + 2];
+    float h10 = H_t.data[ht_off + 3], h11 = H_t.data[ht_off + 4], h12 = H_t.data[ht_off + 5];
+    int com_off = sf * 3;
+    float cx = com.data[com_off + 0], cy = com.data[com_off + 1], cz = com.data[com_off + 2];
+    float com_wx = r00 * cx + r01 * cy + r02 * cz;
+    float com_wy = r10 * cx + r11 * cy + r12 * cz;
+    float com_wz = r20 * cx + r21 * cy + r22 * cz;
+    float gh = ground_h.data[sf];
+
+    bool is_tilted = tilted.data[sf] != 0.0f;
+    float w_up = 1.0f;
+    float dw_dupz = 0.0f;
+    int pa_off = sf * 3;
+    float ax_x = p_axis.data[pa_off + 0], ax_y = p_axis.data[pa_off + 1], ax_z = p_axis.data[pa_off + 2];
+    if (is_tilted) {
+        float up_z = r20 * ax_x + r21 * ax_y + r22 * ax_z;
+        float t_up = fminf(fmaxf((up_z - 0.10f) / 0.35f, 0.0f), 1.0f);
+        w_up = t_up * t_up * (3.0f - 2.0f * t_up);
+        if (up_z > 0.10f && up_z < 0.45f) {
+            dw_dupz = 6.0f * t_up * (1.0f - t_up) / 0.35f;
+        }
+    }
+    float qm = q_mtp.data[bf];
+    float sin_qm = sinf(qm);
+    float cos_qm = cosf(qm);
+
+    int p_off = sf * 9;
+    float g_eq = params.data[p_off + 0];
+    float alpha = params.data[p_off + 1];
+    float g_eq2 = params.data[p_off + 2];
+    float alpha2 = params.data[p_off + 3];
+    float beta = params.data[p_off + 4];
+    float om2nu = params.data[p_off + 5];
+    float s_floor = params.data[p_off + 6];
+    float onset_s = params.data[p_off + 7];
+    float onset_p = params.data[p_off + 8];
+    bool floor_cap = (onset_s > 0.0f) && (onset_s < s_floor);
+    bool has_g2 = g_eq2 != 0.0f;
+    float ab1 = alpha * beta * om2nu;
+    float ab2 = alpha2 * beta * om2nu;
+    bool small_a1 = fabsf(alpha) < 1.0e-3f;
+    bool small_a2 = fabsf(alpha2) < 1.0e-3f;
+    float fac_small = -beta * om2nu - 1.0f;
+    float inv_tot_area = 1.0f / tot_area.data[sf];
+
+    // 27 thread-local accumulators: pfz, vfz, wfx, wfy, qm, wup, comw[3], rf[9], ht[9].
+    float acc[27];
+    #pragma unroll
+    for (int k = 0; k < 27; ++k) acc[k] = 0.0f;
+
+    int col_base = sf * C_cols;
+    for (int inst = 0; inst < 2; ++inst) {
+        int ms_col = (inst == 0) ? ms0 : ms1;
+        if (ms_col < 0) continue;
+        float t_off = (float)inst * dt_half;
+        int go_off = (inst * B * 2 + bf) * 7;
+        float g_fz = (grad_out.data[go_off + 0] + grad_out.data[go_off + 1]) * 1.0e-3f;
+        float g_ff = (grad_out.data[go_off + 2] - grad_out.data[go_off + 1]) * 1.0e-3f;
+        float g_mx = grad_out.data[go_off + 3] * 1.0e-2f;
+        float g_my = grad_out.data[go_off + 4] * 1.0e-2f;
+        float g_af = grad_out.data[go_off + 5] * inv_tot_area;
+        float g_ms = grad_out.data[go_off + 6];
+
+        for (int c = lane; c < C_cols; c += 64) {
+            int ci = col_base + c;
+            float ar = area.data[ci];
+            if (ar <= 0.0f) continue;
+            float arm_m = arm_mtp.data[ci];
+            float gap_c = gap0.data[ci] + arm_m * sin_qm;
+            if (arm_m != 0.0f && gap_c > cutoff) continue;
+            int ai = ci * 3;
+            float acx = anc.data[ai + 0], acy = anc.data[ai + 1], acz = anc.data[ai + 2];
+            float ox = r00 * acx + r01 * acy + r02 * acz;
+            float oy = r10 * acx + r11 * acy + r12 * acz;
+            float oz = r20 * acx + r21 * acy + r22 * acz;
+            float zc = pf_z + oz;
+            if (inst != 0) {
+                zc += t_off * (vf_z + wfx * oy - wfy * ox);
+            }
+            float pen = gh - zc - gap_c;
+            if (pen > 0.0f) {
+                float rc = rest.data[ci];
+                float strain = pen / rc;
+                float stretch = fmaxf(1.0f - strain, s_floor);
+                float log_s = logf(stretch);
+                float p, dp_sum;
+                if (small_a1) {
+                    float fac_l = fac_small * log_s;
+                    p = (2.0f * g_eq / stretch) * fac_l;
+                    dp_sum = (2.0f * g_eq / (stretch * stretch)) * fac_small * (1.0f - log_s);
+                } else {
+                    float s_ab = expf(-ab1 * log_s);
+                    float s_a = expf(alpha * log_s);
+                    float inv_as = 2.0f * g_eq / (alpha * stretch);
+                    p = inv_as * (s_ab - s_a);
+                    dp_sum = (inv_as / stretch) * (-(ab1 + 1.0f) * s_ab - (alpha - 1.0f) * s_a);
+                }
+                if (has_g2) {
+                    if (small_a2) {
+                        p += (2.0f * g_eq2 / stretch) * (fac_small * log_s);
+                        dp_sum += (2.0f * g_eq2 / (stretch * stretch)) * fac_small * (1.0f - log_s);
+                    } else {
+                        float s_ab2 = expf(-ab2 * log_s);
+                        float s_a2 = expf(alpha2 * log_s);
+                        float inv_as2 = 2.0f * g_eq2 / (alpha2 * stretch);
+                        p += inv_as2 * (s_ab2 - s_a2);
+                        dp_sum += (inv_as2 / stretch) * (-(ab2 + 1.0f) * s_ab2 - (alpha2 - 1.0f) * s_a2);
+                    }
+                }
+                float dp_dstrain = (1.0f - strain > s_floor) ? -dp_sum : 0.0f;
+                if (floor_cap) {
+                    if (strain > (1.0f - s_floor)) {
+                        p += solid_pa * (strain - (1.0f - s_floor));
+                        dp_dstrain += solid_pa;
+                    }
+                } else if ((1.0f - strain) < onset_s) {
+                    p = onset_p + solid_pa * (strain - (1.0f - onset_s));
+                    dp_dstrain = solid_pa;
+                }
+
+                float fn_base = p * ar;
+                float fn = fn_base * w_up;
+                float dx = ox - com_wx, dy = oy - com_wy, dz = oz - com_wz;
+                float arm_x = h00 * dx + h01 * dy + h02 * dz;
+                float arm_y = h10 * dx + h11 * dy + h12 * dz;
+                float g_fn = g_fz + g_ff * fore.data[ci] + g_mx * arm_y - g_my * arm_x;
+                float g_pen = g_fn * w_up * (ar * dp_dstrain / rc);
+                if (c == ms_col && strain < 1.5f) {
+                    g_pen += g_ms / rc;
+                }
+                float gz = -g_pen;
+
+                acc[0] += gz;
+                if (inst != 0) {
+                    acc[1] += t_off * gz;
+                    acc[2] += t_off * oy * gz;
+                    acc[3] -= t_off * ox * gz;
+                }
+                if (arm_m != 0.0f) {
+                    acc[4] -= g_pen * (arm_m * cos_qm);
+                }
+                if (is_tilted) {
+                    acc[5] += g_fn * fn_base + g_af * ar;
+                }
+
+                float gax = -g_my * fn;
+                float gay = g_mx * fn;
+                float gdx = h00 * gax + h10 * gay;
+                float gdy = h01 * gax + h11 * gay;
+                float gdz = h02 * gax + h12 * gay;
+                acc[6] -= gdx; acc[7] -= gdy; acc[8] -= gdz;
+
+                float gox = gdx - t_off * wfy * gz;
+                float goy = gdy + t_off * wfx * gz;
+                float goz = gdz + gz;
+                acc[9]  += gox * acx; acc[10] += gox * acy; acc[11] += gox * acz;
+                acc[12] += goy * acx; acc[13] += goy * acy; acc[14] += goy * acz;
+                acc[15] += goz * acx; acc[16] += goz * acy; acc[17] += goz * acz;
+
+                acc[18] += gax * dx; acc[19] += gax * dy; acc[20] += gax * dz;
+                acc[21] += gay * dx; acc[22] += gay * dy; acc[23] += gay * dz;
+            }
+        }
+    }
+
+    // 2-warp block reduction over 24 active accumulators (acc[24..26] are always 0 since g_arm.z == 0).
+    unsigned int mask = 0xffffffffu;
+    __shared__ float s_red[48];
+    int wid = lane >> 5;
+    int wlane = lane & 31;
+    #pragma unroll
+    for (int k = 0; k < 24; ++k) {
+        float v = acc[k];
+        v += __shfl_down_sync(mask, v, 16);
+        v += __shfl_down_sync(mask, v, 8);
+        v += __shfl_down_sync(mask, v, 4);
+        v += __shfl_down_sync(mask, v, 2);
+        v += __shfl_down_sync(mask, v, 1);
+        if (wlane == 0) s_red[wid * 24 + k] = v;
+    }
+    __syncthreads();
+    if (lane == 0) {
+        float r[24];
+        #pragma unroll
+        for (int k = 0; k < 24; ++k) r[k] = s_red[k] + s_red[24 + k];
+        // Add outer(acc_comw, com_f) and tilt gradient into acc_rf.
+        r[9]  += r[6] * cx; r[10] += r[6] * cy; r[11] += r[6] * cz;
+        r[12] += r[7] * cx; r[13] += r[7] * cy; r[14] += r[7] * cz;
+        r[15] += r[8] * cx; r[16] += r[8] * cy; r[17] += r[8] * cz;
+        if (is_tilted) {
+            float g_upz = r[5] * dw_dupz;
+            r[15] += g_upz * ax_x;
+            r[16] += g_upz * ax_y;
+            r[17] += g_upz * ax_z;
+        }
+        g_Pf.data[pf_off + 0] = 0.0f; g_Pf.data[pf_off + 1] = 0.0f; g_Pf.data[pf_off + 2] = r[0];
+        g_Vf.data[pf_off + 0] = 0.0f; g_Vf.data[pf_off + 1] = 0.0f; g_Vf.data[pf_off + 2] = r[1];
+        g_Wf.data[pf_off + 0] = r[2]; g_Wf.data[pf_off + 1] = r[3]; g_Wf.data[pf_off + 2] = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) g_Rf.data[rf_off + k] = r[9 + k];
+        g_qmtp.data[bf] = r[4];
+        // Only rows 0 and 1 of H_t receive gradients (row 2 of g_arm is 0).
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            if (r[18 + k] != 0.0f) atomicAdd(&g_H_t.data[ht_off + k], r[18 + k]);
+        }
+    }
+#endif
+""")
+def _shoe_prior_bwd_native(
+    bf: int, lane: int,
+    Pf: wp.array[float], Rf: wp.array[float], Vf: wp.array[float], Wf: wp.array[float],
+    H_t: wp.array[float], q_mtp: wp.array[float], shoe_id: wp.array[int],
+    anc: wp.array[float], rest: wp.array[float], area: wp.array[float], fore: wp.array[float],
+    gap0: wp.array[float], arm_mtp: wp.array[float], p_axis: wp.array[float], tilted: wp.array[float],
+    com: wp.array[float], ground_h: wp.array[float], params: wp.array[float], tot_area: wp.array[float],
+    dt_half: float, solid_pa: float, cutoff: float, B: int, C_cols: int,
+    ms_col_in: wp.array[int], grad_out: wp.array[float],
+    g_Pf: wp.array[float], g_Rf: wp.array[float], g_Vf: wp.array[float], g_Wf: wp.array[float],
+    g_H_t: wp.array[float], g_qmtp: wp.array[float],
+): ...
+
+
+def _shoe_prior_fwd_tiled_fn(
+    Pf: wp.array[float], Rf: wp.array[float], Vf: wp.array[float], Wf: wp.array[float],
+    H_t: wp.array[float], q_mtp: wp.array[float], shoe_id: wp.array[int],
+    anc: wp.array[float], rest: wp.array[float], area: wp.array[float], fore: wp.array[float],
+    gap0: wp.array[float], arm_mtp: wp.array[float], p_axis: wp.array[float], tilted: wp.array[float],
+    com: wp.array[float], ground_h: wp.array[float], params: wp.array[float], tot_area: wp.array[float],
+    bounds: wp.array[float], dt_half: float, solid_pa: float, cutoff: float, B: int, C_cols: int,
+    out: wp.array[float], ms_col_out: wp.array[int],
 ):
-    tid = wp.tid()
-    base = tid // _PRIOR_GROUPS
-    g = tid - base * _PRIOR_GROUPS
-    inst = base // (B * 2)
-    rem = base - inst * (B * 2)
-    bi = rem // 2
-    f = rem - bi * 2
-    s = shoe_id[bi]
-    t_off = float(inst) * dt_half
-
-    pf_z = Pf[bi, f][2]
-    rf = Rf[bi, f]
-    vf_z = Vf[bi, f][2]
-    wf = Wf[bi, f]
-    ht = H_t[bi]
-    com_w = rf * com[s, f]
-    gh = ground_h[s, f]
-
-    w_up = float(1.0)
-    if tilted[s, f] != 0.0:
-        up_z = (rf * p_axis[s, f])[2]
-        if up_z <= _PRIOR_MIN_UP_Z:
-            for k in range(6):
-                part[base, g, k] = 0.0
-            part_col[base, g] = -1
-            return
-        t_up = wp.clamp((up_z - _PRIOR_MIN_UP_Z) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z), 0.0, 1.0)
-        w_up = t_up * t_up * (3.0 - 2.0 * t_up)
-    sin_qm = wp.sin(q_mtp[bi, f])
-
-    g_eq = params[s, f, 0]
-    alpha = params[s, f, 1]
-    g_eq2 = params[s, f, 2]
-    alpha2 = params[s, f, 3]
-    beta = params[s, f, 4]
-    om2nu = params[s, f, 5]
-    s_floor = params[s, f, 6]
-    onset_s = params[s, f, 7]
-    onset_p = params[s, f, 8]
-    floor_cap = (onset_s > 0.0) and (onset_s < s_floor)
-    has_g2 = g_eq2 != 0.0
-
-    fz_sum = float(0.0)
-    ff_sum = float(0.0)
-    mx_sum = float(0.0)
-    my_sum = float(0.0)
-    af_sum = float(0.0)
-    ms_val = float(0.0)
-    ms_col = int(-1)
-
-    c = g
-    while c < C_cols:
-        c_cur = c
-        c = c + _PRIOR_GROUPS
-        ar = area[s, f, c_cur]
-        if ar <= 0.0:
-            continue
-        arm_m = arm_mtp[s, f, c_cur]
-        gap_c = gap0[s, f, c_cur] + arm_m * sin_qm
-        if arm_m != 0.0 and gap_c > cutoff:
-            continue
-        off_w = rf * anc[s, f, c_cur]
-        zc = pf_z + off_w[2]
-        if inst != 0:
-            vz = vf_z + wf[0] * off_w[1] - wf[1] * off_w[0]
-            zc = zc + t_off * vz
-        pen = gh - zc - gap_c
-        if pen > 0.0:
-            strain = pen / rest[s, f, c_cur]
-            if strain > ms_val:
-                ms_val = strain
-                ms_col = c_cur
-            af_sum = af_sum + ar * w_up
-            stretch = wp.max(1.0 - strain, s_floor)
-            p, _ = _ogden_p_and_dp(stretch, g_eq, alpha, beta, om2nu)
-            if has_g2:
-                p2, _ = _ogden_p_and_dp(stretch, g_eq2, alpha2, beta, om2nu)
-                p = p + p2
-            if floor_cap:
-                if strain > (1.0 - s_floor):
-                    p = p + solid_pa * (strain - (1.0 - s_floor))
-            elif (1.0 - strain) < onset_s:
-                p = onset_p + solid_pa * (strain - (1.0 - onset_s))
-            fn = p * ar * w_up
-            fz_sum = fz_sum + fn
-            ff_sum = ff_sum + fn * fore[s, f, c_cur]
-            arm = ht * (off_w - com_w)
-            mx_sum = mx_sum + fn * arm[1]
-            my_sum = my_sum - fn * arm[0]
-
-    part[base, g, 0] = fz_sum
-    part[base, g, 1] = ff_sum
-    part[base, g, 2] = mx_sum
-    part[base, g, 3] = my_sum
-    part[base, g, 4] = af_sum
-    part[base, g, 5] = ms_val
-    part_col[base, g] = ms_col
+    base, lane = wp.tid()
+    _shoe_prior_fwd_native(
+        base, lane, Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id,
+        anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
+        com, ground_h, params, tot_area, bounds, dt_half, solid_pa, cutoff, B, C_cols,
+        out, ms_col_out,
+    )
 
 
-@wp.kernel
-def _shoe_prior_fwd_reduce(
-    shoe_id: wp.array[int],
-    tot_area: wp.array2d[float],
-    part: wp.array3d[float],
-    part_col: wp.array2d[int],
-    B: int,
-    out: wp.array4d[float],
-    ms_col_out: wp.array3d[int],
+def _shoe_prior_bwd_tiled_fn(
+    Pf: wp.array[float], Rf: wp.array[float], Vf: wp.array[float], Wf: wp.array[float],
+    H_t: wp.array[float], q_mtp: wp.array[float], shoe_id: wp.array[int],
+    anc: wp.array[float], rest: wp.array[float], area: wp.array[float], fore: wp.array[float],
+    gap0: wp.array[float], arm_mtp: wp.array[float], p_axis: wp.array[float], tilted: wp.array[float],
+    com: wp.array[float], ground_h: wp.array[float], params: wp.array[float], tot_area: wp.array[float],
+    dt_half: float, solid_pa: float, cutoff: float, B: int, C_cols: int,
+    ms_col_in: wp.array[int], grad_out: wp.array[float],
+    g_Pf: wp.array[float], g_Rf: wp.array[float], g_Vf: wp.array[float], g_Wf: wp.array[float],
+    g_H_t: wp.array[float], g_qmtp: wp.array[float],
 ):
-    base = wp.tid()
-    inst = base // (B * 2)
-    rem = base - inst * (B * 2)
-    bi = rem // 2
-    f = rem - bi * 2
-    s = shoe_id[bi]
-
-    fz_sum = float(0.0)
-    ff_sum = float(0.0)
-    mx_sum = float(0.0)
-    my_sum = float(0.0)
-    af_sum = float(0.0)
-    ms_val = float(0.0)
-    ms_col = int(-1)
-
-    for g in range(_PRIOR_GROUPS):
-        fz_sum = fz_sum + part[base, g, 0]
-        ff_sum = ff_sum + part[base, g, 1]
-        mx_sum = mx_sum + part[base, g, 2]
-        my_sum = my_sum + part[base, g, 3]
-        af_sum = af_sum + part[base, g, 4]
-        mc = part_col[base, g]
-        if mc >= 0:
-            mv = part[base, g, 5]
-            if mv > ms_val or (mv == ms_val and (ms_col < 0 or mc < ms_col)):
-                ms_val = mv
-                ms_col = mc
-
-    out[inst, bi, f, 0] = fz_sum * 1.0e-3
-    out[inst, bi, f, 1] = (fz_sum - ff_sum) * 1.0e-3
-    out[inst, bi, f, 2] = ff_sum * 1.0e-3
-    out[inst, bi, f, 3] = mx_sum * 1.0e-2
-    out[inst, bi, f, 4] = my_sum * 1.0e-2
-    out[inst, bi, f, 5] = af_sum / tot_area[s, f]
-    out[inst, bi, f, 6] = wp.min(ms_val, 1.5)
-    ms_col_out[inst, bi, f] = ms_col
+    bf, lane = wp.tid()
+    _shoe_prior_bwd_native(
+        bf, lane, Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id,
+        anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
+        com, ground_h, params, tot_area, dt_half, solid_pa, cutoff, B, C_cols,
+        ms_col_in, grad_out, g_Pf, g_Rf, g_Vf, g_Wf, g_H_t, g_qmtp,
+    )
 
 
-@wp.kernel
-def _shoe_prior_bwd(
-    Pf: wp.array2d[wp.vec3],
-    Rf: wp.array2d[wp.mat33],
-    Vf: wp.array2d[wp.vec3],
-    Wf: wp.array2d[wp.vec3],
-    H_t: wp.array[wp.mat33],
-    q_mtp: wp.array2d[float],
-    shoe_id: wp.array[int],
-    anc: wp.array3d[wp.vec3],
-    rest: wp.array3d[float],
-    area: wp.array3d[float],
-    fore: wp.array3d[float],
-    gap0: wp.array3d[float],
-    arm_mtp: wp.array3d[float],
-    p_axis: wp.array2d[wp.vec3],
-    tilted: wp.array2d[float],
-    com: wp.array2d[wp.vec3],
-    ground_h: wp.array2d[float],
-    params: wp.array3d[float],
-    tot_area: wp.array2d[float],
-    dt_half: float,
-    solid_pa: float,
-    cutoff: float,
-    B: int,
-    C_cols: int,
-    ms_col_in: wp.array3d[int],
-    grad_out: wp.array4d[float],
-    g_Pf: wp.array2d[wp.vec3],
-    g_Rf: wp.array2d[wp.mat33],
-    g_Vf: wp.array2d[wp.vec3],
-    g_Wf: wp.array2d[wp.vec3],
-    g_H_t: wp.array[wp.mat33],
-    g_qmtp: wp.array2d[float],
-):
-    tid = wp.tid()
-    base = tid // _PRIOR_GROUPS
-    g = tid - base * _PRIOR_GROUPS
-    inst = base // (B * 2)
-    rem = base - inst * (B * 2)
-    bi = rem // 2
-    f = rem - bi * 2
-    s = shoe_id[bi]
-    t_off = float(inst) * dt_half
-
-    pf_z = Pf[bi, f][2]
-    rf = Rf[bi, f]
-    vf_z = Vf[bi, f][2]
-    wf = Wf[bi, f]
-    ht = H_t[bi]
-    com_f = com[s, f]
-    com_w = rf * com_f
-    gh = ground_h[s, f]
-
-    is_tilted = tilted[s, f] != 0.0
-    w_up = float(1.0)
-    dw_dupz = float(0.0)
-    axis_f = p_axis[s, f]
-    if is_tilted:
-        up_z = (rf * axis_f)[2]
-        if up_z <= _PRIOR_MIN_UP_Z:
-            return
-        t_up = wp.clamp((up_z - _PRIOR_MIN_UP_Z) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z), 0.0, 1.0)
-        w_up = t_up * t_up * (3.0 - 2.0 * t_up)
-        if up_z > _PRIOR_MIN_UP_Z and up_z < _PRIOR_FULL_UP_Z:
-            dw_dupz = 6.0 * t_up * (1.0 - t_up) / (_PRIOR_FULL_UP_Z - _PRIOR_MIN_UP_Z)
-    qm = q_mtp[bi, f]
-    sin_qm = wp.sin(qm)
-    cos_qm = wp.cos(qm)
-
-    g_eq = params[s, f, 0]
-    alpha = params[s, f, 1]
-    g_eq2 = params[s, f, 2]
-    alpha2 = params[s, f, 3]
-    beta = params[s, f, 4]
-    om2nu = params[s, f, 5]
-    s_floor = params[s, f, 6]
-    onset_s = params[s, f, 7]
-    onset_p = params[s, f, 8]
-    floor_cap = (onset_s > 0.0) and (onset_s < s_floor)
-    has_g2 = g_eq2 != 0.0
-
-    g_fz = (grad_out[inst, bi, f, 0] + grad_out[inst, bi, f, 1]) * 1.0e-3
-    g_ff = (grad_out[inst, bi, f, 2] - grad_out[inst, bi, f, 1]) * 1.0e-3
-    g_mx = grad_out[inst, bi, f, 3] * 1.0e-2
-    g_my = grad_out[inst, bi, f, 4] * 1.0e-2
-    g_af = grad_out[inst, bi, f, 5] / tot_area[s, f]
-    g_ms = grad_out[inst, bi, f, 6]
-    ms_col = ms_col_in[inst, bi, f]
-
-    acc_pfz = float(0.0)
-    acc_vfz = float(0.0)
-    acc_wfx = float(0.0)
-    acc_wfy = float(0.0)
-    acc_qm = float(0.0)
-    acc_wup = float(0.0)
-    acc_comw = wp.vec3(0.0, 0.0, 0.0)
-    acc_rf = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    acc_ht = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    ht_t = wp.transpose(ht)
-    hit = int(0)
-
-    c = g
-    while c < C_cols:
-        c_cur = c
-        c = c + _PRIOR_GROUPS
-        ar = area[s, f, c_cur]
-        if ar <= 0.0:
-            continue
-        arm_m = arm_mtp[s, f, c_cur]
-        gap_c = gap0[s, f, c_cur] + arm_m * sin_qm
-        if arm_m != 0.0 and gap_c > cutoff:
-            continue
-        anc_c = anc[s, f, c_cur]
-        off_w = rf * anc_c
-        zc = pf_z + off_w[2]
-        if inst != 0:
-            vz = vf_z + wf[0] * off_w[1] - wf[1] * off_w[0]
-            zc = zc + t_off * vz
-        pen = gh - zc - gap_c
-        if pen > 0.0:
-            hit = 1
-            rc = rest[s, f, c_cur]
-            strain = pen / rc
-            stretch = wp.max(1.0 - strain, s_floor)
-            p, dp1 = _ogden_p_and_dp(stretch, g_eq, alpha, beta, om2nu)
-            dp_sum = dp1
-            if has_g2:
-                p2, dp2 = _ogden_p_and_dp(stretch, g_eq2, alpha2, beta, om2nu)
-                p = p + p2
-                dp_sum = dp_sum + dp2
-            dp_dstrain = -dp_sum if (1.0 - strain > s_floor) else float(0.0)
-            if floor_cap:
-                if strain > (1.0 - s_floor):
-                    p = p + solid_pa * (strain - (1.0 - s_floor))
-                    dp_dstrain = dp_dstrain + solid_pa
-            elif (1.0 - strain) < onset_s:
-                p = onset_p + solid_pa * (strain - (1.0 - onset_s))
-                dp_dstrain = solid_pa
-
-            fn_base = p * ar
-            fn = fn_base * w_up
-            d_rel = off_w - com_w
-            arm = ht * d_rel
-            g_fn = g_fz + g_ff * fore[s, f, c_cur] + g_mx * arm[1] - g_my * arm[0]
-            g_pen = g_fn * w_up * (ar * dp_dstrain / rc)
-            if c_cur == ms_col and strain < 1.5:
-                g_pen = g_pen + g_ms / rc
-            gz = -g_pen
-
-            acc_pfz = acc_pfz + gz
-            if inst != 0:
-                acc_vfz = acc_vfz + t_off * gz
-                acc_wfx = acc_wfx + t_off * off_w[1] * gz
-                acc_wfy = acc_wfy - t_off * off_w[0] * gz
-            if arm_m != 0.0:
-                acc_qm = acc_qm - g_pen * (arm_m * cos_qm)
-            if is_tilted:
-                acc_wup = acc_wup + g_fn * fn_base + g_af * ar
-
-            g_arm = wp.vec3(-g_my * fn, g_mx * fn, 0.0)
-            g_drel = ht_t * g_arm
-            acc_comw = acc_comw - g_drel
-            g_offw = g_drel + wp.vec3(-t_off * wf[1] * gz, t_off * wf[0] * gz, gz)
-            acc_rf = acc_rf + wp.outer(g_offw, anc_c)
-            acc_ht = acc_ht + wp.outer(g_arm, d_rel)
-
-    if hit == 0:
-        return
-    acc_rf = acc_rf + wp.outer(acc_comw, com_f)
-    if is_tilted:
-        g_upz = acc_wup * dw_dupz
-        acc_rf = acc_rf + wp.outer(wp.vec3(0.0, 0.0, g_upz), axis_f)
-    wp.atomic_add(g_Pf, bi, f, wp.vec3(0.0, 0.0, acc_pfz))
-    if inst != 0:
-        wp.atomic_add(g_Vf, bi, f, wp.vec3(0.0, 0.0, acc_vfz))
-        wp.atomic_add(g_Wf, bi, f, wp.vec3(acc_wfx, acc_wfy, 0.0))
-    wp.atomic_add(g_Rf, bi, f, acc_rf)
-    wp.atomic_add(g_H_t, bi, acc_ht)
-    if acc_qm != 0.0:
-        wp.atomic_add(g_qmtp, bi, f, acc_qm)
+_shoe_prior_fwd_tiled = wp.kernel(
+    _shoe_prior_fwd_tiled_fn, module="unique", enable_backward=False, module_options={"fast_math": True}
+)
+_shoe_prior_bwd_tiled = wp.kernel(
+    _shoe_prior_bwd_tiled_fn, module="unique", enable_backward=False, module_options={"fast_math": True}
+)
 
 
 def _warp_stream(dev, torch_dev):
@@ -2254,39 +2429,27 @@ def _shoe_prior_fwd_op(
     anc: torch.Tensor, rest: torch.Tensor, area: torch.Tensor, fore: torch.Tensor,
     gap0: torch.Tensor, arm_mtp: torch.Tensor, p_axis: torch.Tensor, tilted: torch.Tensor,
     com: torch.Tensor, ground_h: torch.Tensor, params: torch.Tensor, tot_area: torch.Tensor,
-    dt_half: float, solid_pa: float, cutoff: float,
+    bounds: torch.Tensor, dt_half: float, solid_pa: float, cutoff: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     Pf_c, Rf_c, Vf_c, Wf_c, H_c, qm_c = (x.float().contiguous() for x in (Pf, Rf, Vf, Wf, H_t, q_mtp))
     sid_c = shoe_id.to(torch.int32).contiguous()
     B, C_cols = Pf_c.shape[0], anc.shape[2]
     n_base = 2 * B * 2
-    part = Pf_c.new_empty((n_base, _PRIOR_GROUPS_PY, 6))
-    part_col = Pf_c.new_empty((n_base, _PRIOR_GROUPS_PY), dtype=torch.int32)
     out = Pf_c.new_empty((2, B, 2, 7))
     ms_col = Pf_c.new_empty((2, B, 2), dtype=torch.int32)
     dev = wp.device_from_torch(Pf_c.device)
     st = _warp_stream(dev, Pf_c.device)
-    wf = lambda t, dt: wp.from_torch(t, dtype=dt, requires_grad=False)
-    wp.launch(
-        _shoe_prior_fwd_chunk,
-        dim=n_base * _PRIOR_GROUPS_PY,
+    wf1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.float32, requires_grad=False)
+    wi1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.int32, requires_grad=False)
+    wp.launch_tiled(
+        _shoe_prior_fwd_tiled,
+        dim=[n_base],
+        block_dim=64,
         inputs=[
-            wf(Pf_c, wp.vec3), wf(Rf_c, wp.mat33), wf(Vf_c, wp.vec3), wf(Wf_c, wp.vec3), wf(H_c, wp.mat33),
-            wf(qm_c, wp.float32), wf(sid_c, wp.int32),
-            wf(anc, wp.vec3), wf(rest, wp.float32), wf(area, wp.float32), wf(fore, wp.float32),
-            wf(gap0, wp.float32), wf(arm_mtp, wp.float32), wf(p_axis, wp.vec3), wf(tilted, wp.float32),
-            wf(com, wp.vec3), wf(ground_h, wp.float32), wf(params, wp.float32),
-            dt_half, solid_pa, cutoff, B, C_cols, wf(part, wp.float32), wf(part_col, wp.int32),
-        ],
-        stream=st,
-        device=dev,
-    )
-    wp.launch(
-        _shoe_prior_fwd_reduce,
-        dim=n_base,
-        inputs=[
-            wf(sid_c, wp.int32), wf(tot_area, wp.float32), wf(part, wp.float32), wf(part_col, wp.int32),
-            B, wf(out, wp.float32), wf(ms_col, wp.int32),
+            wf1(Pf_c), wf1(Rf_c), wf1(Vf_c), wf1(Wf_c), wf1(H_c), wf1(qm_c), wi1(sid_c),
+            wf1(anc), wf1(rest), wf1(area), wf1(fore), wf1(gap0), wf1(arm_mtp), wf1(p_axis), wf1(tilted),
+            wf1(com), wf1(ground_h), wf1(params), wf1(tot_area), wf1(bounds),
+            dt_half, solid_pa, cutoff, B, C_cols, wf1(out), wi1(ms_col),
         ],
         stream=st,
         device=dev,
@@ -2296,7 +2459,7 @@ def _shoe_prior_fwd_op(
 
 @_shoe_prior_fwd_op.register_fake
 def _(Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
-      com, ground_h, params, tot_area, dt_half, solid_pa, cutoff):
+      com, ground_h, params, tot_area, bounds, dt_half, solid_pa, cutoff):
     return (
         Pf.new_empty((2, Pf.shape[0], 2, 7), dtype=torch.float32),
         Pf.new_empty((2, Pf.shape[0], 2), dtype=torch.int32),
@@ -2317,22 +2480,22 @@ def _shoe_prior_bwd_op(
     ms_c = ms_col.to(torch.int32).contiguous()
     B, C_cols = Pf_c.shape[0], anc.shape[2]
     go = grad_out.float().contiguous()
-    g_Pf, g_Rf, g_Vf, g_Wf, g_Ht, g_qm = (torch.zeros_like(x) for x in (Pf_c, Rf_c, Vf_c, Wf_c, H_c, qm_c))
+    g_Pf, g_Rf, g_Vf, g_Wf, g_qm = (torch.empty_like(x) for x in (Pf_c, Rf_c, Vf_c, Wf_c, qm_c))
+    g_Ht = torch.zeros_like(H_c)
     dev = wp.device_from_torch(Pf_c.device)
     st = _warp_stream(dev, Pf_c.device)
-    wf = lambda t, dt: wp.from_torch(t, dtype=dt, requires_grad=False)
-    wp.launch(
-        _shoe_prior_bwd,
-        dim=2 * B * 2 * _PRIOR_GROUPS_PY,
+    wf1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.float32, requires_grad=False)
+    wi1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.int32, requires_grad=False)
+    wp.launch_tiled(
+        _shoe_prior_bwd_tiled,
+        dim=[B * 2],
+        block_dim=64,
         inputs=[
-            wf(Pf_c, wp.vec3), wf(Rf_c, wp.mat33), wf(Vf_c, wp.vec3), wf(Wf_c, wp.vec3), wf(H_c, wp.mat33),
-            wf(qm_c, wp.float32), wf(sid_c, wp.int32),
-            wf(anc, wp.vec3), wf(rest, wp.float32), wf(area, wp.float32), wf(fore, wp.float32),
-            wf(gap0, wp.float32), wf(arm_mtp, wp.float32), wf(p_axis, wp.vec3), wf(tilted, wp.float32),
-            wf(com, wp.vec3), wf(ground_h, wp.float32), wf(params, wp.float32), wf(tot_area, wp.float32),
-            dt_half, solid_pa, cutoff, B, C_cols, wf(ms_c, wp.int32), wf(go, wp.float32),
-            wf(g_Pf, wp.vec3), wf(g_Rf, wp.mat33), wf(g_Vf, wp.vec3), wf(g_Wf, wp.vec3), wf(g_Ht, wp.mat33),
-            wf(g_qm, wp.float32),
+            wf1(Pf_c), wf1(Rf_c), wf1(Vf_c), wf1(Wf_c), wf1(H_c), wf1(qm_c), wi1(sid_c),
+            wf1(anc), wf1(rest), wf1(area), wf1(fore), wf1(gap0), wf1(arm_mtp), wf1(p_axis), wf1(tilted),
+            wf1(com), wf1(ground_h), wf1(params), wf1(tot_area),
+            dt_half, solid_pa, cutoff, B, C_cols, wi1(ms_c), wf1(go),
+            wf1(g_Pf), wf1(g_Rf), wf1(g_Vf), wf1(g_Wf), wf1(g_Ht), wf1(g_qm),
         ],
         stream=st,
         device=dev,
@@ -2354,7 +2517,7 @@ def _(Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp,
 
 
 def _shoe_prior_setup_context(ctx, inputs, output):
-    Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted, com, ground_h, params, tot_area, dt_half, solid_pa, cutoff = inputs
+    Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted, com, ground_h, params, tot_area, _bounds, dt_half, solid_pa, cutoff = inputs
     _, ms_col = output
     ctx.save_for_backward(Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted, com, ground_h, params, tot_area, ms_col)
     ctx.meta = (float(dt_half), float(solid_pa), float(cutoff))
@@ -2367,7 +2530,7 @@ def _shoe_prior_autograd(ctx, grad_out, _grad_ms_col):
         Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
         com, ground_h, params, tot_area, dt_half, solid_pa, cutoff, ms_col, grad_out,
     )
-    return (g_Pf, g_Rf, g_Vf, g_Wf, g_Ht, g_qm) + (None,) * 16
+    return (g_Pf, g_Rf, g_Vf, g_Wf, g_Ht, g_qm) + (None,) * 17
 
 
 _shoe_prior_fwd_op.register_autograd(_shoe_prior_autograd, setup_context=_shoe_prior_setup_context)
@@ -2378,7 +2541,7 @@ _WP_READY = False
 
 def shoe_prior_warp(
     Pf, Rf, Vf, Wf, H_t, anc, rest, area, fore, com, ground_h, params, tot_area, dt_half: float, solid_pa: float,
-    q_mtp=None, gap0=None, arm_mtp=None, p_axis=None, tilted=None, cutoff: float = 0.015, shoe_id=None,
+    q_mtp=None, gap0=None, arm_mtp=None, p_axis=None, tilted=None, cutoff: float = 0.015, shoe_id=None, bounds=None,
 ) -> torch.Tensor:
     """Fused Warp kernel computing shape ``(2, B, 2, 7)`` analytical Hyperfoam footprint features on CUDA."""
     global _WP_READY
@@ -2401,10 +2564,12 @@ def shoe_prior_warp(
             t.unsqueeze(0)
             for t in (anc, rest, area, fore, com, ground_h, params, tot_area, gap0, arm_mtp, p_axis, tilted)
         )
+    if bounds is None:
+        bounds = compute_shoe_prior_bounds(anc, area, gap0, arm_mtp)
     if shoe_id is None:
         shoe_id = Pf.new_zeros((Pf.shape[0],), dtype=torch.int32)
     out, _ = _shoe_prior_fwd_op(
         Pf, Rf, Vf, Wf, H_t, q_mtp, shoe_id, anc, rest, area, fore, gap0, arm_mtp, p_axis, tilted,
-        com, ground_h, params, tot_area, dt_half, solid_pa, cutoff,
+        com, ground_h, params, tot_area, bounds, dt_half, solid_pa, cutoff,
     )
     return out

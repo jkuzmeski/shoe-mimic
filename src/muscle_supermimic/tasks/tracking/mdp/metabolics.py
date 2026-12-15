@@ -31,6 +31,682 @@ from functools import lru_cache
 import mujoco
 import numpy as np
 import torch
+import warp as wp
+
+wp.set_module_options({"fast_math": True})
+
+_WP_MET_READY = False
+_WP_EXPM1_4 = wp.constant(53.598150033144236)
+_WP_FVMAX = wp.constant(1.4)
+_WP_YFV = wp.constant(0.4)
+_WP_BDAMP = wp.constant(0.05)
+
+
+def _met_warp_stream(dev, torch_dev):
+    cur = torch.cuda.current_stream(torch_dev)
+    return dev.stream if dev.has_stream and dev.stream.cuda_stream == cur.cuda_stream else wp.stream_from_torch(cur)
+
+
+@wp.func
+def _wp_met_fl(ln: float) -> float:
+    if ln <= 0.5:
+        return 0.0
+    if ln <= 0.75:
+        x = (ln - 0.5) / 0.25
+        return wp.clamp(0.5 * x * x, 0.0, 1.0)
+    if ln <= 1.3:
+        if ln <= 1.0:
+            x = (1.0 - ln) / 0.25
+        else:
+            x = (ln - 1.0) / 0.3
+        return wp.clamp(1.0 - 0.5 * x * x, 0.0, 1.0)
+    if ln <= 1.9:
+        x = (1.9 - ln) / 0.6
+        return wp.clamp(0.5 * x * x, 0.0, 1.0)
+    return 0.0
+
+
+@wp.func
+def _wp_met_fp(ln: float) -> float:
+    if ln <= 1.0:
+        return 0.0
+    if ln <= 1.6:
+        return (wp.exp((4.0 / 0.6) * wp.clamp(ln - 1.0, 0.0, 0.6)) - 1.0) / _WP_EXPM1_4
+    return 1.0 + 6.791038 * (ln - 1.6)
+
+
+@wp.func
+def _wp_met_fv(vn: float) -> float:
+    if vn <= -1.0:
+        return 0.0
+    if vn <= 0.0:
+        t = vn + 1.0
+        return t * t
+    if vn <= _WP_YFV:
+        t = _WP_YFV - vn
+        return _WP_FVMAX - (t * t) / _WP_YFV
+    return _WP_FVMAX
+
+
+@wp.func
+def _wp_met_dfv(vn: float) -> float:
+    if vn <= -1.0:
+        return 0.0
+    if vn <= 0.0:
+        return 2.0 * (vn + 1.0)
+    if vn <= _WP_YFV:
+        return 2.0 * (_WP_YFV - vn) / _WP_YFV
+    return 0.0
+
+
+@wp.func
+def _wp_met_cos_a(lm: float, sin_a0: float) -> float:
+    sin_a = wp.min(sin_a0 / wp.max(lm, 0.4), 0.90)
+    return wp.sqrt(wp.max(1.0 - sin_a * sin_a, 0.01))
+
+
+@wp.func
+def _wp_tendon_newton_substep(
+    Lk: float,
+    ak: float,
+    lm_in: float,
+    lopt: float,
+    lts_raw: float,
+    lts: float,
+    sa0: float,
+    inv_eps0_ln: float,
+    beta: float,
+    half_dt_v: float,
+    full_dt_v: float,
+) -> tuple[float, float, float]:
+    # Unrolled 3-iteration implicit-midpoint Newton solve (exact match to TorchMetabolicCost.step_compliant_tendon).
+    vn = float(0.0)
+    for _ in range(3):
+        lm_m = wp.clamp(lm_in + half_dt_v * vn, 0.4, 1.6)
+        cos_a = _wp_met_cos_a(lm_m, sa0)
+        eps = (Lk - lm_m * lopt * cos_a - lts_raw) / lts
+        ft_n = float(0.0)
+        dft_dlm = float(0.0)
+        if eps > 0.0:
+            arg = wp.min(eps * inv_eps0_ln, 3.5)
+            ft_n = wp.min(beta * (wp.exp(arg) - 1.0), 2.5)
+            dft_dlm = -(beta + ft_n) * inv_eps0_ln * (lopt / (lts * cos_a))
+        fl_m = _wp_met_fl(lm_m)
+        fp_m = _wp_met_fp(lm_m)
+        fv_m = _wp_met_fv(vn)
+        dfv = _wp_met_dfv(vn)
+        g = (ak * fl_m * fv_m + fp_m + _WP_BDAMP * vn) * cos_a - ft_n
+        dg = wp.max((ak * fl_m * dfv + _WP_BDAMP) * cos_a - dft_dlm * half_dt_v, 0.05)
+        vn = wp.clamp(vn - g / dg, -1.0, 1.0)
+    lm_m = wp.clamp(lm_in + half_dt_v * vn, 0.4, 1.6)
+    cos_a = _wp_met_cos_a(lm_m, sa0)
+    eps = (Lk - lm_m * lopt * cos_a - lts_raw) / lts
+    ft_n = float(0.0)
+    if eps > 0.0:
+        arg = wp.min(eps * inv_eps0_ln, 3.5)
+        ft_n = wp.min(beta * (wp.exp(arg) - 1.0), 2.5)
+    lm_out = wp.clamp(lm_in + full_dt_v * vn, 0.4, 1.6)
+    return lm_out, vn, ft_n
+
+
+@wp.func
+def _wp_tendon_step2(
+    L0: float,
+    L1: float,
+    a0_raw: float,
+    a1_raw: float,
+    lm_raw: float,
+    lopt: float,
+    lts_raw: float,
+    lts: float,
+    sa0: float,
+    fmax: float,
+    vmax_ft: float,
+    vm_mps: float,
+    inv_eps0_ln: float,
+    beta: float,
+    dt: float,
+) -> tuple[float, float, float, float]:
+    dt_sub = 0.5 * dt
+    half_dt_v = 0.5 * dt_sub * vmax_ft
+    full_dt_v = dt_sub * vmax_ft
+    a0 = wp.clamp(a0_raw, 0.0, 1.0)
+    a1 = wp.clamp(a1_raw, 0.0, 1.0)
+    lm0 = wp.clamp(lm_raw, 0.4, 1.6)
+    # Substep 0 (frac = 0.25)
+    Lk0 = L0 + 0.25 * (L1 - L0)
+    ak0 = a0 + 0.25 * (a1 - a0)
+    lm1, vn0, ft0 = _wp_tendon_newton_substep(Lk0, ak0, lm0, lopt, lts_raw, lts, sa0, inv_eps0_ln, beta, half_dt_v, full_dt_v)
+    # Substep 1 (frac = 0.75)
+    Lk1 = L0 + 0.75 * (L1 - L0)
+    ak1 = a0 + 0.75 * (a1 - a0)
+    lm2, vn1, ft1 = _wp_tendon_newton_substep(Lk1, ak1, lm1, lopt, lts_raw, lts, sa0, inv_eps0_ln, beta, half_dt_v, full_dt_v)
+    vf_acc = 0.5 * (vn0 + vn1) * vm_mps
+    ft_acc = 0.5 * (ft0 + ft1) * fmax
+    cos_a = _wp_met_cos_a(lm2, sa0)
+    f_ce = wp.max(ft_acc / cos_a - fmax * _wp_met_fp(lm2), 0.0)
+    fl = _wp_met_fl(lm2)
+    return lm2, vf_acc, f_ce, fl
+
+
+@wp.kernel(enable_backward=False)
+def _tendon_rollout_fwd_kernel(
+    L_seq: wp.array[float],
+    a_seq: wp.array[float],
+    lm_0: wp.array2d[float],
+    H: int,
+    B: int,
+    M: int,
+    batch_first: int,
+    l_opt: wp.array[float],
+    l_t_slack: wp.array[float],
+    sin_alpha0: wp.array[float],
+    f_max: wp.array[float],
+    vmax_ft: wp.array[float],
+    v_max_mps: wp.array[float],
+    inv_eps0_ln: wp.array[float],
+    beta: float,
+    dt: float,
+    lm_out: wp.array[float],
+    vf_out: wp.array[float],
+    fce_out: wp.array[float],
+    fl_out: wp.array[float],
+):
+    tid = wp.tid()
+    b = tid // M
+    m = tid - b * M
+    lopt = wp.max(l_opt[m], 1.0e-6)
+    lts_raw = l_t_slack[m]
+    lts = wp.max(lts_raw, 1.0e-4)
+    sa0 = sin_alpha0[m]
+    fmax = f_max[m]
+    vft = vmax_ft[m]
+    vm = v_max_mps[m]
+    ie = inv_eps0_ln[m]
+    in_base = b * ((H + 1) * M) + m if batch_first != 0 else b * M + m
+    in_st = M if batch_first != 0 else B * M
+    out_base = b * (H * M) + m if batch_first != 0 else b * M + m
+    out_st = M if batch_first != 0 else B * M
+    lm = lm_0[b, m]
+    L0 = L_seq[in_base]
+    a0 = a_seq[in_base]
+    for t in range(H):
+        in_next = in_base + (t + 1) * in_st
+        L1 = L_seq[in_next]
+        a1 = a_seq[in_next]
+        lm, vf, fce, fl = _wp_tendon_step2(
+            L0, L1, a0, a1, lm,
+            lopt, lts_raw, lts, sa0, fmax, vft, vm, ie, beta, dt,
+        )
+        o_idx = out_base + t * out_st
+        lm_out[o_idx] = lm
+        vf_out[o_idx] = vf
+        fce_out[o_idx] = fce
+        fl_out[o_idx] = fl
+        L0 = L1
+        a0 = a1
+
+
+@wp.func
+def _wp_met_fl_and_dfl(ln: float) -> tuple[float, float]:
+    if ln <= 0.5:
+        return 0.0, 0.0
+    if ln <= 0.75:
+        x = (ln - 0.5) / 0.25
+        v = 0.5 * x * x
+        return wp.clamp(v, 0.0, 1.0), (x / 0.25 if (v > 0.0 and v < 1.0) else 0.0)
+    if ln <= 1.0:
+        x = (1.0 - ln) / 0.25
+        v = 1.0 - 0.5 * x * x
+        return wp.clamp(v, 0.0, 1.0), (x / 0.25 if (v > 0.0 and v < 1.0) else 0.0)
+    if ln <= 1.3:
+        x = (ln - 1.0) / 0.3
+        v = 1.0 - 0.5 * x * x
+        return wp.clamp(v, 0.0, 1.0), (-x / 0.3 if (v > 0.0 and v < 1.0) else 0.0)
+    if ln <= 1.9:
+        x = (1.9 - ln) / 0.6
+        v = 0.5 * x * x
+        return wp.clamp(v, 0.0, 1.0), (-x / 0.6 if (v > 0.0 and v < 1.0) else 0.0)
+    return 0.0, 0.0
+
+
+@wp.func
+def _wp_met_fp_and_dfp(ln: float) -> tuple[float, float]:
+    if ln <= 1.0:
+        return 0.0, 0.0
+    if ln <= 1.6:
+        e = wp.exp((4.0 / 0.6) * (ln - 1.0))
+        return (e - 1.0) / _WP_EXPM1_4, ((4.0 / 0.6) * e) / _WP_EXPM1_4
+    return 1.0 + 6.791038 * (ln - 1.6), 6.791038
+
+
+@wp.func
+def _wp_met_fv_d1_d2(vn: float) -> tuple[float, float, float]:
+    if vn <= -1.0:
+        return 0.0, 0.0, 0.0
+    if vn <= 0.0:
+        t = vn + 1.0
+        return t * t, 2.0 * t, 2.0
+    if vn <= _WP_YFV:
+        t = _WP_YFV - vn
+        return _WP_FVMAX - (t * t) / _WP_YFV, (2.0 * t) / _WP_YFV, -2.0 / _WP_YFV
+    return _WP_FVMAX, 0.0, 0.0
+
+
+@wp.func
+def _wp_met_cos_and_dcos(lm: float, sin_a0: float) -> tuple[float, float]:
+    lm_c = wp.max(lm, 0.4)
+    raw_s = sin_a0 / lm_c
+    sin_a = wp.min(raw_s, 0.90)
+    one_m = 1.0 - sin_a * sin_a
+    cos_a = wp.sqrt(wp.max(one_m, 0.01))
+    dcos = float(0.0)
+    if lm > 0.4 and raw_s < 0.90 and one_m > 0.01:
+        dcos = (sin_a * sin_a) / (lm_c * cos_a)
+    return cos_a, dcos
+
+
+@wp.func
+def _wp_newton_iter_fwd(
+    Lk: float, ak: float, lm_in: float, vn: float,
+    lopt: float, lts_raw: float, lts: float, sa0: float, inv_eps0_ln: float, beta: float, half_dt_v: float,
+) -> float:
+    lm_m = wp.clamp(lm_in + half_dt_v * vn, 0.4, 1.6)
+    cos_a = _wp_met_cos_a(lm_m, sa0)
+    eps = (Lk - lm_m * lopt * cos_a - lts_raw) / lts
+    ft_n = float(0.0)
+    dft_dlm = float(0.0)
+    if eps > 0.0:
+        arg = wp.min(eps * inv_eps0_ln, 3.5)
+        ft_n = wp.min(beta * (wp.exp(arg) - 1.0), 2.5)
+        dft_dlm = -(beta + ft_n) * inv_eps0_ln * (lopt / (lts * cos_a))
+    fl_m = _wp_met_fl(lm_m)
+    fp_m = _wp_met_fp(lm_m)
+    fv_m = _wp_met_fv(vn)
+    dfv = _wp_met_dfv(vn)
+    g = (ak * fl_m * fv_m + fp_m + _WP_BDAMP * vn) * cos_a - ft_n
+    dg = wp.max((ak * fl_m * dfv + _WP_BDAMP) * cos_a - dft_dlm * half_dt_v, 0.05)
+    return wp.clamp(vn - g / dg, -1.0, 1.0)
+
+
+@wp.func
+def _wp_newton_iter_bwd(
+    Lk: float, ak: float, lm_in: float, vn: float, g_vn_out: float,
+    lopt: float, lts_raw: float, lts: float, sa0: float, inv_eps0_ln: float, beta: float, half_dt_v: float,
+) -> tuple[float, float, float, float]:
+    # Exact reverse-mode of one Newton step: vn_out = clamp(vn - g / dg, -1, 1).
+    lm_u = lm_in + half_dt_v * vn
+    lm_m = wp.clamp(lm_u, 0.4, 1.6)
+    cos_a, dcos_dlm = _wp_met_cos_and_dcos(lm_m, sa0)
+    eps = (Lk - lm_m * lopt * cos_a - lts_raw) / lts
+    ft_n = float(0.0)
+    dft_dlm = float(0.0)
+    eft_active = int(0)
+    if eps > 0.0:
+        arg_raw = eps * inv_eps0_ln
+        arg = wp.min(arg_raw, 3.5)
+        ft_raw = beta * (wp.exp(arg) - 1.0)
+        ft_n = wp.min(ft_raw, 2.5)
+        dft_dlm = -(beta + ft_n) * inv_eps0_ln * (lopt / (lts * cos_a))
+        if arg_raw < 3.5 and ft_raw < 2.5:
+            eft_active = 1
+    fl_m, dfl_dlm = _wp_met_fl_and_dfl(lm_m)
+    fp_m, dfp_dlm = _wp_met_fp_and_dfp(lm_m)
+    fv_m, dfv, d2fv = _wp_met_fv_d1_d2(vn)
+    g = (ak * fl_m * fv_m + fp_m + _WP_BDAMP * vn) * cos_a - ft_n
+    dg_raw = (ak * fl_m * dfv + _WP_BDAMP) * cos_a - dft_dlm * half_dt_v
+    dg = wp.max(dg_raw, 0.05)
+    vn_u = vn - g / dg
+    if vn_u <= -1.0 or vn_u >= 1.0 or g_vn_out == 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+    g_vn = g_vn_out
+    g_g = -g_vn_out / dg
+    g_dg = (g_vn_out * g / (dg * dg)) if dg_raw > 0.05 else 0.0
+
+    # Backprop through dg = (ak * fl_m * dfv + b_damp) * cos_a - dft_dlm * half_dt_v
+    g_ak = g_g * fl_m * fv_m * cos_a + g_dg * fl_m * dfv * cos_a
+    g_fl = g_g * ak * fv_m * cos_a + g_dg * ak * dfv * cos_a
+    g_fp = g_g * cos_a
+    g_vn = g_vn + g_g * (ak * fl_m * dfv + _WP_BDAMP) * cos_a + g_dg * (ak * fl_m * d2fv * cos_a)
+    g_cos = g_g * (ak * fl_m * fv_m + fp_m + _WP_BDAMP * vn) + g_dg * (ak * fl_m * dfv + _WP_BDAMP)
+    g_ft = -g_g
+    g_dft_dlm = -g_dg * half_dt_v
+    if eps > 0.0:
+        # dft_dlm = -(beta + ft_n) * inv_eps0_ln * (lopt / (lts * cos_a))
+        c_k = inv_eps0_ln * (lopt / (lts * cos_a))
+        g_ft = g_ft - g_dft_dlm * c_k
+        g_cos = g_cos - g_dft_dlm * (dft_dlm / cos_a)
+    g_eps = float(0.0)
+    if eft_active != 0:
+        g_eps = g_ft * (beta + ft_n) * inv_eps0_ln
+    # eps = (Lk - lm_m * lopt * cos_a - lts_raw) / lts
+    g_Lk = g_eps / lts
+    g_lm_m = g_fl * dfl_dlm + g_fp * dfp_dlm + (g_cos - g_eps * (lm_m * lopt / lts)) * dcos_dlm - g_eps * (lopt * cos_a / lts)
+    if lm_u > 0.4 and lm_u < 1.6:
+        g_lm_in = g_lm_m
+        g_vn = g_vn + g_lm_m * half_dt_v
+    else:
+        g_lm_in = float(0.0)
+    return g_Lk, g_ak, g_lm_in, g_vn
+
+
+@wp.func
+def _wp_tendon_substep_fwd_trace(
+    Lk: float, ak: float, lm_in: float,
+    lopt: float, lts_raw: float, lts: float, sa0: float, inv_eps0_ln: float, beta: float,
+    half_dt_v: float, full_dt_v: float,
+) -> tuple[float, float, float, float, float]:
+    v1 = _wp_newton_iter_fwd(Lk, ak, lm_in, 0.0, lopt, lts_raw, lts, sa0, inv_eps0_ln, beta, half_dt_v)
+    v2 = _wp_newton_iter_fwd(Lk, ak, lm_in, v1, lopt, lts_raw, lts, sa0, inv_eps0_ln, beta, half_dt_v)
+    v3 = _wp_newton_iter_fwd(Lk, ak, lm_in, v2, lopt, lts_raw, lts, sa0, inv_eps0_ln, beta, half_dt_v)
+    lm_m = wp.clamp(lm_in + half_dt_v * v3, 0.4, 1.6)
+    cos_a = _wp_met_cos_a(lm_m, sa0)
+    eps = (Lk - lm_m * lopt * cos_a - lts_raw) / lts
+    ft_n = float(0.0)
+    if eps > 0.0:
+        arg = wp.min(eps * inv_eps0_ln, 3.5)
+        ft_n = wp.min(beta * (wp.exp(arg) - 1.0), 2.5)
+    lm_out = wp.clamp(lm_in + full_dt_v * v3, 0.4, 1.6)
+    return lm_out, v1, v2, v3, ft_n
+
+
+@wp.func
+def _wp_tendon_substep_bwd(
+    Lk: float, ak: float, lm_in: float, v1: float, v2: float, v3: float,
+    g_lm_out: float, g_vn_out: float, g_ft_out: float,
+    lopt: float, lts_raw: float, lts: float, sa0: float, inv_eps0_ln: float, beta: float,
+    half_dt_v: float, full_dt_v: float,
+) -> tuple[float, float, float]:
+    # Backprop lm_out = clamp(lm_in + full_dt_v * v3, 0.4, 1.6)
+    lm_u = lm_in + full_dt_v * v3
+    g_lm_in = g_lm_out if (lm_u > 0.4 and lm_u < 1.6) else 0.0
+    g_v = g_vn_out + (g_lm_out * full_dt_v if (lm_u > 0.4 and lm_u < 1.6) else 0.0)
+
+    # Backprop final ft_n evaluation at (Lk, lm_m = clamp(lm_in + half_dt_v * v3, 0.4, 1.6))
+    lm_mu = lm_in + half_dt_v * v3
+    lm_m = wp.clamp(lm_mu, 0.4, 1.6)
+    cos_a, dcos_dlm = _wp_met_cos_and_dcos(lm_m, sa0)
+    eps = (Lk - lm_m * lopt * cos_a - lts_raw) / lts
+    g_Lk = float(0.0)
+    if eps > 0.0:
+        arg_raw = eps * inv_eps0_ln
+        arg = wp.min(arg_raw, 3.5)
+        ft_raw = beta * (wp.exp(arg) - 1.0)
+        if arg_raw < 3.5 and ft_raw < 2.5:
+            g_eps = g_ft_out * (beta + ft_raw) * inv_eps0_ln
+            g_Lk = g_eps / lts
+            g_lm_m = -g_eps * (lopt / lts) * (cos_a + lm_m * dcos_dlm)
+            if lm_mu > 0.4 and lm_mu < 1.6:
+                g_lm_in = g_lm_in + g_lm_m
+                g_v = g_v + g_lm_m * half_dt_v
+
+    # Reverse through the 3 Newton iterations in a loop (avoids 3x code duplication / register spill).
+    g_ak = float(0.0)
+    for it in range(3):
+        vn_in = v2 if it == 0 else (v1 if it == 1 else 0.0)
+        dL, da, dlm, g_v = _wp_newton_iter_bwd(
+            Lk, ak, lm_in, vn_in, g_v, lopt, lts_raw, lts, sa0, inv_eps0_ln, beta, half_dt_v
+        )
+        g_Lk = g_Lk + dL
+        g_ak = g_ak + da
+        g_lm_in = g_lm_in + dlm
+    return g_Lk, g_ak, g_lm_in
+
+
+@wp.kernel(enable_backward=False)
+def _tendon_rollout_bwd_kernel(
+    L_seq: wp.array[float],
+    a_seq: wp.array[float],
+    lm_0: wp.array2d[float],
+    lm_out: wp.array[float],
+    g_lm_arr: wp.array[float],
+    g_vf_arr: wp.array[float],
+    g_fce_arr: wp.array[float],
+    g_fl_arr: wp.array[float],
+    H: int,
+    B: int,
+    M: int,
+    batch_first: int,
+    l_opt: wp.array[float],
+    l_t_slack: wp.array[float],
+    sin_alpha0: wp.array[float],
+    f_max: wp.array[float],
+    vmax_ft: wp.array[float],
+    v_max_mps: wp.array[float],
+    inv_eps0_ln: wp.array[float],
+    beta: float,
+    dt: float,
+    g_L: wp.array[float],
+    g_a: wp.array[float],
+    g_lm0_out: wp.array2d[float],
+):
+    tid = wp.tid()
+    b = tid // M
+    m = tid - b * M
+    lopt = wp.max(l_opt[m], 1.0e-6)
+    lts_raw = l_t_slack[m]
+    lts = wp.max(lts_raw, 1.0e-4)
+    sa0 = sin_alpha0[m]
+    fmax = f_max[m]
+    vft = vmax_ft[m]
+    vm = v_max_mps[m]
+    ie = inv_eps0_ln[m]
+    dt_sub = 0.5 * dt
+    half_dt_v = 0.5 * dt_sub * vft
+    full_dt_v = dt_sub * vft
+
+    in_base = b * ((H + 1) * M) + m if batch_first != 0 else b * M + m
+    in_st = M if batch_first != 0 else B * M
+    out_base = b * (H * M) + m if batch_first != 0 else b * M + m
+    out_st = M if batch_first != 0 else B * M
+
+    g_lm_carry = float(0.0)
+    g_L_carry = float(0.0)
+    g_a_carry = float(0.0)
+    L1 = L_seq[in_base + H * in_st]
+    a1_raw = a_seq[in_base + H * in_st]
+    for rev in range(H):
+        t = H - 1 - rev
+        in_t = in_base + t * in_st
+        out_t = out_base + t * out_st
+        L0 = L_seq[in_t]
+        a0_raw = a_seq[in_t]
+        lm_raw = lm_0[b, m] if t == 0 else lm_out[out_t - out_st]
+        a0 = wp.clamp(a0_raw, 0.0, 1.0)
+        a1 = wp.clamp(a1_raw, 0.0, 1.0)
+        lm0 = wp.clamp(lm_raw, 0.4, 1.6)
+
+        # Replay substep 0 and substep 1 once, saving Newton iterates (v1, v2, v3) in registers.
+        Lk0 = L0 + 0.25 * (L1 - L0)
+        ak0 = a0 + 0.25 * (a1 - a0)
+        lm1, v0_1, v0_2, v0_3, ft0 = _wp_tendon_substep_fwd_trace(
+            Lk0, ak0, lm0, lopt, lts_raw, lts, sa0, ie, beta, half_dt_v, full_dt_v
+        )
+        Lk1 = L0 + 0.75 * (L1 - L0)
+        ak1 = a0 + 0.75 * (a1 - a0)
+        lm2, v1_1, v1_2, v1_3, ft1 = _wp_tendon_substep_fwd_trace(
+            Lk1, ak1, lm1, lopt, lts_raw, lts, sa0, ie, beta, half_dt_v, full_dt_v
+        )
+
+        ft_acc = 0.5 * (ft0 + ft1) * fmax
+        cos2, dcos2 = _wp_met_cos_and_dcos(lm2, sa0)
+        fp2, dfp2 = _wp_met_fp_and_dfp(lm2)
+        _, dfl2 = _wp_met_fl_and_dfl(lm2)
+        fce_raw = ft_acc / cos2 - fmax * fp2
+
+        g_lm2 = g_lm_arr[out_t] + g_lm_carry + g_fl_arr[out_t] * dfl2
+        g_ft_acc = float(0.0)
+        if fce_raw > 0.0:
+            gfce = g_fce_arr[out_t]
+            g_ft_acc = gfce / cos2
+            g_lm2 = g_lm2 + gfce * (-ft_acc * dcos2 / (cos2 * cos2) - fmax * dfp2)
+        g_vn_s = g_vf_arr[out_t] * (0.5 * vm)
+        g_ft_s = g_ft_acc * (0.5 * fmax)
+
+        # Backprop substep 1 then substep 0 (reusing v1/v2/v3 with zero extra forward solves).
+        g_Lk1, g_ak1, g_lm1 = _wp_tendon_substep_bwd(
+            Lk1, ak1, lm1, v1_1, v1_2, v1_3, g_lm2, g_vn_s, g_ft_s,
+            lopt, lts_raw, lts, sa0, ie, beta, half_dt_v, full_dt_v,
+        )
+        g_Lk0, g_ak0, g_lm0 = _wp_tendon_substep_bwd(
+            Lk0, ak0, lm0, v0_1, v0_2, v0_3, g_lm1, g_vn_s, g_ft_s,
+            lopt, lts_raw, lts, sa0, ie, beta, half_dt_v, full_dt_v,
+        )
+        g_L[in_t + in_st] = g_L_carry + 0.25 * g_Lk0 + 0.75 * g_Lk1
+        g_L_carry = 0.75 * g_Lk0 + 0.25 * g_Lk1
+        ga1 = (0.25 * g_ak0 + 0.75 * g_ak1) if (a1_raw > 0.0 and a1_raw < 1.0) else 0.0
+        ga0 = (0.75 * g_ak0 + 0.25 * g_ak1) if (a0_raw > 0.0 and a0_raw < 1.0) else 0.0
+        g_a[in_t + in_st] = g_a_carry + ga1
+        g_a_carry = ga0
+        g_lm_carry = g_lm0 if (lm_raw > 0.4 and lm_raw < 1.6) else 0.0
+        L1 = L0
+        a1_raw = a0_raw
+    g_L[in_base] = g_L_carry
+    g_a[in_base] = g_a_carry
+    g_lm0_out[b, m] = g_lm_carry
+
+
+@torch.library.custom_op("shoemimic::tendon_rollout_fwd", mutates_args=())
+def _tendon_rollout_fwd_op(
+    L_seq: torch.Tensor,
+    a_seq: torch.Tensor,
+    lm_0: torch.Tensor,
+    l_opt: torch.Tensor,
+    l_t_slack: torch.Tensor,
+    sin_alpha0: torch.Tensor,
+    f_max: torch.Tensor,
+    vmax_ft: torch.Tensor,
+    v_max_mps: torch.Tensor,
+    inv_eps0_ln: torch.Tensor,
+    beta: float,
+    dt: float,
+    time_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    L_c = L_seq.float().contiguous()
+    a_c = a_seq.float().contiguous()
+    lm0_c = lm_0.float().contiguous()
+    batch_first = 1 if time_dim == 1 else 0
+    H = L_c.shape[time_dim] - 1
+    B, M = lm0_c.shape[0], lm0_c.shape[1]
+    out_shape = (B, H, M) if batch_first else (H, B, M)
+    lm_out = L_c.new_empty(out_shape)
+    vf_out = L_c.new_empty(out_shape)
+    fce_out = L_c.new_empty(out_shape)
+    fl_out = L_c.new_empty(out_shape)
+    dev = wp.device_from_torch(L_c.device)
+    st = _met_warp_stream(dev, L_c.device)
+    wf = lambda t: wp.from_torch(t, dtype=wp.float32, requires_grad=False)
+    wf1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.float32, requires_grad=False)
+    wp.launch(
+        _tendon_rollout_fwd_kernel, dim=B * M,
+        inputs=[
+            wf1(L_c), wf1(a_c), wf(lm0_c), H, B, M, batch_first,
+            wf(l_opt), wf(l_t_slack), wf(sin_alpha0), wf(f_max), wf(vmax_ft), wf(v_max_mps), wf(inv_eps0_ln),
+            beta, dt,
+            wf1(lm_out), wf1(vf_out), wf1(fce_out), wf1(fl_out),
+        ],
+        stream=st, device=dev,
+    )
+    return lm_out, vf_out, fce_out, fl_out
+
+
+@_tendon_rollout_fwd_op.register_fake
+def _(L_seq, a_seq, lm_0, l_opt, l_t_slack, sin_alpha0, f_max, vmax_ft, v_max_mps, inv_eps0_ln, beta, dt, time_dim):
+    H = L_seq.shape[time_dim] - 1
+    B, M = lm_0.shape[0], lm_0.shape[1]
+    out_shape = (B, H, M) if time_dim == 1 else (H, B, M)
+    return (
+        L_seq.new_empty(out_shape, dtype=torch.float32),
+        L_seq.new_empty(out_shape, dtype=torch.float32),
+        L_seq.new_empty(out_shape, dtype=torch.float32),
+        L_seq.new_empty(out_shape, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("shoemimic::tendon_rollout_bwd", mutates_args=())
+def _tendon_rollout_bwd_op(
+    L_seq: torch.Tensor,
+    a_seq: torch.Tensor,
+    lm_0: torch.Tensor,
+    lm_out: torch.Tensor,
+    g_lm: torch.Tensor,
+    g_vf: torch.Tensor,
+    g_fce: torch.Tensor,
+    g_fl: torch.Tensor,
+    l_opt: torch.Tensor,
+    l_t_slack: torch.Tensor,
+    sin_alpha0: torch.Tensor,
+    f_max: torch.Tensor,
+    vmax_ft: torch.Tensor,
+    v_max_mps: torch.Tensor,
+    inv_eps0_ln: torch.Tensor,
+    beta: float,
+    dt: float,
+    time_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    L_c = L_seq.float().contiguous()
+    a_c = a_seq.float().contiguous()
+    lm0_c = lm_0.float().contiguous()
+    lm_out_c = lm_out.float().contiguous()
+    g_lm_c = g_lm.float().contiguous()
+    g_vf_c = g_vf.float().contiguous()
+    g_fce_c = g_fce.float().contiguous()
+    g_fl_c = g_fl.float().contiguous()
+    batch_first = 1 if time_dim == 1 else 0
+    H = L_c.shape[time_dim] - 1
+    B, M = lm0_c.shape[0], lm0_c.shape[1]
+    g_L = torch.empty_like(L_c)
+    g_a = torch.empty_like(a_c)
+    g_lm0 = torch.empty_like(lm0_c)
+    dev = wp.device_from_torch(L_c.device)
+    st = _met_warp_stream(dev, L_c.device)
+    wf = lambda t: wp.from_torch(t, dtype=wp.float32, requires_grad=False)
+    wf1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.float32, requires_grad=False)
+    wp.launch(
+        _tendon_rollout_bwd_kernel, dim=B * M,
+        inputs=[
+            wf1(L_c), wf1(a_c), wf(lm0_c), wf1(lm_out_c),
+            wf1(g_lm_c), wf1(g_vf_c), wf1(g_fce_c), wf1(g_fl_c), H, B, M, batch_first,
+            wf(l_opt), wf(l_t_slack), wf(sin_alpha0), wf(f_max), wf(vmax_ft), wf(v_max_mps), wf(inv_eps0_ln),
+            beta, dt,
+            wf1(g_L), wf1(g_a), wf(g_lm0),
+        ],
+        stream=st, device=dev,
+    )
+    return g_L, g_a, g_lm0
+
+
+@_tendon_rollout_bwd_op.register_fake
+def _(L_seq, a_seq, lm_0, lm_out, g_lm, g_vf, g_fce, g_fl, l_opt, l_t_slack, sin_alpha0, f_max, vmax_ft, v_max_mps, inv_eps0_ln, beta, dt, time_dim):
+    return (
+        L_seq.new_empty(L_seq.shape, dtype=torch.float32),
+        a_seq.new_empty(a_seq.shape, dtype=torch.float32),
+        lm_0.new_empty(lm_0.shape, dtype=torch.float32),
+    )
+
+
+def _tendon_rollout_setup_context(ctx, inputs, output):
+    L_seq, a_seq, lm_0, l_opt, l_t_slack, sin_alpha0, f_max, vmax_ft, v_max_mps, inv_eps0_ln, beta, dt, time_dim = inputs
+    lm_out = output[0]
+    ctx.save_for_backward(L_seq, a_seq, lm_0, lm_out, l_opt, l_t_slack, sin_alpha0, f_max, vmax_ft, v_max_mps, inv_eps0_ln)
+    ctx.meta = (float(beta), float(dt), int(time_dim))
+
+
+def _tendon_rollout_autograd(ctx, g_lm, g_vf, g_fce, g_fl):
+    L_seq, a_seq, lm_0, lm_out, l_opt, l_t_slack, sin_alpha0, f_max, vmax_ft, v_max_mps, inv_eps0_ln = ctx.saved_tensors
+    beta, dt, time_dim = ctx.meta
+    g_L, g_a, g_lm0 = _tendon_rollout_bwd_op(
+        L_seq, a_seq, lm_0, lm_out,
+        g_lm if g_lm is not None else torch.zeros_like(lm_out),
+        g_vf if g_vf is not None else torch.zeros_like(lm_out),
+        g_fce if g_fce is not None else torch.zeros_like(lm_out),
+        g_fl if g_fl is not None else torch.zeros_like(lm_out),
+        l_opt, l_t_slack, sin_alpha0, f_max, vmax_ft, v_max_mps, inv_eps0_ln, beta, dt, time_dim,
+    )
+    return g_L, g_a, g_lm0, None, None, None, None, None, None, None, None, None, None
+
+
+_tendon_rollout_fwd_op.register_autograd(_tendon_rollout_autograd, setup_context=_tendon_rollout_setup_context)
 
 # OpenSim / Rajagopal (2016) physiological constants.
 SPECIFIC_TENSION_PA: float = 600_000.0  # 60 N/cm^2 (Rajagopal et al. 2016)
@@ -1149,6 +1825,55 @@ class TorchMetabolicCost:
         dx = (L - self.l_t_slack).clamp(min=0.0) / self.l_opt.clamp(min=1e-4)
         return torch.sqrt(dx * dx + self.sin_alpha0 * self.sin_alpha0 + 1e-12).clamp(0.5, 1.3)
 
+    def rollout_compliant_tendon_states(
+        self,
+        L_seq: torch.Tensor,
+        a_seq: torch.Tensor,
+        lm_0: torch.Tensor,
+        *,
+        dt: float = 0.01,
+        time_dim: int = 0,
+        n_sub: int = 2,
+        n_newton: int = 3,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Roll compliant-tendon fiber states ``(lm, v_fiber, f_ce, fl)`` over ``H`` steps along ``time_dim``."""
+        if (
+            n_sub == 2
+            and n_newton == 3
+            and L_seq.is_cuda
+            and L_seq.dtype == torch.float32
+            and L_seq.ndim == 3
+        ):
+            global _WP_MET_READY
+            if not _WP_MET_READY:
+                wp.init()
+                _WP_MET_READY = True
+            return _tendon_rollout_fwd_op(
+                L_seq, a_seq, lm_0,
+                self.l_opt, self.l_t_slack, self.sin_alpha0, self.f_max,
+                self.vmax_ft, self.v_max_mps, self.tendon_inv_eps0_ln,
+                float(self.tendon_beta), float(dt), int(time_dim),
+            )
+        H = L_seq.shape[time_dim] - 1
+        L_steps = L_seq.unbind(time_dim)
+        a_steps = a_seq.unbind(time_dim)
+        lm = lm_0
+        lms, vfs, fces, fls = [], [], [], []
+        for t in range(H):
+            lm, vf, fce, fl = self.step_compliant_tendon(
+                L_steps[t], L_steps[t + 1], a_steps[t], a_steps[t + 1], lm, dt=dt, n_sub=n_sub, n_newton=n_newton
+            )
+            lms.append(lm)
+            vfs.append(vf)
+            fces.append(fce)
+            fls.append(fl)
+        return (
+            torch.stack(lms, dim=time_dim),
+            torch.stack(vfs, dim=time_dim),
+            torch.stack(fces, dim=time_dim),
+            torch.stack(fls, dim=time_dim),
+        )
+
     def step_compliant_tendon(
         self,
         L_prev: torch.Tensor,
@@ -1166,6 +1891,20 @@ class TorchMetabolicCost:
         Pure elementwise tensor ops (CUDA-graph & ``torch.compile`` safe). Returns
         ``(lm_new, v_fiber, f_ce, fl)`` all of shape ``(..., M)`` in ``float32``.
         """
+        if n_sub == 2 and n_newton == 3 and L_curr.is_cuda and L_curr.dtype == torch.float32:
+            lead = L_curr.shape[:-1]
+            M = L_curr.shape[-1]
+            L_seq = torch.stack((L_prev.reshape(-1, M), L_curr.reshape(-1, M)), dim=0)
+            a_seq = torch.stack((a_prev.reshape(-1, M), a_curr.reshape(-1, M)), dim=0)
+            lm_o, vf_o, fce_o, fl_o = self.rollout_compliant_tendon_states(
+                L_seq, a_seq, lm_prev.reshape(-1, M), dt=dt, time_dim=0, n_sub=2, n_newton=3,
+            )
+            return (
+                lm_o[0].reshape(*lead, M),
+                vf_o[0].reshape(*lead, M),
+                fce_o[0].reshape(*lead, M),
+                fl_o[0].reshape(*lead, M),
+            )
         dt_sub = float(dt) / n_sub
         inv_n = 1.0 / n_sub
         fvmax = self._COMPLIANT_FVMAX
@@ -1339,28 +2078,19 @@ class TorchMetabolicCost:
         of ``L_seq`` along ``time_dim``. Returns ``(net, lm_last)`` or ``(net, features, lm_last)``
         with ``net`` (and ``features``) having length ``H`` along ``time_dim``.
         """
-        H = exc_seq.shape[time_dim]
-        L_steps = L_seq.unbind(time_dim)
-        a_steps = a_seq.unbind(time_dim)
-        lm = lm_0
-        lms, vfs, fces, fls = [], [], [], []
-        for t in range(H):
-            lm, vf, fce, fl = self.step_compliant_tendon(
-                L_steps[t], L_steps[t + 1], a_steps[t], a_steps[t + 1], lm, dt=dt, n_sub=n_sub, n_newton=n_newton
-            )
-            lms.append(lm)
-            vfs.append(vf)
-            fces.append(fce)
-            fls.append(fl)
-        a_curr = torch.stack(a_steps[1:], dim=time_dim).to(L_seq.dtype).clamp(0.0, 1.0)
+        lms, vfs, fces, fls = self.rollout_compliant_tendon_states(
+            L_seq, a_seq, lm_0, dt=dt, time_dim=time_dim, n_sub=n_sub, n_newton=n_newton,
+        )
+        lm = lms.select(time_dim, -1)
+        a_curr = a_seq.narrow(time_dim, 1, exc_seq.shape[time_dim]).to(L_seq.dtype).clamp(0.0, 1.0)
         u_curr = exc_seq.to(L_seq.dtype).clamp(0.0, 1.0)
         out = self._power_from_fiber_state(
             a_curr,
             u_curr,
-            torch.stack(lms, dim=time_dim),
-            torch.stack(vfs, dim=time_dim),
-            torch.stack(fces, dim=time_dim),
-            torch.stack(fls, dim=time_dim),
+            lms,
+            vfs,
+            fces,
+            fls,
             use_uchida_recruitment=use_uchida_recruitment,
             energy_groups=energy_groups,
         )

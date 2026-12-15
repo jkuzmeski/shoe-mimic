@@ -7,6 +7,613 @@ import math
 import mujoco
 import numpy as np
 import torch
+import warp as wp
+
+wp.set_module_options({"fast_math": True})
+
+_WP_IMP_READY = False
+
+
+def _imp_warp_stream(dev, torch_dev):
+    cur = torch.cuda.current_stream(torch_dev)
+    return dev.stream if dev.has_stream and dev.stream.cuda_stream == cur.cuda_stream else wp.stream_from_torch(cur)
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    __shared__ float s_Bn[32 * 129];
+    __shared__ float s_y[128];
+    __shared__ float s_v[32];
+    __shared__ float s_vp[128];
+
+    int m = lane;
+    int bn_base = b * D * M;
+    int tn_base = b * D;
+    int bm = b * M + m;
+
+    float bnm[32];
+    #pragma unroll
+    for (int d = 0; d < 32; ++d) {
+        float val = (m < M && d < D) ? Bn.data[bn_base + d * M + m] : 0.0f;
+        bnm[d] = val;
+        if (m < M) {
+            s_Bn[d * 129 + m] = val;
+        }
+    }
+    if (m < 32) {
+        s_v[m] = (m < D) ? tn.data[tn_base + m] : 0.0f;
+    }
+    __syncthreads();
+
+    float reg_m = 0.0f;
+    float g_m = 0.0f;
+    float sum_abs = 0.0f;
+    float eta_m = 0.0f;
+    float lo_m = 0.0f;
+    float hi_m = 1.0f;
+    float u_m = 0.0f;
+    float y_m = 0.0f;
+
+    if (m < M) {
+        reg_m = reg.data[m];
+        g_m = g_extra.data[bm];
+        #pragma unroll
+        for (int d = 0; d < 32; ++d) {
+            g_m += bnm[d] * s_v[d];
+        }
+        int j = 0;
+        for (; j + 7 < M; j += 8) {
+            float h0 = (j + 0 == m) ? reg_m : 0.0f;
+            float h1 = (j + 1 == m) ? reg_m : 0.0f;
+            float h2 = (j + 2 == m) ? reg_m : 0.0f;
+            float h3 = (j + 3 == m) ? reg_m : 0.0f;
+            float h4 = (j + 4 == m) ? reg_m : 0.0f;
+            float h5 = (j + 5 == m) ? reg_m : 0.0f;
+            float h6 = (j + 6 == m) ? reg_m : 0.0f;
+            float h7 = (j + 7 == m) ? reg_m : 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                int row = d * 129 + j;
+                float a = bnm[d];
+                h0 += a * s_Bn[row + 0];
+                h1 += a * s_Bn[row + 1];
+                h2 += a * s_Bn[row + 2];
+                h3 += a * s_Bn[row + 3];
+                h4 += a * s_Bn[row + 4];
+                h5 += a * s_Bn[row + 5];
+                h6 += a * s_Bn[row + 6];
+                h7 += a * s_Bn[row + 7];
+            }
+            sum_abs += fabsf(h0) + fabsf(h1) + fabsf(h2) + fabsf(h3)
+                     + fabsf(h4) + fabsf(h5) + fabsf(h6) + fabsf(h7);
+        }
+        for (; j < M; ++j) {
+            float h = (j == m) ? reg_m : 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                h += bnm[d] * s_Bn[d * 129 + j];
+            }
+            sum_abs += fabsf(h);
+        }
+        sum_abs_out.data[bm] = sum_abs;
+        eta_m = 1.0f / (sum_abs > 1.0e-4f ? sum_abs : 1.0e-4f);
+        lo_m = lo.data[bm];
+        hi_m = hi.data[bm];
+        u_m = u0.data[bm];
+        y_m = u_m;
+    }
+    s_y[m] = (m < M) ? y_m : 0.0f;
+    __syncthreads();
+
+    int c = lane >> 5;
+    int d_lane = lane & 31;
+    int m0 = c * 32;
+    int m1 = m0 + 32;
+    if (m1 > M) m1 = M;
+
+    float t_f = 1.0f;
+    for (int k = 0; k < pgd_iters; ++k) {
+        if (d_lane < D) {
+            float psum = 0.0f;
+            int row = d_lane * 129;
+            for (int j = m0; j < m1; ++j) {
+                psum += s_Bn[row + j] * s_y[j];
+            }
+            s_vp[c * 32 + d_lane] = psum;
+        }
+        __syncthreads();
+        if (lane < 32) {
+            s_v[lane] = (lane < D) ? (s_vp[lane] + s_vp[32 + lane] + s_vp[64 + lane] + s_vp[96 + lane]) : 0.0f;
+        }
+        __syncthreads();
+
+        float t_next = 0.5f * (1.0f + sqrtf(1.0f + 4.0f * t_f * t_f));
+        float beta_k = (t_f - 1.0f) / t_next;
+        if (m < M) {
+            float grad_m = reg_m * y_m - g_m;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                grad_m += bnm[d] * s_v[d];
+            }
+            float z = y_m - eta_m * grad_m;
+            float u_next = z > hi_m ? hi_m : (z < lo_m ? lo_m : z);
+            y_m = u_next + beta_k * (u_next - u_m);
+            u_m = u_next;
+            s_y[m] = y_m;
+        }
+        t_f = t_next;
+        __syncthreads();
+    }
+    if (m < M) {
+        u_out.data[bm] = u_m;
+    }
+#endif
+""")
+def _fista_block_fwd_native(
+    b: int, lane: int, D: int, M: int, pgd_iters: int,
+    Bn: wp.array[float], tn: wp.array[float], reg: wp.array[float],
+    g_extra: wp.array[float], u0: wp.array[float], lo: wp.array[float], hi: wp.array[float],
+    u_out: wp.array[float], sum_abs_out: wp.array[float],
+): ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    __shared__ float s_Bn[32 * 129];
+    __shared__ float s_yhist[20 * 128];
+    __shared__ float s_beta[20];
+    __shared__ float s_vec[128];
+    __shared__ float s_v[32];
+    __shared__ float s_vp[128];
+    __shared__ float s_q[32];
+    __shared__ float s_qp[128];
+
+    int m = lane;
+    int bn_base = b * D * M;
+    int tn_base = b * D;
+    int bm = b * M + m;
+
+    float bnm[32];
+    float gbn[32];
+    #pragma unroll
+    for (int d = 0; d < 32; ++d) {
+        float val = (m < M && d < D) ? Bn.data[bn_base + d * M + m] : 0.0f;
+        bnm[d] = val;
+        gbn[d] = 0.0f;
+        if (m < M) {
+            s_Bn[d * 129 + m] = val;
+        }
+    }
+    if (m < 32) {
+        s_v[m] = (m < D) ? tn.data[tn_base + m] : 0.0f;
+    }
+    __syncthreads();
+
+    float reg_m = 0.0f;
+    float g_m = 0.0f;
+    float sum_abs = 0.0f;
+    float eta_m = 0.0f;
+    float lo_m = 0.0f;
+    float hi_m = 1.0f;
+    float u_m = 0.0f;
+    float y_m = 0.0f;
+
+    if (m < M) {
+        reg_m = reg.data[m];
+        g_m = g_extra.data[bm];
+        #pragma unroll
+        for (int d = 0; d < 32; ++d) {
+            g_m += bnm[d] * s_v[d];
+        }
+        sum_abs = sum_abs_in.data[bm];
+        eta_m = 1.0f / (sum_abs > 1.0e-4f ? sum_abs : 1.0e-4f);
+        lo_m = lo.data[bm];
+        hi_m = hi.data[bm];
+        u_m = u0.data[bm];
+        y_m = u_m;
+    }
+
+    int c = lane >> 5;
+    int d_lane = lane & 31;
+    int m0 = c * 32;
+    int m1 = m0 + 32;
+    if (m1 > M) m1 = M;
+
+    // Forward replay: store y_k in s_yhist and clamp masks in 2 register bitmasks.
+    unsigned int lo_mask = 0u;
+    unsigned int hi_mask = 0u;
+    float t_f = 1.0f;
+    for (int k = 0; k < pgd_iters; ++k) {
+        s_yhist[k * 128 + m] = (m < M) ? y_m : 0.0f;
+        __syncthreads();
+        if (d_lane < D) {
+            float psum = 0.0f;
+            int row = d_lane * 129;
+            int yrow = k * 128;
+            for (int j = m0; j < m1; ++j) {
+                psum += s_Bn[row + j] * s_yhist[yrow + j];
+            }
+            s_vp[c * 32 + d_lane] = psum;
+        }
+        __syncthreads();
+        if (lane < 32) {
+            s_v[lane] = (lane < D) ? (s_vp[lane] + s_vp[32 + lane] + s_vp[64 + lane] + s_vp[96 + lane]) : 0.0f;
+        }
+        __syncthreads();
+
+        float t_next = 0.5f * (1.0f + sqrtf(1.0f + 4.0f * t_f * t_f));
+        float beta_k = (t_f - 1.0f) / t_next;
+        if (lane == 0) {
+            s_beta[k] = beta_k;
+        }
+        if (m < M) {
+            float grad_m = reg_m * y_m - g_m;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                grad_m += bnm[d] * s_v[d];
+            }
+            float z = y_m - eta_m * grad_m;
+            float u_next;
+            if (z > hi_m) {
+                u_next = hi_m;
+                hi_mask |= (1u << k);
+            } else if (z < lo_m) {
+                u_next = lo_m;
+                lo_mask |= (1u << k);
+            } else {
+                u_next = z;
+            }
+            y_m = u_next + beta_k * (u_next - u_m);
+            u_m = u_next;
+        }
+        t_f = t_next;
+        __syncthreads();
+    }
+
+    // Reverse mode through k = pgd_iters - 1 .. 0.
+    float adj_u = (m < M) ? g_u_out.data[bm] : 0.0f;
+    float adj_y = 0.0f;
+    float g_eta = 0.0f;
+    float g_g = 0.0f;
+    float g_reg_m = 0.0f;
+    float g_lo_m = 0.0f;
+    float g_hi_m = 0.0f;
+
+    for (int k = pgd_iters - 1; k >= 0; --k) {
+        float beta_k = s_beta[k];
+        float g_z = 0.0f;
+        float w_m = 0.0f;
+        float next_adj_u = 0.0f;
+        if (m < M) {
+            float adj_u1 = adj_u + (1.0f + beta_k) * adj_y;
+            next_adj_u = -beta_k * adj_y;
+            if (hi_mask & (1u << k)) {
+                g_hi_m += adj_u1;
+                g_z = 0.0f;
+            } else if (lo_mask & (1u << k)) {
+                g_lo_m += adj_u1;
+                g_z = 0.0f;
+            } else {
+                g_z = adj_u1;
+            }
+            w_m = -g_z * eta_m;
+            g_g += g_z * eta_m;
+        }
+        s_vec[m] = w_m;
+        __syncthreads();
+
+        // Compute p = Bn @ y_k (into s_v) and q = Bn @ w (into s_q) together.
+        if (d_lane < D) {
+            float psum = 0.0f;
+            float qsum = 0.0f;
+            int row = d_lane * 129;
+            int yrow = k * 128;
+            for (int j = m0; j < m1; ++j) {
+                float bval = s_Bn[row + j];
+                psum += bval * s_yhist[yrow + j];
+                qsum += bval * s_vec[j];
+            }
+            s_vp[c * 32 + d_lane] = psum;
+            s_qp[c * 32 + d_lane] = qsum;
+        }
+        __syncthreads();
+        if (lane < 32) {
+            bool ok = lane < D;
+            s_v[lane] = ok ? (s_vp[lane] + s_vp[32 + lane] + s_vp[64 + lane] + s_vp[96 + lane]) : 0.0f;
+            s_q[lane] = ok ? (s_qp[lane] + s_qp[32 + lane] + s_qp[64 + lane] + s_qp[96 + lane]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (m < M) {
+            float yk = s_yhist[k * 128 + m];
+            float grad_m = reg_m * yk - g_m;
+            float bt_q = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                float vd = s_v[d];
+                float qd = s_q[d];
+                grad_m += bnm[d] * vd;
+                bt_q += bnm[d] * qd;
+                gbn[d] += vd * w_m + qd * yk;
+            }
+            g_eta += -g_z * grad_m;
+            g_reg_m += w_m * yk;
+            adj_y = g_z + bt_q + reg_m * w_m;
+            adj_u = next_adj_u;
+        }
+        __syncthreads();
+    }
+
+    // Backprop u0 = y_0 = u_0, g = Bt @ tn + g_extra.
+    if (m < 32) {
+        s_v[m] = (m < D) ? tn.data[tn_base + m] : 0.0f;
+    }
+    s_vec[m] = (m < M) ? g_g : 0.0f;
+    __syncthreads();
+    if (m < M) {
+        g_u0.data[bm] = adj_u + adj_y;
+        g_lo.data[bm] = g_lo_m;
+        g_hi.data[bm] = g_hi_m;
+        g_g_extra.data[bm] = g_g;
+        #pragma unroll
+        for (int d = 0; d < 32; ++d) {
+            gbn[d] += s_v[d] * g_g;
+        }
+    }
+    if (d_lane < D) {
+        float tsum = 0.0f;
+        int row = d_lane * 129;
+        for (int j = m0; j < m1; ++j) {
+            tsum += s_Bn[row + j] * s_vec[j];
+        }
+        s_vp[c * 32 + d_lane] = tsum;
+    }
+    __syncthreads();
+    if (lane < D) {
+        g_tn.data[tn_base + lane] = s_vp[lane] + s_vp[32 + lane] + s_vp[64 + lane] + s_vp[96 + lane];
+    }
+
+    // Backprop eta[m] = 1 / max(sum_j |H[m, j]|, 1e-4) with 8-way j tiling and register bnm/gbn.
+    float g_s_m = (m < M && sum_abs > 1.0e-4f) ? (-g_eta * eta_m * eta_m) : 0.0f;
+    s_vec[m] = g_s_m;
+    __syncthreads();
+    if (m < M) {
+        int j = 0;
+        for (; j + 7 < M; j += 8) {
+            float h0 = (j + 0 == m) ? reg_m : 0.0f;
+            float h1 = (j + 1 == m) ? reg_m : 0.0f;
+            float h2 = (j + 2 == m) ? reg_m : 0.0f;
+            float h3 = (j + 3 == m) ? reg_m : 0.0f;
+            float h4 = (j + 4 == m) ? reg_m : 0.0f;
+            float h5 = (j + 5 == m) ? reg_m : 0.0f;
+            float h6 = (j + 6 == m) ? reg_m : 0.0f;
+            float h7 = (j + 7 == m) ? reg_m : 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                int row = d * 129 + j;
+                float a = bnm[d];
+                h0 += a * s_Bn[row + 0];
+                h1 += a * s_Bn[row + 1];
+                h2 += a * s_Bn[row + 2];
+                h3 += a * s_Bn[row + 3];
+                h4 += a * s_Bn[row + 4];
+                h5 += a * s_Bn[row + 5];
+                h6 += a * s_Bn[row + 6];
+                h7 += a * s_Bn[row + 7];
+            }
+            float s0 = (h0 > 0.0f) ? 1.0f : ((h0 < 0.0f) ? -1.0f : 0.0f);
+            float s1 = (h1 > 0.0f) ? 1.0f : ((h1 < 0.0f) ? -1.0f : 0.0f);
+            float s2 = (h2 > 0.0f) ? 1.0f : ((h2 < 0.0f) ? -1.0f : 0.0f);
+            float s3 = (h3 > 0.0f) ? 1.0f : ((h3 < 0.0f) ? -1.0f : 0.0f);
+            float s4 = (h4 > 0.0f) ? 1.0f : ((h4 < 0.0f) ? -1.0f : 0.0f);
+            float s5 = (h5 > 0.0f) ? 1.0f : ((h5 < 0.0f) ? -1.0f : 0.0f);
+            float s6 = (h6 > 0.0f) ? 1.0f : ((h6 < 0.0f) ? -1.0f : 0.0f);
+            float s7 = (h7 > 0.0f) ? 1.0f : ((h7 < 0.0f) ? -1.0f : 0.0f);
+            float c0 = (g_s_m + s_vec[j + 0]) * s0;
+            float c1 = (g_s_m + s_vec[j + 1]) * s1;
+            float c2 = (g_s_m + s_vec[j + 2]) * s2;
+            float c3 = (g_s_m + s_vec[j + 3]) * s3;
+            float c4 = (g_s_m + s_vec[j + 4]) * s4;
+            float c5 = (g_s_m + s_vec[j + 5]) * s5;
+            float c6 = (g_s_m + s_vec[j + 6]) * s6;
+            float c7 = (g_s_m + s_vec[j + 7]) * s7;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                int row = d * 129 + j;
+                gbn[d] += c0 * s_Bn[row + 0] + c1 * s_Bn[row + 1]
+                        + c2 * s_Bn[row + 2] + c3 * s_Bn[row + 3]
+                        + c4 * s_Bn[row + 4] + c5 * s_Bn[row + 5]
+                        + c6 * s_Bn[row + 6] + c7 * s_Bn[row + 7];
+            }
+            if (m >= j && m < j + 8) {
+                int off = m - j;
+                float sd = (off == 0) ? s0 : (off == 1) ? s1 : (off == 2) ? s2 : (off == 3) ? s3
+                         : (off == 4) ? s4 : (off == 5) ? s5 : (off == 6) ? s6 : s7;
+                g_reg_m += g_s_m * sd;
+            }
+        }
+        for (; j < M; ++j) {
+            float h = (j == m) ? reg_m : 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                h += bnm[d] * s_Bn[d * 129 + j];
+            }
+            float sgn = (h > 0.0f) ? 1.0f : ((h < 0.0f) ? -1.0f : 0.0f);
+            float c_mj = (g_s_m + s_vec[j]) * sgn;
+            #pragma unroll
+            for (int d = 0; d < 32; ++d) {
+                gbn[d] += c_mj * s_Bn[d * 129 + j];
+            }
+            if (j == m) {
+                g_reg_m += g_s_m * sgn;
+            }
+        }
+        #pragma unroll
+        for (int d = 0; d < 32; ++d) {
+            if (d < D) {
+                g_Bn.data[bn_base + d * M + m] = gbn[d];
+            }
+        }
+        g_reg_b.data[bm] = g_reg_m;
+    }
+#endif
+""")
+def _fista_block_bwd_native(
+    b: int, lane: int, D: int, M: int, pgd_iters: int,
+    Bn: wp.array[float], tn: wp.array[float], reg: wp.array[float],
+    g_extra: wp.array[float], u0: wp.array[float], lo: wp.array[float], hi: wp.array[float],
+    sum_abs_in: wp.array[float], g_u_out: wp.array[float],
+    g_Bn: wp.array[float], g_tn: wp.array[float], g_reg_b: wp.array[float],
+    g_g_extra: wp.array[float], g_u0: wp.array[float], g_lo: wp.array[float], g_hi: wp.array[float],
+): ...
+
+
+@wp.kernel(enable_backward=False)
+def _fista_qp_fwd_kernel(
+    D: int, M: int, pgd_iters: int,
+    Bn: wp.array[float], tn: wp.array[float], reg: wp.array[float],
+    g_extra: wp.array[float], u0: wp.array[float], lo: wp.array[float], hi: wp.array[float],
+    u_out: wp.array[float], sum_abs_out: wp.array[float],
+):
+    b, lane = wp.tid()
+    _fista_block_fwd_native(b, lane, D, M, pgd_iters, Bn, tn, reg, g_extra, u0, lo, hi, u_out, sum_abs_out)
+
+
+@wp.kernel(enable_backward=False)
+def _fista_qp_bwd_kernel(
+    D: int, M: int, pgd_iters: int,
+    Bn: wp.array[float], tn: wp.array[float], reg: wp.array[float],
+    g_extra: wp.array[float], u0: wp.array[float], lo: wp.array[float], hi: wp.array[float],
+    sum_abs_in: wp.array[float], g_u_out: wp.array[float],
+    g_Bn: wp.array[float], g_tn: wp.array[float], g_reg_b: wp.array[float],
+    g_g_extra: wp.array[float], g_u0: wp.array[float], g_lo: wp.array[float], g_hi: wp.array[float],
+):
+    b, lane = wp.tid()
+    _fista_block_bwd_native(
+        b, lane, D, M, pgd_iters,
+        Bn, tn, reg, g_extra, u0, lo, hi, sum_abs_in, g_u_out,
+        g_Bn, g_tn, g_reg_b, g_g_extra, g_u0, g_lo, g_hi,
+    )
+
+
+@torch.library.custom_op("shoemimic::fista_qp_fwd", mutates_args=())
+def _fista_qp_fwd_op(
+    Bn: torch.Tensor,
+    tn: torch.Tensor,
+    reg: torch.Tensor,
+    g_extra: torch.Tensor,
+    u0: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    pgd_iters: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    global _WP_IMP_READY
+    if not _WP_IMP_READY:
+        wp.init()
+        _WP_IMP_READY = True
+    Bn_c = Bn.float().contiguous()
+    tn_c = tn.float().contiguous()
+    reg_c = reg.float().contiguous()
+    ge_c = g_extra.float().contiguous()
+    u0_c = u0.float().contiguous()
+    lo_c = lo.float().contiguous()
+    hi_c = hi.float().contiguous()
+    B, D, M = Bn_c.shape
+    u_out = Bn_c.new_empty((B, M))
+    sum_abs = Bn_c.new_empty((B, M))
+    dev = wp.device_from_torch(Bn_c.device)
+    st = _imp_warp_stream(dev, Bn_c.device)
+    wf1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.float32, requires_grad=False)
+    wp.launch_tiled(
+        _fista_qp_fwd_kernel, dim=[B], block_dim=128,
+        inputs=[D, M, int(pgd_iters), wf1(Bn_c), wf1(tn_c), wf1(reg_c), wf1(ge_c), wf1(u0_c), wf1(lo_c), wf1(hi_c), wf1(u_out), wf1(sum_abs)],
+        stream=st, device=dev,
+    )
+    return u_out, sum_abs
+
+
+@_fista_qp_fwd_op.register_fake
+def _(Bn, tn, reg, g_extra, u0, lo, hi, pgd_iters):
+    return (
+        Bn.new_empty((Bn.shape[0], Bn.shape[2]), dtype=torch.float32),
+        Bn.new_empty((Bn.shape[0], Bn.shape[2]), dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("shoemimic::fista_qp_bwd", mutates_args=())
+def _fista_qp_bwd_op(
+    Bn: torch.Tensor,
+    tn: torch.Tensor,
+    reg: torch.Tensor,
+    g_extra: torch.Tensor,
+    u0: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    sum_abs: torch.Tensor,
+    g_u_out: torch.Tensor,
+    pgd_iters: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    Bn_c = Bn.float().contiguous()
+    tn_c = tn.float().contiguous()
+    reg_c = reg.float().contiguous()
+    ge_c = g_extra.float().contiguous()
+    u0_c = u0.float().contiguous()
+    lo_c = lo.float().contiguous()
+    hi_c = hi.float().contiguous()
+    sa_c = sum_abs.float().contiguous()
+    gu_c = g_u_out.float().contiguous()
+    B, D, M = Bn_c.shape
+    g_Bn = torch.empty_like(Bn_c)
+    g_tn = torch.empty_like(tn_c)
+    g_reg_b = Bn_c.new_empty((B, M))
+    g_ge = torch.empty_like(ge_c)
+    g_u0 = torch.empty_like(u0_c)
+    g_lo = torch.empty_like(lo_c)
+    g_hi = torch.empty_like(hi_c)
+    dev = wp.device_from_torch(Bn_c.device)
+    st = _imp_warp_stream(dev, Bn_c.device)
+    wf1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.float32, requires_grad=False)
+    wp.launch_tiled(
+        _fista_qp_bwd_kernel, dim=[B], block_dim=128,
+        inputs=[
+            D, M, int(pgd_iters),
+            wf1(Bn_c), wf1(tn_c), wf1(reg_c), wf1(ge_c), wf1(u0_c), wf1(lo_c), wf1(hi_c), wf1(sa_c), wf1(gu_c),
+            wf1(g_Bn), wf1(g_tn), wf1(g_reg_b), wf1(g_ge), wf1(g_u0), wf1(g_lo), wf1(g_hi),
+        ],
+        stream=st, device=dev,
+    )
+    return g_Bn, g_tn, g_reg_b.sum(dim=0), g_ge, g_u0, g_lo, g_hi
+
+
+@_fista_qp_bwd_op.register_fake
+def _(Bn, tn, reg, g_extra, u0, lo, hi, sum_abs, g_u_out, pgd_iters):
+    return (
+        Bn.new_empty(Bn.shape, dtype=torch.float32),
+        tn.new_empty(tn.shape, dtype=torch.float32),
+        reg.new_empty(reg.shape, dtype=torch.float32),
+        g_extra.new_empty(g_extra.shape, dtype=torch.float32),
+        u0.new_empty(u0.shape, dtype=torch.float32),
+        lo.new_empty(lo.shape, dtype=torch.float32),
+        hi.new_empty(hi.shape, dtype=torch.float32),
+    )
+
+
+def _fista_qp_setup_context(ctx, inputs, output):
+    Bn, tn, reg, g_extra, u0, lo, hi, pgd_iters = inputs
+    _, sum_abs = output
+    ctx.save_for_backward(Bn, tn, reg, g_extra, u0, lo, hi, sum_abs)
+    ctx.pgd_iters = int(pgd_iters)
+
+
+def _fista_qp_autograd(ctx, g_u_out, _g_sum_abs):
+    Bn, tn, reg, g_extra, u0, lo, hi, sum_abs = ctx.saved_tensors
+    g_Bn, g_tn, g_reg, g_ge, g_u0, g_lo, g_hi = _fista_qp_bwd_op(
+        Bn, tn, reg, g_extra, u0, lo, hi, sum_abs, g_u_out, ctx.pgd_iters,
+    )
+    return g_Bn, g_tn, g_reg, g_ge, g_u0, g_lo, g_hi, None
+
+
+_fista_qp_fwd_op.register_autograd(_fista_qp_autograd, setup_context=_fista_qp_setup_context)
 
 from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
 from muscle_supermimic.tasks.tracking.mdp.metabolics import (
@@ -676,23 +1283,13 @@ class ImpedanceMuscleMapper:
 
         Bn = (R * self.inv_scale.unsqueeze(-1)) * f_act.unsqueeze(-2)
         tn = tau_tgt * self.inv_scale
-        Bt = Bn.transpose(-1, -2)
         reg, diagonal = self.reg_vec, self.register_eye
         if human_code is not None:
             reg = self.base_reg_vec * torch.exp(math.log(4) * torch.tanh(self.human_map @ human_code))
-            diagonal = torch.diag(reg)
-        H = torch.matmul(Bt, Bn) + diagonal
-        g = torch.matmul(Bt, tn.unsqueeze(-1)).squeeze(-1)
-        if self.recruitment_knee_target > 0.0:
-            g = g + reg * self.a_pref
         u_co = None
         if self.cocontract_scale > 0.0:
             excess_kp = torch.relu(torch.tanh(raw_kp))
             u_co = (self.cocontract_scale * torch.matmul(excess_kp, self.co_basis)).clamp(0.0, 1.0)
-            g = g + reg * u_co
-        # Per-muscle Gershgorin majorization step size matches strong plantarflexors and weaker dorsiflexors alike.
-        eta = 1.0 / H.abs().sum(-1).clamp(min=1e-4)
-
         use_act = self.muscle is not None and len(S) > 6 and S[6] is not None
         if use_act:
             a0, lo, hi = self._activation_box(S[6])
@@ -705,15 +1302,60 @@ class ImpedanceMuscleMapper:
                 u = u_co.clone()
             else:
                 lo_eff, hi = 0.0, 1.0
+                u = None
+
+        lead = Bn.shape[:-2]
+        D, M = Bn.shape[-2], Bn.shape[-1]
+        B_flat = int(math.prod(lead)) if lead else 1
+        if (
+            Bn.is_cuda
+            and Bn.dtype == torch.float32
+            and B_flat > 0
+            and D <= 32
+            and M <= 128
+            and 0 < self.pgd_iters <= 20
+        ):
+            Bn_f = Bn.reshape(B_flat, D, M)
+            tn_f = tn.reshape(B_flat, D)
+            if self.recruitment_knee_target > 0.0 and u_co is not None:
+                g_extra = reg * (self.a_pref + u_co.reshape(B_flat, M))
+            elif self.recruitment_knee_target > 0.0:
+                g_extra = (reg * self.a_pref).unsqueeze(0).expand(B_flat, M)
+            elif u_co is not None:
+                g_extra = reg * u_co.reshape(B_flat, M)
+            else:
+                g_extra = Bn_f.new_zeros((B_flat, M))
+            if u is None:
+                u0_f = Bn_f.new_zeros((B_flat, M))
+                lo_f = Bn_f.new_zeros((B_flat, M))
+                hi_f = Bn_f.new_ones((B_flat, M))
+            else:
+                u0_f = u.reshape(B_flat, M)
+                lo_f = lo_eff.reshape(B_flat, M)
+                hi_f = hi.reshape(B_flat, M)
+            u = _fista_qp_fwd_op(Bn_f, tn_f, reg, g_extra, u0_f, lo_f, hi_f, self.pgd_iters)[0].reshape(*lead, M)
+        else:
+            Bt = Bn.transpose(-1, -2)
+            if human_code is not None:
+                diagonal = torch.diag(reg)
+            H = torch.matmul(Bt, Bn) + diagonal
+            g = torch.matmul(Bt, tn.unsqueeze(-1)).squeeze(-1)
+            if self.recruitment_knee_target > 0.0:
+                g = g + reg * self.a_pref
+            if u_co is not None:
+                g = g + reg * u_co
+            # Per-muscle Gershgorin majorization step size matches strong plantarflexors and weaker dorsiflexors alike.
+            eta = 1.0 / H.abs().sum(-1).clamp(min=1e-4)
+            if u is None:
                 u = torch.zeros_like(g)
-        y = u
-        t_f = 1.0
-        for _ in range(self.pgd_iters):
-            grad = torch.matmul(H, y.unsqueeze(-1)).squeeze(-1) - g
-            u_next = (y - eta * grad).clamp(lo_eff, hi)
-            t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_f * t_f))
-            y = u_next + ((t_f - 1.0) / t_next) * (u_next - u)
-            u, t_f = u_next, t_next
+            y = u
+            t_f = 1.0
+            for _ in range(self.pgd_iters):
+                grad = torch.matmul(H, y.unsqueeze(-1)).squeeze(-1) - g
+                u_next = (y - eta * grad).clamp(lo_eff, hi)
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_f * t_f))
+                y = u_next + ((t_f - 1.0) / t_next) * (u_next - u)
+                u, t_f = u_next, t_next
         if not use_act:
             return u
         return torch.where(
