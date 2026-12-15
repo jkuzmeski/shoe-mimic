@@ -1638,7 +1638,7 @@ def run_audit(
 
     # Append CoP summary contrast rows (Delta & D) to cop_comparison.csv when both F11 and F06 present.
     cop_summary_rows: list[dict[str, Any]] = []
-    if len(subjects) == 2 and tuple(subjects) == ("F11", "F06"):
+    if {"F11", "F06"}.issubset(subjects):
         for side_label in ("both", "right", "left"):
             for est in (
                 "v3d_exported",
@@ -1680,7 +1680,7 @@ def run_audit(
 
     # Build LOTO and matched-pair sensitivity rows across cohorts, sides, methods, and work metrics.
     loto_rows_out: list[dict[str, Any]] = []
-    if len(subjects) == 2 and tuple(subjects) == ("F11", "F06"):
+    if {"F11", "F06"}.issubset(subjects):
         cohorts_methods = sorted({(r["cohort"], r["method"]) for r in work_records})
         for cohort, method in cohorts_methods:
             for side in ("right", "left"):

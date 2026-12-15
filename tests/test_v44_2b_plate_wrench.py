@@ -349,8 +349,9 @@ def test_contrasts_matched_pairs_and_loto() -> None:
 def test_real_data_smoke_f11_f06(tmp_path: Path) -> None:
     """End-to-end real-data smoke test on F11 and F06 into a temp dir (read-only on sources)."""
     out_dir = tmp_path / "v44_2b_smoke"
+    # Deliberately pass ("F06", "F11") order to verify order-independent contrast & LOTO emission.
     res = run_audit(
-        subjects=("F11", "F06"),
+        subjects=("F06", "F11"),
         out_dir=out_dir,
         save_npz=False,
     )
