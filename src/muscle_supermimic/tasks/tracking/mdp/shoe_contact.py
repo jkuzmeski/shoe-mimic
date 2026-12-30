@@ -1551,9 +1551,60 @@ class ShoeContact:
         """Mean world 3D ground reaction force [N] over the control step, shape (nworld, 2, 3)."""
         return self.impulse / self.step_dt
 
+    def record_end_of_step(self) -> None:
+        for g in self._groups:
+            for i, (_, _, _, normal) in enumerate(g.feet):
+                fore = (g.reaction[i] @ g.fore_mask[i]).squeeze(-1)
+                if g.slice is not None:
+                    sl = g.slice
+                    self.touch[sl, 2 * i].copy_(normal)
+                    self.heel_forefoot[sl, 2 * i].copy_(normal - fore)
+                    self.heel_forefoot[sl, 2 * i + 1].copy_(fore)
+                else:
+                    idx = g.envs_t
+                    self.touch[:, 2 * i].index_copy_(0, idx, normal)
+                    self.heel_forefoot[:, 2 * i].index_copy_(0, idx, normal - fore)
+                    self.heel_forefoot[:, 2 * i + 1].index_copy_(0, idx, fore)
+
+    def _apply_one_foot(self, g, i: int, body: int, bed, carrier) -> None:
+        d, device = self.sim.wp_data, self.sim.wp_device
+        wp.launch(
+            _read_carrier,
+            g.nworld,
+            inputs=[
+                g.envs_wp, body, self.root, d.xpos, d.xquat, d.xipos, d.subtree_com, d.cvel,
+                carrier.body_q, carrier.body_qd,
+            ],
+            device=device,
+        )
+        toe = g.moving_toes[i]
+        if toe is not None:
+            n = bed.column_count
+            wp.launch(
+                _lookup_plantar_lut, (g.nworld, n),
+                inputs=[
+                    g.envs_wp, toe.surface.qadr, toe.surface.q0, toe.lut_min, toe.lut_inv_step,
+                    toe.lut_max_bin, n, d.qpos, toe.lut_conn, toe.lut_gap, toe.lut_on_toe,
+                ],
+                outputs=[bed.bed.connection, bed.bed.top_gap, toe.on_toe], device=device,
+            )
+        bed.apply(carrier)
+        if toe is not None:
+            wp.launch_tiled(
+                _apply_toe_torque, dim=g.nworld, block_dim=128,
+                inputs=[g.envs_wp, toe.surface, n, toe.on_toe, toe.moment_arm, d.qpos, d.qvel,
+                        bed.bed.carried, bed.bed.carried_force,
+                        bed.bed.force_invalid, bed.bed.force_limited],
+                outputs=[d.qfrc_applied, self._invalid_wp, self._force_limited_wp], device=device,
+            )
+        wp.launch(
+            _write_wrench, g.nworld,
+            inputs=[g.envs_wp, body, i, self.dt, carrier.body_f, d.xfrc_applied, self._wrench_impulse_wp],
+            device=device,
+        )
+
     def apply(self, *, scoped: bool = False, sync_kinematics: bool = True, record_end_of_step: bool = True) -> None:
         m, d = self.sim.wp_model, self.sim.wp_data
-        device = self.sim.wp_device
         # The collector already shares its Warp stream with Torch during CUDA capture.
         stream_scope = (
             nullcontext() if scoped else wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(self.touch.device)))
@@ -1565,53 +1616,10 @@ class ShoeContact:
                 mjwarp.com_pos(m, d)
                 mjwarp.com_vel(m, d)
             for g in self._groups:
-                for i, (body, bed, carrier, normal) in enumerate(g.feet):
-                    wp.launch(
-                        _read_carrier,
-                        g.nworld,
-                        inputs=[
-                            g.envs_wp, body, self.root, d.xpos, d.xquat, d.xipos, d.subtree_com, d.cvel,
-                            carrier.body_q, carrier.body_qd,
-                        ],
-                        device=device,
-                    )
-                    toe = g.moving_toes[i]
-                    if toe is not None:
-                        n = bed.column_count
-                        wp.launch(
-                            _lookup_plantar_lut, (g.nworld, n),
-                            inputs=[
-                                g.envs_wp, toe.surface.qadr, toe.surface.q0, toe.lut_min, toe.lut_inv_step,
-                                toe.lut_max_bin, n, d.qpos, toe.lut_conn, toe.lut_gap, toe.lut_on_toe,
-                            ],
-                            outputs=[bed.bed.connection, bed.bed.top_gap, toe.on_toe], device=device,
-                        )
-                    bed.apply(carrier)
-                    if toe is not None:
-                        wp.launch_tiled(
-                            _apply_toe_torque, dim=g.nworld, block_dim=128,
-                            inputs=[g.envs_wp, toe.surface, n, toe.on_toe, toe.moment_arm, d.qpos, d.qvel,
-                                    bed.bed.carried, bed.bed.carried_force,
-                                    bed.bed.force_invalid, bed.bed.force_limited],
-                            outputs=[d.qfrc_applied, self._invalid_wp, self._force_limited_wp], device=device,
-                        )
-                    wp.launch(
-                        _write_wrench, g.nworld,
-                        inputs=[g.envs_wp, body, i, self.dt, carrier.body_f, d.xfrc_applied, self._wrench_impulse_wp],
-                        device=device,
-                    )
-                    if record_end_of_step:
-                        fore = (g.reaction[i] @ g.fore_mask[i]).squeeze(-1)
-                        if g.slice is not None:
-                            sl = g.slice
-                            self.touch[sl, 2 * i].copy_(normal)
-                            self.heel_forefoot[sl, 2 * i].copy_(normal - fore)
-                            self.heel_forefoot[sl, 2 * i + 1].copy_(fore)
-                        else:
-                            idx = g.envs_t
-                            self.touch[:, 2 * i].index_copy_(0, idx, normal)
-                            self.heel_forefoot[:, 2 * i].index_copy_(0, idx, normal - fore)
-                            self.heel_forefoot[:, 2 * i + 1].index_copy_(0, idx, fore)
+                for i, (body, bed, carrier, _) in enumerate(g.feet):
+                    self._apply_one_foot(g, i, body, bed, carrier)
+            if record_end_of_step:
+                self.record_end_of_step()
 
     def reset(self, ids: torch.Tensor, *, masked: bool = False) -> None:
         if masked:

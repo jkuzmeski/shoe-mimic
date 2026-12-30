@@ -1,9 +1,4 @@
-"""World model, policy (motion encoder + shared decoder), and critic (paper Table A.4).
-
-Port of supermimic_vibed's ``networks.py`` (github.com/zita-ch/supermimic_vibed, MIT). The world model
-predicts the body state; the muscle activations, the plant's actuator state, are integrated
-analytically (``mdp.muscle``), and the world model's action input is their substep-mean over the step.
-"""
+"""World model, policy (motion encoder + shared decoder), and critic for the v45-2b stack."""
 
 from __future__ import annotations
 
@@ -29,10 +24,7 @@ def mlp(inp: int, hidden: list[int], out: int, act=nn.ELU, layer_norm: bool = Fa
 
 
 class RunningNorm(nn.Module):
-    """Running mean/std normalizer; updated from data without gradients, frozen after ``max_count``.
-
-    ``no_sync`` (InstantTrack; the runner sets it from its cfg): the freeze test runs on the device (torch.where)
-    instead of a host-side ``if``, so an update never synchronizes."""
+    """Running mean/std normalizer; updated from data without gradients, frozen after ``max_count``."""
 
     def __init__(self, dim: int, max_count: float = 2e8, eps: float = 1e-2):
         super().__init__()
@@ -54,8 +46,7 @@ class RunningNorm(nn.Module):
             mask = valid.reshape(-1, 1)
             n = mask.sum()
             m = torch.where(mask, x, 0.0).sum(0) / n.clamp_min(1)
-            centered = torch.where(mask, x - m, 0.0)
-            v = centered.square().sum(0) / n.clamp_min(1)
+            v = torch.where(mask, x - m, 0.0).square().sum(0) / n.clamp_min(1)
         fin = torch.isfinite(m).all() & torch.isfinite(v).all() & (n > 0)
         tot = (self.count + n).clamp_min(1)
         delta = m - self.mean
@@ -82,33 +73,9 @@ class RunningNorm(nn.Module):
 AMP_DTYPE: torch.dtype | None = None
 
 
-def explore(a: torch.Tensor, sigma: float, dist: str = "gaussian") -> torch.Tensor:
-    """Exploration noise on excitations ``a`` in [0, 1] (the runner's ``action_noise`` / ``action_noise_dist``).
-
-    gaussian: ``a + N(0, sigma^2)`` clipped to [0, 1]. Clipping is not mean-preserving: at a policy's typical
-    near-silent excitations (a ~ 0.02) about 40 % of the draws fall below 0, and the executed excitation averages
-    about 2.7x the intended one.
-    beta: ``Beta(k a, k (1 - a))`` with ``k = 1 / (4 sigma^2) - 1``: mean exactly ``a``, variance ``a (1 - a) / (k + 1)``,
-    so the standard deviation is ``sigma`` at ``a = 0.5`` and shrinks towards the bounds, which it never leaves. Drawn
-    as ``X / (X + Y)`` from two Gamma variates; where both underflow (concentrations of ~1e-3 at a near 0 or 1) the
-    excitation stays ``a``, as it does at 0 and 1 exactly.
-    reflect: ``a + N(0, sigma^2)`` folded back into [0, 1] at both bounds (a triangle wave of period 2, so any number of
-    folds): the Gaussian's step sizes, never outside the box and no mass piled on 0 or 1. Not mean-preserving either:
-    at a = 0.02 the executed excitation averages 0.081 (clipping: 0.051), and 24 % of the draws exceed a + 0.1
-    (clipping: 16 %, Beta: 1.4 %)."""
-    if dist == "gaussian":
-        return (a + sigma * torch.randn_like(a)).clamp(0.0, 1.0)
-    if dist == "reflect":
-        x = torch.remainder(a.float() + sigma * torch.randn_like(a, dtype=torch.float32), 2.0)
-        return (1.0 - (1.0 - x).abs()).clamp(0.0, 1.0)
-    assert dist == "beta", dist
-    k = 1.0 / (4.0 * sigma * sigma) - 1.0
-    assert k > 0, "beta noise needs action_noise < 0.5"
-    a = a.float().clamp(0.0, 1.0)
-    x = torch._standard_gamma((k * a).clamp(min=1e-6))
-    y = torch._standard_gamma((k * (1.0 - a)).clamp(min=1e-6))
-    s = x + y
-    return torch.where((s > 0) & (a > 0) & (a < 1), x / s.clamp(min=1e-30), a).clamp(0.0, 1.0)
+def explore(a: torch.Tensor, sigma: float) -> torch.Tensor:
+    """Additive Gaussian exploration noise on excitations ``a`` in [0, 1]."""
+    return (a + sigma * torch.randn_like(a)).clamp(0.0, 1.0)
 
 
 def run_mlp(net: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -127,7 +94,6 @@ def _ogden_term(stretch: torch.Tensor, J: torch.Tensor, mu: torch.Tensor, alpha:
 
 
 def _add_human_inputs(net: nn.Sequential):
-    # Separate stream so enabling conditioning leaves the base networks' initialization intact.
     first = net[0]
     generator = torch.Generator(device=first.weight.device).manual_seed(45)
     extra = first.weight.new_empty(first.out_features, 7).normal_(std=0.001, generator=generator)
@@ -136,26 +102,30 @@ def _add_human_inputs(net: nn.Sequential):
 
 
 class WorldModel(nn.Module):
-    """Deterministic body dynamics S_{t+1} = f(S_t, act_t, act_{t+1}) predicting frame-local state increments,
-    with an auxiliary head for the foot touch of S_{t+1}. The activations before and after the step are inputs;
-    contacts are the only observation the analytic heads cannot compute.
+    """Semi-implicit body dynamics ``S_{t+1} = f(S_t, act_t, act_{t+1})`` with optional learned contact
+    head + analytical Digital Shoe Hyperfoam prior + residual contact prediction."""
 
-    ``structured`` (BlinkMimic's semi-implicit world model): the network predicts the velocity increments, and the
-    positions follow the old and new velocities as the simulator's semi-implicit Euler substeps make them, plus
-    small corrections the network predicts on top of that drift. ``dt`` is the control step and ``substeps`` its
-    physics substeps."""
-
-    def __init__(self, nq: int, num_muscles: int, num_touch: int, hidden=(2048, 2048, 2048), structured: bool = False,
-                 dt: float = 0.01, substeps: int = 5, *, shoe_contact: bool = False,
-                 contact_head: bool = False, contact_hidden=(256, 256), foot_kin: tuple | None = None,
-                 shoe_prior: tuple | None = None, contact_residual: bool = False, contact_dyn=None,
-                 mtp_idx: tuple[int, ...] = (), human: bool = False):  # fmt: skip
+    def __init__(
+        self,
+        nq: int,
+        num_muscles: int,
+        num_touch: int,
+        hidden=(2048, 2048, 2048),
+        structured: bool = False,
+        dt: float = 0.01,
+        substeps: int = 5,
+        *,
+        contact_head: bool = False,
+        contact_hidden=(256, 256),
+        foot_kin: tuple | None = None,
+        shoe_prior: tuple | None = None,
+        contact_residual: bool = False,
+        mtp_idx: tuple[int, ...] = (),
+        human: bool = False,
+    ):
         super().__init__()
-        assert not (shoe_contact and contact_head), "Choose either differentiable shoe_contact or learned contact_head"
         self.nq, self.num_touch = nq, num_touch
         self.structured, self.dt = structured, dt
-        # weight of the new velocity in the position drift: n semi-implicit substeps with a linearly changing velocity
-        # give sum_{k=1..n} (k / n) / n = (n + 1) / (2 n): 0.6 for 5 substeps (BlinkMimic: 0.625 for its 4)
         self.drift_w = (substeps + 1) / (2 * substeps)
         self.in_dim = 1 + 6 + 3 + 3 + 2 * nq + 2 * num_muscles
         self.out_dim = 3 + 3 + 3 + 3 + 2 * nq
@@ -163,23 +133,18 @@ class WorldModel(nn.Module):
         self.has_shoe_prior = bool(contact_head and shoe_prior is not None)
         self.contact_dim = (16 if self.has_shoe_prior else 10) if contact_head else 0
         self.contact_residual = bool(contact_head and self.has_shoe_prior and contact_residual)
-        self._contact_dyn = contact_dyn
-        self.has_contact_drift = bool(contact_head and contact_dyn is not None and self.contact_dim == 16)
-        extra_in = 12 if shoe_contact else self.contact_dim
-        if extra_in:
+        if self.contact_dim:
             first = self.net[0]
-            first.weight = nn.Parameter(nn.functional.pad(first.weight.detach(), (0, extra_in)))
-            first.in_features += extra_in
+            first.weight = nn.Parameter(nn.functional.pad(first.weight.detach(), (0, self.contact_dim)))
+            first.in_features += self.contact_dim
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
         if human:
             _add_human_inputs(self.net)
         self.in_norm = RunningNorm(self.in_dim)
-        self.out_norm = RunningNorm(self.out_dim, eps=1e-4)  # of the network's targets
-        # of the plain frame-local increments, the loss normalization (equal to out_norm unless structured)
+        self.out_norm = RunningNorm(self.out_dim, eps=1e-4)
         self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
         self.touch_norm = RunningNorm(num_touch)
-        self.register_buffer("_drift_cap", torch.tensor((120.0, 120.0, 120.0, 15.0, 15.0, 15.0) * 2), persistent=False)
         self.contact_head = contact_head
         if contact_head:
             assert foot_kin is not None, "contact_head requires foot_kin=(kin, foot_idx, sole_probes, all_bodies)"
@@ -192,6 +157,7 @@ class WorldModel(nn.Module):
             if self.has_shoe_prior:
                 from digital_shoe.column_bed import PLANTAR_RAY_MAX_GAP_M
                 from digital_shoe.material import SOLID_MODULUS_PA
+                from muscle_supermimic.tasks.tracking.mdp.shoe_contact import compute_shoe_prior_bounds
 
                 n_prior = len(shoe_prior)
                 if n_prior == 12:
@@ -213,7 +179,6 @@ class WorldModel(nn.Module):
                 rest, area, fore, gap0, arm_mtp = (promo(t, 3) for t in (rest, area, fore, gap0, arm_mtp))
                 com, p_axis, params = (promo(t, 3) for t in (com, p_axis, params))
                 ground_h, tilted = (promo(t, 2) for t in (ground_h, tilted))
-                # Explicit 10 ms prior rollouts cannot integrate the 0.5 ms substep 100 MPa hard-stop stably; cap to 2 MPa.
                 self._solid_modulus_pa = min(float(SOLID_MODULUS_PA), 2.0e6)
                 self._mtp_cutoff = float(PLANTAR_RAY_MAX_GAP_M)
                 self.register_buffer("shoe_anchors", anchors.clone())
@@ -228,8 +193,6 @@ class WorldModel(nn.Module):
                 self.register_buffer("shoe_arm_mtp", arm_mtp.clone(), persistent=False)
                 self.register_buffer("shoe_axis", p_axis.clone(), persistent=False)
                 self.register_buffer("shoe_tilted", tilted.clone(), persistent=False)
-                from muscle_supermimic.tasks.tracking.mdp.shoe_contact import compute_shoe_prior_bounds
-
                 self.register_buffer(
                     "shoe_bounds", compute_shoe_prior_bounds(anchors, area, gap0, arm_mtp), persistent=False
                 )
@@ -336,12 +299,7 @@ class WorldModel(nn.Module):
         max_strain = (strain * active.to(fn.dtype)).amax(-1).clamp(max=1.5)
         return torch.stack((fz, f_heel, f_fore, mx_h, my_h, area_frac, max_strain), dim=-1)
 
-    def _shoe_prior_features(self, Pf, Rf, Vf, Wf, H_t, q_mtp: torch.Tensor | None = None,
-                             shoe_id: torch.Tensor | None = None) -> torch.Tensor:
-        return self._shoe_prior_grid(Pf, Rf, Vf, Wf, H_t, q_mtp=q_mtp, shoe_id=shoe_id).permute(1, 0, 2, 3).flatten(1)
-
     def _prior_to_16(self, prior_grid: torch.Tensor) -> torch.Tensor:
-        """Convert mid-step Hyperfoam prior ``(2, B, 2, 7)`` to 16D physical contact impulse/load targets."""
         m = prior_grid[1]
         z = m.new_zeros(m.shape[0])
         r_imp = torch.stack((z, z, self.dt * 1000.0 * m[:, 0, 0], self.dt * 100.0 * m[:, 0, 3], self.dt * 100.0 * m[:, 0, 4], z), -1)
@@ -350,7 +308,6 @@ class WorldModel(nn.Module):
         return torch.cat((r_imp, l_imp, hf), -1)
 
     def contact_inputs_and_prior(self, S, act, act1, fk=None, shoe_id: torch.Tensor | None = None):
-        """Contact-head input features and, when ``contact_residual``, the analytical 16D prior targets."""
         P_b, R_b, V_b, W_b = self._foot_kin.forward(*S[:6], all_bodies=self._foot_all) if fk is None else fk
         r, l = self._foot_idx
         Pf, Rf, Vf, Wf = (torch.stack((X[:, r], X[:, l]), 1) for X in (P_b, R_b, V_b, W_b))
@@ -381,57 +338,36 @@ class WorldModel(nn.Module):
         return torch.cat(parts, dim=-1), prior_16
 
     def contact_inputs(self, S, act, act1, fk=None, shoe_id: torch.Tensor | None = None):
-        """Current heel/forefoot clearances and heading velocities, foot pitch, recent loading, shoe prior, and activations."""
         return self.contact_inputs_and_prior(S, act, act1, fk=fk, shoe_id=shoe_id)[0]
 
     @torch.no_grad()
     def update_norms(self, S, S1, contact: torch.Tensor | None = None, norms: dict | None = None, fk=None,
                      valid: torch.Tensor | None = None, shoe_id: torch.Tensor | None = None):
-        """Update transition normalizers (``norms`` dict for overlapped collector, or this model's own buffers)."""
         g = (lambda k: norms[k]) if norms is not None else (lambda k: getattr(self, k))
-        imp_h = None
         if self.contact_head and contact is not None:
             ci, prior_16 = self.contact_inputs_and_prior(S, S[6], S1[6], fk=fk, shoe_id=shoe_id)
             g("contact_in_norm").update(ci, valid)
             g("contact_norm").update(contact, valid)
             if self.contact_residual:
                 g("contact_res_norm").update(contact - prior_16, valid)
-            if self.has_contact_drift:
-                imp_h = contact[..., :12]
         g("in_norm").update(self.inputs(S, S[6], S1[6]), valid)
-        g("out_norm").update(self.targets(S, S1, contact_impulse_h=imp_h), valid)
+        g("out_norm").update(self.targets(S, S1), valid)
         g("inc_norm").update(WorldModel.increments(S, S1), valid)
         g("touch_norm").update(S1[7], valid)
 
     def contact(self, contact_c: torch.Tensor) -> torch.Tensor:
-        """Contact-head output -> physical heading-frame [R_J..., L_J..., R_heel, R_fore, L_heel, L_fore]."""
         return contact_c if self.contact_residual else contact_c * self.contact_norm.std() + self.contact_norm.mean
 
     def contact_force_xyz(self, S, contact_c: torch.Tensor) -> torch.Tensor:
-        """Predicted per-foot 3D ground reaction force [N], shape (..., 2, 3) in world (Fx, Fy, Fz)."""
         raw = self.contact(contact_c)
         imp_h = raw[..., :12].unflatten(-1, (2, 2, 3))[..., 0, :] if self.contact_dim == 16 else raw[..., :6].unflatten(-1, (2, 3))
         return mv3(yaw_mat(S[1])[..., None, :, :], imp_h) / self.dt
-
-    def contact_drift(self, S, impulse_h: torch.Tensor):
-        """Articulated-body velocity delta ``(gv_root, gw_root, gqd)`` implied by heading-frame foot impulses ``(B, 12)``."""
-        _, R, _, _, q, _ = S[:6]
-        # Smooth saturation above ~12 kN / 1.5 kN*m bounds out-of-distribution 10 ms imagination steps while staying invertible.
-        cap = self._drift_cap
-        Rt_H = mm3(R.transpose(-1, -2), yaw_mat(R))
-        imp_r = mv3(Rt_H[:, None], (cap * torch.tanh(impulse_h / cap)).unflatten(-1, (4, 3))).flatten(1)
-        with torch.no_grad():
-            mob = self._contact_dyn.mobility_root(q)
-        du = (mob @ imp_r.unsqueeze(-1)).squeeze(-1)
-        return du.split((3, 3, self.nq), dim=-1)
 
     def inputs(self, S, act, act1):
         return torch.cat((invariant_features(S), act, act1), -1)
 
     @staticmethod
     def increments(S, S1):
-        """Frame-local increments from S to S1: root position in the yaw frame, rotation vector, linear and angular
-        velocity in the root frame, joint positions and velocities."""
         p, R, v, w, q, qd = S[:6]
         p1, R1, v1, w1, q1, qd1 = S1[:6]
         H = yaw_mat(R)
@@ -449,35 +385,23 @@ class WorldModel(nn.Module):
         )
 
     def _drift(self, S, v1, w1, qd1):
-        """Semi-implicit position update implied by the old and new velocities, in the frames of the increments:
-        the yaw frame for the root position, the root frame for the rotation vector."""
         _, R, v, w, _, qd = S[:6]
         H = yaw_mat(R)
         a, b = self.dt * (1 - self.drift_w), self.dt * self.drift_w
         return mv3(H.transpose(-1, -2), a * v + b * v1), mv3(R.transpose(-1, -2), a * w + b * w1), a * qd + b * qd1
 
-    def targets(self, S, S1, contact_impulse_h: torch.Tensor | None = None):
-        """The regression targets: increments minus contact-impulse velocity drift and/or semi-implicit position drift."""
+    def targets(self, S, S1):
         inc = self.increments(S, S1)
-        if not self.structured and not (self.has_contact_drift and contact_impulse_h is not None):
+        if not self.structured:
             return inc
         dp, dth, dv, dw, dq, dqd = inc.split((3, 3, 3, 3, self.nq, self.nq), -1)
-        if self.has_contact_drift and contact_impulse_h is not None:
-            gv_c, gw_c, gqd_c = self.contact_drift(S, contact_impulse_h)
-            dv, dw, dqd = dv - gv_c, dw - gw_c, dqd - gqd_c
-        if self.structured:
-            gp, gth, gq = self._drift(S, S1[2], S1[3], S1[5])
-            dp, dth, dq = dp - gp, dth - gth, dq - gq
-        return torch.cat((dp, dth, dv, dw, dq, dqd), -1)
+        gp, gth, gq = self._drift(S, S1[2], S1[3], S1[5])
+        return torch.cat((dp - gp, dth - gth, dv, dw, dq - gq, dqd), -1)
 
-    def integrate(self, S, d, contact_impulse_h: torch.Tensor | None = None):
-        """Next body state from the denormalized network output ``d`` (the layout of ``targets``)."""
+    def integrate(self, S, d):
         p, R, v, w, q, qd = S[:6]
         H = yaw_mat(R)
         dp, dth, dv, dw, dq, dqd = d.split((3, 3, 3, 3, self.nq, self.nq), -1)
-        if self.has_contact_drift and contact_impulse_h is not None:
-            gv_c, gw_c, gqd_c = self.contact_drift(S, contact_impulse_h)
-            dv, dw, dqd = dv + gv_c, dw + gw_c, dqd + gqd_c
         v1 = v + mv3(R, dv)
         w1 = w + mv3(R, dw)
         qd1 = qd + dqd
@@ -486,57 +410,49 @@ class WorldModel(nn.Module):
             dp, dth, dq = dp + gp, dth + gth, dq + gq
         return (p + mv3(H, dp), mm3(R, so3_exp(dth)), v1, w1, q + dq, qd1)
 
-    def step(self, S, act, act1, wrench=None, *, residual=False, return_contact=False, fk=None,
-             shoe_id: torch.Tensor | None = None, context=None):
-        """-> (body state of S_{t+1}, its normalized touch prediction[, contact prediction])."""
+    def step(self, S, act, act1, *, return_contact=False, fk=None, shoe_id: torch.Tensor | None = None, context=None):
         x = self.in_norm(self.inputs(S, act, act1))
-        contact_out = imp_drift = None
-        if wrench is not None:
-            x = torch.cat((x, wrench), dim=-1)
-        elif self.contact_head:
+        contact_out = None
+        if self.contact_head:
+            ci, prior_16 = self.contact_inputs_and_prior(S, act, act1, fk=fk, shoe_id=shoe_id)
             if self.contact_residual:
-                ci, prior_16 = self.contact_inputs_and_prior(S, act, act1, fk=fk, shoe_id=shoe_id)
                 res_n = run_mlp(self.contact_net, self.contact_in_norm(ci))
                 contact_out = prior_16 + res_n * self.contact_res_norm.std() + self.contact_res_norm.mean
                 x = torch.cat((x, self.contact_norm(contact_out)), dim=-1)
-                if self.has_contact_drift:
-                    imp_drift = contact_out[..., :12]
             else:
-                contact_out = run_mlp(
-                    self.contact_net, self.contact_in_norm(self.contact_inputs(S, act, act1, fk=fk, shoe_id=shoe_id))
-                )
+                contact_out = run_mlp(self.contact_net, self.contact_in_norm(ci))
                 x = torch.cat((x, contact_out), dim=-1)
-                if self.has_contact_drift:
-                    imp_drift = self.contact(contact_out)[..., :12]
         if context is not None:
             x = torch.cat((x, context.detach().expand(x.shape[0], -1)), -1)
         y = run_mlp(self.net, x)
-        d = y[..., : self.out_dim] * self.out_norm.std()
-        if not residual:
-            d = d + self.out_norm.mean
-        body = self.integrate(S, d, contact_impulse_h=imp_drift)
+        d = y[..., : self.out_dim] * self.out_norm.std() + self.out_norm.mean
+        body = self.integrate(S, d)
         touch_n = y[..., self.out_dim :]
         return (body, touch_n, contact_out) if return_contact else (body, touch_n)
 
     def touch(self, touch_n: torch.Tensor) -> torch.Tensor:
-        """Normalized touch prediction -> touch (non-negative)."""
         return torch.relu(touch_n * self.touch_norm.std() + self.touch_norm.mean)
 
     @staticmethod
     def state_error(S_hat, S):
-        """Frame-local body-state error components (the layout of ``increments``)."""
         return WorldModel.increments(S, S_hat)
 
 
 class Policy(nn.Module):
-    """e = sigmoid(dec(enc(g), o_t)); deterministic, latent z in R^32 bounded by tanh.
+    """Goal encoder + observation decoder + optional 4D trainable human latent code."""
 
-    The decoder outputs excitation logits; the env action is the excitation in [0, 1].
-    """
-
-    def __init__(self, obs_dim: int, goal_dim: int, num_actions: int, enc_hidden=(2048, 1024, 512, 256),
-                 dec_hidden=(2048, 1024, 512, 256), z_dim: int = 32, init_excitation: float = 0.1,
-                 raw_output: bool = False, human_target=None):
+    def __init__(
+        self,
+        obs_dim: int,
+        goal_dim: int,
+        num_actions: int,
+        enc_hidden=(2048, 1024, 512, 256),
+        dec_hidden=(2048, 1024, 512, 256),
+        z_dim: int = 32,
+        init_excitation: float = 0.1,
+        raw_output: bool = False,
+        human_target=None,
+    ):
         super().__init__()
         self.raw_output = raw_output
         self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
@@ -552,7 +468,7 @@ class Policy(nn.Module):
             _add_human_inputs(self.dec)
             self.human_code = nn.Parameter(torch.zeros(4))
             self.register_buffer("human_target", torch.tensor(human_target, dtype=torch.float32))
-            self.register_buffer("human_input", (self.human_target - torch.tensor([15., 15., 0.])) / 5)
+            self.register_buffer("human_input", (self.human_target - torch.tensor([15.0, 15.0, 0.0])) / 5.0)
 
     def context(self):
         if self.human_code is None:
@@ -560,7 +476,6 @@ class Policy(nn.Module):
         return torch.cat((self.human_input, self.human_code.tanh()))
 
     def logits(self, obs: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
-        """obs: (B, obs_dim) the decoder observation; goal: (B, goal_dim) the encoder's reference-only goal."""
         z = torch.tanh(run_mlp(self.enc, self.goal_norm(goal)))
         inputs = (z, self.obs_norm(obs))
         if self.human_code is not None:
@@ -577,7 +492,6 @@ class Critic(nn.Module):
         super().__init__()
         self.net = mlp(in_dim, list(hidden), 1)
         self.norm = RunningNorm(in_dim)
-
         if human:
             _add_human_inputs(self.net)
 

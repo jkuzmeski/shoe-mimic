@@ -104,3 +104,32 @@ def test_length_moment_arms_matches_autograd():
         [torch.autograd.grad(Lg[:, i].sum(), qg, retain_graph=True)[0] for i in range(m.nu)], dim=1
     )
     torch.testing.assert_close(J_L, J_ref, atol=1e-6, rtol=1e-6)
+
+
+def test_length_moment_arms_warp_matches_torch_fwd_and_bwd():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Warp LMA test")
+    m = mshuman700.get_spec(locomotion=True, digital_shoes=True, passive_mtp=True).compile()
+    info = ModelInfo(m)
+    geo = MuscleGeometry(m, "cuda:0", torch.float32)
+    assert geo._wp_lma_args is not None
+    rng = np.random.default_rng(13)
+    q0 = torch.tensor(rng.uniform(info.q_lo * 0.7, info.q_hi * 0.7, (32, len(info.indep_ids))), dtype=torch.float32, device="cuda:0")
+    qd0 = torch.tensor(rng.normal(0, 1.5, q0.shape), dtype=torch.float32, device="cuda:0")
+    wL = torch.randn(32, m.nu, device="cuda:0")
+    wLd = torch.randn(32, m.nu, device="cuda:0")
+    wJL = torch.randn(32, m.nu, len(info.indep_ids), device="cuda:0")
+
+    q_ref, qd_ref = q0.clone().requires_grad_(True), qd0.clone().requires_grad_(True)
+    L_ref, Ld_ref, JL_ref = geo._length_moment_arms_torch(q_ref, qd_ref)
+    (L_ref * wL + Ld_ref * wLd).sum().add((JL_ref * wJL).sum()).backward()
+
+    q_wp, qd_wp = q0.clone().requires_grad_(True), qd0.clone().requires_grad_(True)
+    L_wp, Ld_wp, JL_wp = geo.length_moment_arms(q_wp, qd_wp)
+    (L_wp * wL + Ld_wp * wLd).sum().add((JL_wp * wJL).sum()).backward()
+
+    torch.testing.assert_close(L_wp, L_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(Ld_wp, Ld_ref, atol=5e-5, rtol=5e-5)
+    torch.testing.assert_close(JL_wp, JL_ref, atol=5e-5, rtol=5e-5)
+    torch.testing.assert_close(qd_wp.grad, qd_ref.grad, atol=5e-4, rtol=5e-4)
+    torch.testing.assert_close(q_wp.grad, q_ref.grad, atol=5e-3, rtol=5e-3)

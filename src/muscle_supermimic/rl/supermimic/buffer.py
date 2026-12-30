@@ -1,8 +1,4 @@
-"""Fixed-size GPU replay buffer of simulator transitions, laid out as (time, env).
-
-Port of supermimic_vibed's ``buffer.py``. Muscle-sized fields (700 activations, 700 excitations) are
-stored in fp16, and the action before a transition is read from the previous row instead of stored.
-"""
+"""Fixed-size GPU replay buffer of simulator transitions, laid out as (time, env)."""
 
 from __future__ import annotations
 
@@ -10,26 +6,35 @@ import torch
 
 
 class ReplayBuffer:
-    def __init__(self, T: int, N: int, body_dim: int, num_muscles: int, num_touch: int, device: str, *,
-                 shoe_state_dim: int = 0, contact_target_dim: int = 0, imp_state_dim: int = 0,
-                 cpu_fields: tuple[str, ...] = (), validate_transitions: bool = False,
-                 store_power: bool = False, store_lm: bool = False):  # fmt: skip
+    def __init__(
+        self,
+        T: int,
+        N: int,
+        body_dim: int,
+        num_muscles: int,
+        num_touch: int,
+        device: str,
+        *,
+        contact_target_dim: int = 0,
+        imp_state_dim: int = 0,
+        validate_transitions: bool = False,
+        store_power: bool = False,
+        store_lm: bool = False,
+    ):
         self.T, self.N, self.device = T, N, device
         f16 = torch.float16
         self.fields = {
-            "s": ((body_dim,), torch.float32),  # body state before the step
-            "act": ((num_muscles,), f16),  # muscle activations before the step
-            "touch": ((num_touch,), torch.float32),  # foot touch before the step
-            "a": ((num_muscles,), f16),  # excitation applied during the step
-            "s1": ((body_dim,), torch.float32),  # body state after the step (activations follow analytically)
-            "touch1": ((num_touch,), torch.float32),  # foot touch after the step
+            "s": ((body_dim,), torch.float32),
+            "act": ((num_muscles,), f16),
+            "touch": ((num_touch,), torch.float32),
+            "a": ((num_muscles,), f16),
+            "s1": ((body_dim,), torch.float32),
+            "touch1": ((num_touch,), torch.float32),
             "r": ((), torch.float32),
             "f": ((), torch.long),
             "ep_step": ((), torch.int32),
             "done": ((), torch.bool),
         }
-        if shoe_state_dim:
-            self.fields["shoe_state"] = ((shoe_state_dim,), torch.float32)
         if contact_target_dim:
             self.fields["contact"] = ((contact_target_dim,), torch.float32)
         if imp_state_dim:
@@ -40,48 +45,29 @@ class ReplayBuffer:
             self.fields["power"] = ((), torch.float32)
         if store_lm:
             self.fields["lm"] = ((num_muscles,), f16)
-        self.cpu_fields = frozenset(cpu_fields) & self.fields.keys()
-        pin = bool(self.cpu_fields) and str(device).startswith("cuda")
-        self.data = {
-            k: torch.zeros((T, N) + shape, dtype=dt, device="cpu" if k in self.cpu_fields else device,
-                           **({"pin_memory": True} if pin and k in self.cpu_fields else {}))
-            for k, (shape, dt) in self.fields.items()
-        }
+        self.data = {k: torch.zeros((T, N) + shape, dtype=dt, device=device) for k, (shape, dt) in self.fields.items()}
         self.ptr, self.size = 0, 0
-        # cuda_graph (BlinkMimic): device copies of ptr and size, so that sampling captured in a CUDA graph follows the
-        # write head and the fill level (uniform draws scaled by them instead of randint with host bounds: the same
-        # distribution, another random stream); use_device_ptr() switches them on
         self.ptr_t = self.size_t = None
-        # overlap_collect: sampling reads a snapshot of the write head and fill level (taken by snapshot() while no
-        # collection runs), so that updates running concurrently with a collection never see its writes; the fill
-        # level is capped at T - reserve, keeping the next `reserve` rows (the ones being overwritten) out of reach
         self.sample_ptr_t = self.sample_size_t = None
         self.reserve = 0
 
     def use_device_ptr(self):
-        assert not self.cpu_fields, "collect_graph add_device requires all replay fields on the simulator device"
         self.ptr_t = torch.full((), self.ptr, dtype=torch.long, device=self.device)
         self.size_t = torch.full((), self.size, dtype=torch.long, device=self.device)
 
     def use_sample_snapshot(self, reserve: int):
-        """Sample from snapshot() instead of the live write head (needs use_device_ptr). `reserve`: the most steps a
-        collection writes between two snapshots."""
         assert self.ptr_t is not None and 0 < reserve < self.T
         self.sample_ptr_t, self.sample_size_t = self.ptr_t.clone(), self.size_t.clone()
         self.reserve = reserve
         self.snapshot()
 
     def snapshot(self):
-        """The write head and fill level that sampling reads until the next snapshot (on the current stream)."""
         self.sample_ptr_t.copy_(self.ptr_t)
         self.sample_size_t.copy_(torch.clamp(self.size_t, max=self.T - self.reserve))
 
     def add(self, tr: dict):
         for k in self.fields:
-            if k in self.cpu_fields:
-                self.data[k][self.ptr].copy_(tr[k], non_blocking=False)
-            else:
-                self.data[k][self.ptr] = tr[k]
+            self.data[k][self.ptr] = tr[k]
         self.ptr = (self.ptr + 1) % self.T
         self.size = min(self.size + 1, self.T)
         if self.ptr_t is not None:
@@ -89,8 +75,6 @@ class ReplayBuffer:
             self.size_t.fill_(self.size)
 
     def add_device(self, tr: dict):
-        """add() at the device-side write head (collect_graph: capturable). Advances ptr_t / size_t on the device; the
-        host-side ptr / size are advanced by advance_host() after each replay."""
         row = self.ptr_t.view(1)
         for k in self.fields:
             self.data[k].index_copy_(0, row, tr[k].unsqueeze(0).to(self.data[k].dtype))
@@ -107,80 +91,60 @@ class ReplayBuffer:
         return self.size_t if self.size_t is not None else self.size
 
     def _randint(self, lo: int, hi, B: int) -> torch.Tensor:
-        """Uniform integers in [lo, hi), hi a host int or (device-side bounds) a 0-dim tensor."""
         if self.size_t is None:
             return torch.randint(lo, hi, (B,), device=self.device)
         n = hi - lo
         return lo + torch.minimum((torch.rand(B, device=self.device) * n).long(), n - 1)
 
     def _row(self, age: torch.Tensor) -> torch.Tensor:
-        """Map age-ordered time index (0 = oldest) to the storage row."""
         ptr = self.sample_ptr_t if self.sample_ptr_t is not None else self.ptr_t if self.ptr_t is not None else self.ptr
         return (ptr - self._size() + age) % self.T
 
-    def _get_field(self, k: str, age: torch.Tensor, env: torch.Tensor) -> torch.Tensor:
-        rows = self._row(age)
-        if k in self.cpu_fields:
-            return self.data[k][rows.cpu(), env.cpu()].to(self.device, non_blocking=True)
-        return self.data[k][rows, env]
-
     def _get(self, age: torch.Tensor, env: torch.Tensor, keys) -> dict:
-        out = {k: self._get_field(k, age, env) for k in keys}
+        rows = self._row(age)
+        out = {k: self.data[k][rows, env] for k in keys}
         for k in ("act", "a"):
             if k in out:
                 out[k] = out[k].float()
         return out
 
     def _last_action(self, age: torch.Tensor, env: torch.Tensor) -> torch.Tensor:
-        """The action that led into the state at ``age`` (zero at an episode start); needs age >= 1."""
         first = self.data["ep_step"][self._row(age), env] == 0
         prev = self.data["a"][self._row(age - 1), env].float()
         return torch.where(first.unsqueeze(-1), 0.0, prev)
 
-    def sample_windows(self, B: int, k: int):
-        """k-step windows; returns dict of (B, k, ...) tensors and a validity mask (B, k)."""
+    def sample_windows(self, B: int, k: int) -> dict:
+        """Sample ``B`` contiguous ``k``-step windows and their validity mask."""
         t0 = self._randint(0, self._size() - k + 1, B)
         env = torch.randint(0, self.N, (B,), device=self.device)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
-        keys = ("s", "act", "a", "s1", "touch1", "done") + (("contact",) if "contact" in self.fields else ())
-        if "valid" in self.fields:
-            keys += ("valid",)
-        if "power" in self.fields:
-            keys += ("power",)
+        keys = ("s", "act", "a", "s1", "touch1", "done")
+        for opt in ("contact", "valid", "power"):
+            if opt in self.fields:
+                keys += (opt,)
         out = self._get(ages, env.unsqueeze(-1).expand_as(ages), keys)
-        if "shoe_state" in self.fields:
-            out["shoe_state"] = self._get_field("shoe_state", t0, env)
+        r0 = self._row(t0)
         if "contact" in self.fields:
-            out["touch"] = self.data["touch"][self._row(t0), env]
+            out["touch"] = self.data["touch"][r0, env]
         if "lm" in self.fields:
-            out["lm0"] = self._get_field("lm", t0, env).float()
-        out["f0"] = self.data["f"][self._row(t0), env]
-        # transition j is valid if no episode ended at transitions 0..j-1
+            out["lm0"] = self.data["lm"][r0, env].float()
+        out["f0"] = self.data["f"][r0, env]
         d = out["done"].float()
         out["mask"] = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)
         if "valid" in out:
             out["mask"] = out["mask"] * out["valid"]
         return out
 
-    def sample_starts(self, B: int, hist: int, *, include_transition: bool = False):
-        """Start points for imagination plus their observation history (oldest first, clamped to the episode)."""
-        age = self._randint(max(hist, 1), self._size(), B)  # row 0 has no previous action
+    def sample_starts(self, B: int, *, include_transition: bool = False) -> dict:
+        """Sample ``B`` start states for imagination (age >= 1 so ``last_a`` exists)."""
+        age = self._randint(1, self._size(), B)
         env = torch.randint(0, self.N, (B,), device=self.device)
-        keys = ("s", "act", "touch", "f", "ep_step")
-        start = self._get(age, env, keys + (("a", "s1", "done") if include_transition else ()))
-        if "valid" in self.fields:
-            start["valid"] = self._get_field("valid", age, env)
-        if "shoe_state" in self.fields:
-            start["shoe_state"] = self._get_field("shoe_state", age, env)
-        if "imp_state" in self.fields:
-            start["imp_state"] = self.data["imp_state"][self._row(age), env]
+        keys = ("s", "act", "touch", "f", "ep_step") + (("a", "s1", "done") if include_transition else ())
+        for opt in ("valid", "imp_state"):
+            if opt in self.fields:
+                keys += (opt,)
+        start = self._get(age, env, keys)
         if "lm" in self.fields:
-            start["lm"] = self._get_field("lm", age, env).float()
+            start["lm"] = self.data["lm"][self._row(age), env].float()
         start["last_a"] = self._last_action(age, env)
-        back = torch.arange(hist - 1, -1, -1, device=self.device)  # hist-1 ... 0
-        back = torch.minimum(back.unsqueeze(0), start["ep_step"].long().unsqueeze(-1))  # stay inside the episode
-        hage = age.unsqueeze(-1) - back
-        henv = env.unsqueeze(-1).expand_as(hage)
-        hist_d = self._get(hage, henv, keys)
-        hist_d["last_a"] = self._last_action(hage, henv)
-        return start, hist_d
+        return start

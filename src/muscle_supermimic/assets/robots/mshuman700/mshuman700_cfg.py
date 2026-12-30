@@ -376,6 +376,7 @@ def get_spec(
                     geom.contype, geom.conaffinity = 1, 0
     if lock_hands:
         _lock_hands(spec)
+    _prune_unused_sites(spec)
     mtp_rad = np.deg2rad(MTP_AXIS_OBLIQUITY_DEG)
     s_mtp, c_mtp = float(np.sin(mtp_rad)), float(np.cos(mtp_rad))
     for side, sign in (("r", 1.0), ("l", -1.0)):
@@ -467,6 +468,23 @@ def _subtree_joints(m: mujoco.MjModel, roots) -> list[str]:
         if b in root_ids:
             out.append(m.joint(j).name)
     return out
+
+
+def _prune_unused_sites(spec: mujoco.MjSpec) -> None:
+    """Delete sites not referenced by any tendon, sensor, or site actuator (e.g. 2,486 dead upper-body sites in Locomotion)."""
+    m = spec.compile()
+    kept = set().union(*(_tendon_sites(m, t) for t in range(m.ntendon))) if m.ntendon else set()
+    for i in range(m.nsensor):
+        if m.sensor_objtype[i] == mujoco.mjtObj.mjOBJ_SITE and m.sensor_objid[i] >= 0:
+            kept.add(m.site(int(m.sensor_objid[i])).name)
+        if m.sensor_reftype[i] == mujoco.mjtObj.mjOBJ_SITE and m.sensor_refid[i] >= 0:
+            kept.add(m.site(int(m.sensor_refid[i])).name)
+    for act in spec.actuators:
+        if act.trntype == mujoco.mjtTrn.mjTRN_SITE and act.target:
+            kept.add(act.target)
+    for site in list(spec.sites):
+        if site.name not in kept:
+            spec.delete(site)
 
 
 def _tendon_sites(m: mujoco.MjModel, t: int) -> set[str]:

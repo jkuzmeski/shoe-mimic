@@ -292,7 +292,7 @@ def _verify_single_pilot_arm(
     elapsed_s = time.perf_counter() - t0
 
     # Check replay refill, iteration, sim_steps, save cadence, gradients, and finite learning.
-    min_warmup = max(runner.cfg.warmup_steps, runner.cfg.wm_window + runner.hist + 1)
+    min_warmup = max(runner.cfg.warmup_steps, runner.cfg.wm_window + 2)
     replay_refilled = runner.buffer is not None and int(runner.buffer.size) >= min_warmup
     iter_advanced = int(runner.it) == src_it + iterations
     delta_sim_steps = int(runner.sim_steps) - src_sim_steps

@@ -1455,7 +1455,7 @@ def test_critic_shoe_info_distinct_mirror_compat_and_grad(tmp_path):
         base_kw = dict(
             wm_hidden=(32,), enc_hidden=(32,), dec_hidden=(32,), critic_hidden=(16,),
             wm_contact_head=True, wm_shoe_prior=True, wm_shoe_material=True, wm_contact_residual=True,
-            wm_contact_drift=False, compile=False, amp="none", cuda_graph=False, collect_graph=False,
+            compile=False, amp="none", cuda_graph=False, collect_graph=False,
             horizon=2, pi_batch=2, wm_batch=2, wm_window=2, wm_batches=1, warmup_steps=4,
             critic_epochs=1, critic_minibatches=1,
         )
@@ -1477,8 +1477,7 @@ def test_critic_shoe_info_distinct_mirror_compat_and_grad(tmp_path):
         v_ab = r_on.critic(x_ab).detach()
         assert abs(float(v_ab[0] - v_ab[1])) > 1e-5, f"Expected distinct critic values for ShoeA vs ShoeB, got {v_ab}"
 
-        hist = r_on.obs_policy.init_history(StepCtx(S_same, f_ab, a0))
-        S1, a1, _, f1, _, x_step, _ = r_on._imag_step(S_same, hist, f_ab, a0)
+        S1, a1, f1, _, x_step, _ = r_on._imag_step(S_same, f_ab, a0)
         torch.testing.assert_close(x_step, x_ab, atol=1e-6, rtol=1e-6)
 
         # 4. End-to-end imagination forward+backward gradient flow through V(s_H) into policy parameters.
@@ -1522,7 +1521,7 @@ def test_critic_shoe_info_distinct_mirror_compat_and_grad(tmp_path):
         assert r_imp.imp_state_dim > 0
         assert int(r_imp.critic.norm.mean.shape[0]) == base_dim + CRITIC_SHOE_DIM + r_imp.imp_state_dim
         imp0 = (5.0 * torch.randn((2, r_imp.imp_state_dim), device="cuda:0")).requires_grad_(True)
-        x_imp_step = r_imp._imag_step(S_same, hist, f_ab, a0, imp0)[5]
+        x_imp_step = r_imp._imag_step(S_same, f_ab, a0, imp0)[4]
         x_imp_direct = r_imp._critic_input(S_same, f_ab, a0, imp0)
         torch.testing.assert_close(x_imp_step, x_imp_direct, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(

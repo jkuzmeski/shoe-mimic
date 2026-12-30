@@ -89,8 +89,8 @@ def test_sim_matches_analytic_heads(setup):
                 assert torch.equal(tc.func.analytic(runner.heads, StepCtx(S1, cmd.f), **p), tm.get_term(name)), name
         # observations: the manager's groups == the analytic groups on the same state
         ctx = cmd.obs_ctx()
-        torch.testing.assert_close(runner.obs_policy.assemble(None, ctx), obs["policy"], atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(runner.obs_goal.assemble(None, ctx), obs["goal"], atol=1e-6, rtol=0)
+        torch.testing.assert_close(runner.obs_policy.assemble(ctx), obs["policy"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(runner.obs_goal.assemble(ctx), obs["goal"], atol=1e-6, rtol=0)
     assert S1[7].sum() > 0  # the feet touch the ground
     assert m.num_frames > 0
 
@@ -104,10 +104,10 @@ def test_observation_follows_resets(setup):
     u.reset()
     for _ in range(3):
         env.step(torch.full((2, cmd.info.num_muscles), 0.1))
-    stale = runner.obs_policy.assemble(None, cmd.obs_ctx())
+    stale = runner.obs_policy.assemble(cmd.obs_ctx())
     obs, _ = u.reset(env_ids=torch.tensor([0], device=u.device))
     am = u.action_manager
-    fresh = runner.obs_policy.assemble(None, StepCtx(cmd.read_state(), cmd.f.clone(), am.action, am.prev_action))
+    fresh = runner.obs_policy.assemble(StepCtx(cmd.read_state(), cmd.f.clone(), am.action, am.prev_action))
     torch.testing.assert_close(obs["policy"], fresh, atol=1e-5, rtol=1e-5)
     assert not torch.allclose(obs["policy"][0], stale[0])  # env 0 did move to its reset state
 
@@ -129,7 +129,7 @@ def test_muscle_geometry_only_when_observed(setup, monkeypatch):
     env.step(torch.full((2, cmd.info.num_muscles), 0.1))  # no env resets: one observation
     side = "imagination"
     S, f, a = cmd.read_state(), cmd.f.clone(), u.action_manager.action.clone()
-    runner._imag_step(S, runner.obs_policy.init_history(StepCtx(S, f, a)), f, a)
+    runner._imag_step(S, f, a)
     assert calls == ([("sim", 2), ("imagination", 2)] if observed else [])
 
 
@@ -192,8 +192,7 @@ def test_imagined_critic_inputs(setup):
     env, runner = setup
     cmd = runner.cmd
     S, f, a = cmd.read_state(), cmd.f.clone(), env.unwrapped.action_manager.action.clone()
-    hist = runner.obs_policy.init_history(StepCtx(S, f, a))
-    x = runner._imag_step(S, hist, f, a)[-1]
+    x = runner._imag_step(S, f, a)[4]
     assert not x.requires_grad
     torch.testing.assert_close(x, runner._critic_input(S, f, a), atol=0, rtol=0)
 

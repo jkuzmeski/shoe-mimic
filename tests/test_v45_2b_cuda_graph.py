@@ -201,9 +201,7 @@ def test_v45_2b_eager_vs_cuda_graph_parity(tmp_path: Path):
         r_eager._prepare_human_graph_state()
         r_graph._prepare_human_graph_state()
         fixed_w = {k: v.clone() for k, v in r_eager.buffer.sample_windows(eager_cfg["wm_batch"], eager_cfg["wm_window"]).items()}
-        fixed_s, fixed_h = r_eager._paired_starts(eager_cfg["pi_batch"])
-        fixed_s = {k: v.clone() for k, v in fixed_s.items()}
-        fixed_h = {k: v.clone() for k, v in fixed_h.items()}
+        fixed_s = {k: v.clone() for k, v in r_eager._paired_starts(eager_cfg["pi_batch"]).items()}
 
         # Build an invalid paired batch (all transitions forced to clip 0 -> FR3 missing -> ok=False).
         dev0 = int((r_eager.dev_clip).nonzero(as_tuple=False)[0].item())
@@ -214,12 +212,11 @@ def test_v45_2b_eager_vs_cuda_graph_parity(tmp_path: Path):
         # Static input buffers read by both runners on every update so graph replay sees the exact same batches.
         w_buf = {k: v.clone() for k, v in fixed_w.items()}
         s_buf = {k: v.clone() for k, v in fixed_s.items()}
-        h_buf = {k: v.clone() for k, v in fixed_h.items()}
 
         for r in (r_eager, r_graph):
             r.buffer = r_eager.buffer
             r.buffer.sample_windows = lambda B, k, _w=w_buf: _w  # type: ignore[assignment]
-            r._paired_starts = lambda B, _s=s_buf, _h=h_buf: (_s, _h)  # type: ignore[assignment]
+            r._paired_starts = lambda B, _s=s_buf: _s  # type: ignore[assignment]
 
         wm_g, pi_g = r_graph.make_graphs()
         assert wm_g.warmup == 3 and pi_g.warmup == 3
@@ -347,14 +344,13 @@ def test_v45_2b_stateful_compliant_tendon_cuda_graph_and_parity(tmp_path: Path):
         r_g._prepare_human_graph_state()
         w_buf = {k: v.clone() for k, v in r_e.buffer.sample_windows(r_e.cfg.wm_batch, r_e.cfg.wm_window).items()}
         assert "lm0" in w_buf and "power" in w_buf
-        s_raw, h_raw = r_e._paired_starts(r_e.cfg.pi_batch)
+        s_raw = r_e._paired_starts(r_e.cfg.pi_batch)
         assert "lm" in s_raw
         s_buf = {k: v.clone() for k, v in s_raw.items()}
-        h_buf = {k: v.clone() for k, v in h_raw.items()}
         for r in (r_e, r_g):
             r.buffer = r_e.buffer
             r.buffer.sample_windows = lambda B, k, _w=w_buf: _w  # type: ignore[assignment]
-            r._paired_starts = lambda B, _s=s_buf, _h=h_buf: (_s, _h)  # type: ignore[assignment]
+            r._paired_starts = lambda B, _s=s_buf: _s  # type: ignore[assignment]
 
         wm_g, pi_g = r_g.make_graphs()
         for step in range(6):

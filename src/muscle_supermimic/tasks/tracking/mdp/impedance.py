@@ -615,6 +615,123 @@ def _fista_qp_autograd(ctx, g_u_out, _g_sum_abs):
 
 _fista_qp_fwd_op.register_autograd(_fista_qp_autograd, setup_context=_fista_qp_setup_context)
 
+
+@wp.func
+def _wp_fl_curve(ln: float) -> float:
+    if ln <= 0.5 or ln >= 1.9:
+        return 0.0
+    if ln <= 0.75:
+        x = (ln - 0.5) / 0.25
+        return 0.5 * x * x
+    if ln <= 1.0:
+        x = (1.0 - ln) / 0.25
+        return wp.max(1.0 - 0.5 * x * x, 0.0)
+    if ln <= 1.3:
+        x = (ln - 1.0) / 0.30
+        return wp.max(1.0 - 0.5 * x * x, 0.0)
+    x = (1.9 - ln) / 0.60
+    return 0.5 * x * x
+
+
+@wp.func
+def _wp_fp_curve(ln: float) -> float:
+    if ln <= 1.0:
+        return 0.0
+    if ln <= 1.6:
+        return (wp.exp(4.0 * wp.clamp(ln - 1.0, 0.0, 0.6) / 0.6) - 1.0) / 53.598150033144236
+    return 1.0 + 6.791038 * (ln - 1.6)
+
+
+@wp.kernel
+def _hill_bisect_fwd_kernel(
+    L: wp.array[float],
+    fv: wp.array[float],
+    a_eq: wp.array[float],
+    lm_u: wp.array[float],
+    l_opt: wp.array[float],
+    l_t_slack: wp.array[float],
+    sin_alpha0: wp.array[float],
+    eps0: wp.array[float],
+    M: int,
+    beta: float,
+    ln_inv_beta: float,
+    lm_star_out: wp.array[float],
+    dl_t_out: wp.array[float],
+):
+    tid = wp.tid()
+    m = tid - (tid // M) * M
+    lo_b = float(0.4)
+    hi_b = lm_u[tid]
+    l_val = L[tid]
+    fv_val = fv[tid]
+    a_val = a_eq[tid]
+    lo_m = l_opt[m]
+    lts_m = l_t_slack[m]
+    sa0_m = sin_alpha0[m]
+    eps0_m = eps0[m]
+    for _ in range(8):
+        mid = 0.5 * (lo_b + hi_b)
+        s_rat = wp.min(sa0_m / mid, 0.90)
+        cos_m = wp.sqrt(wp.max(1.0 - s_rat * s_rat, 0.01))
+        eps = (l_val - mid * lo_m * cos_m - lts_m) / lts_m
+        ft = float(0.0)
+        if eps > 0.0:
+            ft = wp.min(beta * (wp.exp(wp.min((eps / eps0_m) * ln_inv_beta, 3.5)) - 1.0), 2.5)
+        fm = (a_val * _wp_fl_curve(mid) * fv_val + _wp_fp_curve(mid)) * cos_m
+        if ft > fm:
+            lo_b = mid
+        else:
+            hi_b = mid
+    lm_s = 0.5 * (lo_b + hi_b)
+    s_rat = wp.min(sa0_m / lm_s, 0.90)
+    cos_s = wp.sqrt(wp.max(1.0 - s_rat * s_rat, 0.01))
+    fm_s = (a_val * _wp_fl_curve(lm_s) * fv_val + _wp_fp_curve(lm_s)) * cos_s
+    lm_star_out[tid] = lm_s
+    dl_t_out[tid] = lts_m * (eps0_m / ln_inv_beta) * wp.log(1.0 + wp.max(fm_s / beta, 0.0))
+
+
+@torch.library.custom_op("shoemimic::hill_bisect_fwd", mutates_args=())
+def _hill_bisect_fwd_op(
+    L: torch.Tensor,
+    fv: torch.Tensor,
+    a_eq: torch.Tensor,
+    lm_u: torch.Tensor,
+    l_opt: torch.Tensor,
+    l_t_slack: torch.Tensor,
+    sin_alpha0: torch.Tensor,
+    eps0: torch.Tensor,
+    beta: float,
+    ln_inv_beta: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    L_c = L.float().contiguous()
+    fv_c = fv.float().contiguous()
+    a_c = a_eq.float().contiguous()
+    lmu_c = lm_u.float().contiguous()
+    M = l_opt.shape[0]
+    lm_star = torch.empty_like(L_c)
+    dl_t = torch.empty_like(L_c)
+    dev = wp.device_from_torch(L_c.device)
+    st = _imp_warp_stream(dev, L_c.device)
+    wf1 = lambda t: wp.from_torch(t.reshape(-1), dtype=wp.float32, requires_grad=False)
+    wp.launch(
+        _hill_bisect_fwd_kernel,
+        dim=L_c.numel(),
+        inputs=[
+            wf1(L_c), wf1(fv_c), wf1(a_c), wf1(lmu_c),
+            wf1(l_opt), wf1(l_t_slack), wf1(sin_alpha0), wf1(eps0),
+            M, float(beta), float(ln_inv_beta),
+            wf1(lm_star), wf1(dl_t),
+        ],
+        stream=st,
+        device=dev,
+    )
+    return lm_star, dl_t
+
+
+@_hill_bisect_fwd_op.register_fake
+def _(L, fv, a_eq, lm_u, l_opt, l_t_slack, sin_alpha0, eps0, beta, ln_inv_beta):
+    return L.new_empty(L.shape, dtype=torch.float32), L.new_empty(L.shape, dtype=torch.float32)
+
 from muscle_supermimic.tasks.tracking.mdp.kinematics import SkeletonKinematics
 from muscle_supermimic.tasks.tracking.mdp.metabolics import (
     PLANTARFLEXOR_BASES,
@@ -1178,28 +1295,37 @@ class ImpedanceMuscleMapper:
         a_eq = torch.zeros_like(L) if act is None else act.clamp(0.0, 1.0)
 
         # 8-step monotonic bisection on lm in [0.4, lm_u] for series-elastic force equilibrium f_T(lm) = f_M(lm).
-        lo_b = torch.full_like(lm_u, 0.4)
-        hi_b = lm_u
         with torch.no_grad():
-            for _ in range(8):
-                mid = 0.5 * (lo_b + hi_b)
-                cos_m = torch.sqrt((1.0 - (sa0 / mid).clamp(max=0.90) ** 2).clamp(min=0.01))
-                eps = (L - mid * lo * cos_m - lts) / lts
-                ft = torch.where(
-                    eps > 0.0,
-                    (beta * (torch.exp(((eps / eps0) * ln_inv_beta).clamp(max=3.5)) - 1.0)).clamp(max=2.5),
-                    torch.zeros_like(eps),
+            if L.is_cuda and L.dtype == torch.float32:
+                global _WP_IMP_READY
+                if not _WP_IMP_READY:
+                    wp.init()
+                    _WP_IMP_READY = True
+                lm_star, dl_t = _hill_bisect_fwd_op(
+                    L, fv, a_eq, lm_u, lo, lts, sa0, self.tendon_eps0_vec, beta, ln_inv_beta
                 )
-                fm = (a_eq * _fl_curve(mid) * fv + _fp_curve(mid)) * cos_m
-                too_low = ft > fm
-                lo_b = torch.where(too_low, mid, lo_b)
-                hi_b = torch.where(too_low, hi_b, mid)
-        lm_star = 0.5 * (lo_b + hi_b)
+            else:
+                lo_b = torch.full_like(lm_u, 0.4)
+                hi_b = lm_u
+                for _ in range(8):
+                    mid = 0.5 * (lo_b + hi_b)
+                    cos_m = torch.sqrt((1.0 - (sa0 / mid).clamp(max=0.90) ** 2).clamp(min=0.01))
+                    eps = (L - mid * lo * cos_m - lts) / lts
+                    ft = torch.where(
+                        eps > 0.0,
+                        (beta * (torch.exp(((eps / eps0) * ln_inv_beta).clamp(max=3.5)) - 1.0)).clamp(max=2.5),
+                        torch.zeros_like(eps),
+                    )
+                    fm = (a_eq * _fl_curve(mid) * fv + _fp_curve(mid)) * cos_m
+                    too_low = ft > fm
+                    lo_b = torch.where(too_low, mid, lo_b)
+                    hi_b = torch.where(too_low, hi_b, mid)
+                lm_star = 0.5 * (lo_b + hi_b)
+                cos_s = torch.sqrt((1.0 - (sa0 / lm_star).clamp(max=0.90) ** 2).clamp(min=0.01))
+                fm_s = (a_eq * _fl_curve(lm_star) * fv + _fp_curve(lm_star)) * cos_s
+                dl_t = lts * self.tendon_coeff * torch.log1p((fm_s / beta).clamp(min=0.0))
         # Straight-through differentiable length sensitivity through L for smooth BPTT gradients.
-        cos_s = torch.sqrt((1.0 - (sa0 / lm_star).clamp(max=0.90) ** 2).clamp(min=0.01))
-        fm_s = (a_eq * _fl_curve(lm_star) * fv + _fp_curve(lm_star)) * cos_s
-        dl_t = lts * self.tendon_coeff * torch.log1p((fm_s / beta).clamp(min=0.0))
-        dx_d = (L - lts - dl_t.detach()).clamp(min=0.0) / lo
+        dx_d = (L - lts - dl_t).clamp(min=0.0) / lo
         lm_diff = torch.sqrt(dx_d * dx_d + sa0 * sa0 + 1e-12).clamp(0.4, 1.6)
         lm = lm_star + (lm_diff - lm_diff.detach())
         cos_a = torch.sqrt((1.0 - (sa0 / lm).clamp(max=0.90) ** 2).clamp(min=0.01))

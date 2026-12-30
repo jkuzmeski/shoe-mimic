@@ -1252,14 +1252,25 @@ def main():
                 if cal.resolve() != expected.resolve() or not expected.is_file():
                     parser.error(f"Expected v45 calibration at {expected}")
             for split, manifest in (("train", train_list), ("held-out", held_list)):
-                clips = [Path(p).resolve() for p in manifest.read_text().splitlines() if p.strip()]
+                def _norm_p(raw: str) -> Path:
+                    if os.name != "nt" and len(raw) >= 3 and raw[1] == ":" and raw[2] in ("\\", "/"):
+                        raw = "/mnt/" + raw[0].lower() + "/" + raw[3:].replace("\\", "/")
+                    return Path(raw).resolve()
+                clips = [_norm_p(p.strip()) for p in manifest.read_text().splitlines() if p.strip()]
                 if len(set(clips)) != len(clips) or {_clip_shoe_key(p) for p in clips} != {"fr3", "dev3"}:
                     parser.error(f"Expected unique clips from both shoes in {manifest}")
                 for clip in clips:
-                    if not clip.is_file() or not clip.is_relative_to(sdir / "calibrated_v45") or split not in clip.parts:
+                    if not clip.is_file() or split not in clip.parts or "calibrated_v45" not in clip.parts:
                         parser.error(f"Wrong v45 {split} clip: {clip}")
         fr3_cal = json.loads(fr3_cal_path.read_text(encoding="utf-8"))
         dev3_cal = json.loads(dev3_cal_path.read_text(encoding="utf-8"))
+        if os.name != "nt":
+            for cal in (fr3_cal, dev3_cal):
+                sm = cal.get("shoe_mount", {})
+                for k in ("right_artifact", "left_artifact", "right_plantar_mesh", "left_plantar_mesh"):
+                    v = sm.get(k)
+                    if isinstance(v, str) and len(v) >= 3 and v[1] == ":" and v[2] in ("\\", "/"):
+                        sm[k] = "/mnt/" + v[0].lower() + "/" + v[3:].replace("\\", "/")
         mode_tag = args.cal_tag if args.cal_tag else ("long" if use_long else "short")
         print(
             f"[Subject] {sdir.name} ({mode_tag}): FR3 cal={fr3_cal_path.parent.name}/{fr3_cal_path.name}, "

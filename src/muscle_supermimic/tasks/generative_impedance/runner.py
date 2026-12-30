@@ -147,7 +147,7 @@ class GenerativeImpedanceRunner(SuperMimicRunner):
         """Evaluate ``pi_mod`` and map impedance parameters via ``GenerativeImpedanceMapper``."""
         raw = pi_mod(obs, goal)
         if not pi_mod.raw_output:
-            u = networks.explore(raw, noise, self.cfg.action_noise_dist).to(raw.dtype) if noise > 0 else raw
+            u = networks.explore(raw, noise).to(raw.dtype) if noise > 0 else raw
             return (u, None) if return_imp_state else u
         assert self.impedance is not None
         if noise > 0:
@@ -163,7 +163,7 @@ class GenerativeImpedanceRunner(SuperMimicRunner):
         """Warm-start only the world model (weights + normalizers) from a compatible tracking checkpoint."""
         ck = torch.load(path, map_location=map_location or self.device, weights_only=False)
         ck_cfg = ck.get("cfg", {})
-        for key in ("wm_shoe_contact", "wm_shoe_impulse", "wm_contact_head", "wm_shoe_prior", "wm_shoe_material"):
+        for key in ("wm_contact_head", "wm_shoe_prior", "wm_shoe_material"):
             if key in ck_cfg and bool(ck_cfg[key]) != bool(getattr(self.cfg, key)):
                 raise ValueError(
                     f"World-model warm-start mismatch on {key}: checkpoint={ck_cfg[key]}, cfg={getattr(self.cfg, key)}"

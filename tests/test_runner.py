@@ -91,10 +91,11 @@ def test_multi_shoe_clip_matching_and_allocation():
 
 def test_multi_shoe_env_and_runner_physical_neural_sim(tmp_path):
     """End-to-end 2-env passive-MTP CUDA check with FR3 (917 cols) + Dev3 (944 cols), 50/50 split & WM material prior."""
+    import json
     import os
     from dataclasses import asdict
-    import json
     from pathlib import Path
+    import pytest
     import torch
 
     if not torch.cuda.is_available():
@@ -144,7 +145,7 @@ def test_multi_shoe_env_and_runner_physical_neural_sim(tmp_path):
             wm_window=4, pi_batch=4, horizon=2, compile=False, cuda_graph=True, collect_graph=True,
             overlap_collect=False, overlap_wm=False, empty_cache=False, log_interval=1, save_interval=100,
             fused_adam=True, no_sync=True, wm_mirror=0.0, wm_only_iters=0, wm_contact_head=True, wm_shoe_prior=True,
-            wm_shoe_material=True, wm_contact_residual=True, wm_contact_drift=False,
+            wm_shoe_material=True, wm_contact_residual=True,
         )
         runner = load_runner_cls(task)(env, rl, log_dir=str(tmp_path), device="cuda:0")
         cmd = runner.cmd

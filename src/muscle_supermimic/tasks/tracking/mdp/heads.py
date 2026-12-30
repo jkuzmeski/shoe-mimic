@@ -18,6 +18,8 @@ code labels simulator transitions (through the managers) and imagined ones (in t
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
@@ -279,8 +281,66 @@ class TrackingHeads:
         return 3 + 2 + 2 * self.n_tracked_joints
 
 
-# ---------------- analytic term implementations (signature: (heads, ctx, **params)) ----------------
-# MimicReward (use_mean_exp_reward=False): exp(-w_exp * mean squared error) per component
+# ---------------- declarative MDP term registry (single source of truth for env + imagination) ----------------
+REWARDS: dict[str, Callable] = {}
+TERMINATIONS: dict[str, Callable] = {}
+OBSERVATIONS: dict[str, Callable] = {}
+
+
+def _make_env_term(fn: Callable, *, ctx_attr: str, strip_soft_width: bool = False, name: str | None = None) -> Callable:
+    """Wrap an analytic ``(heads, ctx, **params)`` term into an mjlab ``(env, command_name, **params)`` term."""
+    sig = inspect.signature(fn)
+    extra = list(sig.parameters.values())[2:]
+    env_sig = inspect.Signature(
+        [
+            inspect.Parameter("env", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            inspect.Parameter("command_name", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            *extra,
+        ]
+    )
+
+    def _env_term(env, command_name: str, **kwargs) -> torch.Tensor:
+        if strip_soft_width:
+            kwargs.pop("soft_width", None)
+        cmd = env.command_manager.get_term(command_name)
+        return fn(cmd.heads, getattr(cmd, ctx_attr)(), **kwargs)
+
+    _env_term.__name__ = name or fn.__name__
+    _env_term.__qualname__ = fn.__qualname__
+    _env_term.__doc__ = fn.__doc__
+    _env_term.__signature__ = env_sig
+    _env_term.analytic = fn
+    return _env_term
+
+
+def reward(fn: Callable | None = None, *, name: str | None = None):
+    """Register a reward term ``fn(heads, ctx, **params) -> Tensor`` for both mjlab env and imagination."""
+    def deco(f: Callable) -> Callable:
+        key = name or f.__name__
+        f.env_term = _make_env_term(f, ctx_attr="transition_ctx", name=key)
+        REWARDS[key] = f
+        return f
+    return deco if fn is None else deco(fn)
+
+
+def termination(fn: Callable | None = None, *, name: str | None = None):
+    """Register a termination term ``fn(heads, ctx, **params) -> Tensor`` (hard in env, soft in imagination)."""
+    def deco(f: Callable) -> Callable:
+        key = name or f.__name__
+        f.env_term = _make_env_term(f, ctx_attr="transition_ctx", strip_soft_width=True, name=key)
+        TERMINATIONS[key] = f
+        return f
+    return deco if fn is None else deco(fn)
+
+
+def observation(fn: Callable | None = None, *, name: str | None = None):
+    """Register an observation term ``fn(heads, ctx, **params) -> Tensor`` for both mjlab env and imagination."""
+    def deco(f: Callable) -> Callable:
+        key = name or f.__name__
+        f.env_term = _make_env_term(f, ctx_attr="obs_ctx", name=key)
+        OBSERVATIONS[key] = f
+        return f
+    return deco if fn is None else deco(fn)
 
 
 def _deadzone(err: torch.Tensor, tol: float) -> torch.Tensor:
@@ -288,6 +348,7 @@ def _deadzone(err: torch.Tensor, tol: float) -> torch.Tensor:
     return (err.abs() - tol).clamp_min(0.0) if tol > 0.0 else err
 
 
+@reward
 def mimic_qpos(
     h: TrackingHeads, ctx: StepCtx, w_exp: float, controlled_only: bool = False, q_tol_rad: float = 0.0,
 ) -> torch.Tensor:
@@ -308,6 +369,7 @@ def mimic_qpos(
     return torch.exp(-w_exp * (e + rot_angle(h.motion.root_R[f], ctx.S[1])))
 
 
+@reward
 def mimic_passive_mtp(
     h: TrackingHeads, ctx: StepCtx, w_exp: float = 10.0, tol_rad: float = 0.0,
 ) -> torch.Tensor:
@@ -318,6 +380,7 @@ def mimic_passive_mtp(
     return torch.exp(-w_exp * (error ** 2).mean(-1))
 
 
+@reward
 def mimic_qvel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     f = ctx.f
     error = (h.ref_qd[f] - h.joints(ctx)[1])[..., h.tracked_joints]
@@ -325,6 +388,7 @@ def mimic_qvel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     return torch.exp(-w_exp * e)
 
 
+@reward
 def mimic_root_pos(
     h: TrackingHeads, ctx: StepCtx, w_exp: float, z_weight: float = 1.0, flight_z_weight: float = 0.0,
 ) -> torch.Tensor:
@@ -340,6 +404,7 @@ def mimic_root_pos(
     return torch.exp(-w_exp * sq)
 
 
+@reward
 def mimic_root_vel(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     """[R^T v, w body] (MuscleMimic calls the body-frame angular velocity of qvel global)."""
     Rp, qvel = h.pelvis(ctx)
@@ -357,12 +422,14 @@ def _forward_speed(h: TrackingHeads, ctx: StepCtx) -> tuple[torch.Tensor, torch.
     return forward, speed
 
 
+@reward
 def mimic_forward_speed(h: TrackingHeads, ctx: StepCtx, scale_mps: float = 1.0) -> torch.Tensor:
     """Track mean clip speed along its direction of travel, with configurable Cauchy width (m/s)."""
     forward, speed = _forward_speed(h, ctx)
     return (1.0 + ((forward - speed) / max(scale_mps, 1e-6)).square()).reciprocal()
 
 
+@reward
 def mimic_rpos(
     h: TrackingHeads, ctx: StepCtx, w_exp: float, calcn_forefoot_offset_m: float = 0.0, tol_m: float = 0.0,
 ) -> torch.Tensor:
@@ -379,6 +446,7 @@ def mimic_rpos(
     return torch.exp(-w_exp * (diff ** 2).mean((-1, -2)))
 
 
+@reward
 def mimic_rquat(
     h: TrackingHeads, ctx: StepCtx, w_exp: float, foot_weight: float = 1.0, tol_rad: float = 0.0,
 ) -> torch.Tensor:
@@ -393,6 +461,7 @@ def mimic_rquat(
     return torch.exp(-w_exp * sq.mean((-1, -2)))
 
 
+@reward
 def mimic_foot_ori(
     h: TrackingHeads, ctx: StepCtx, w_exp: float = 15.0, tol_rad: float = 0.0,
 ) -> torch.Tensor:
@@ -406,10 +475,12 @@ def mimic_foot_ori(
     return torch.exp(-w_exp * (angles ** 2).mean(-1))
 
 
+@reward
 def mimic_rvel_rot(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     return torch.exp(-w_exp * ((h.ref_rvel[ctx.f][..., :3] - h.sites(ctx)[2][..., :3]) ** 2).mean((-1, -2)))
 
 
+@reward
 def mimic_rvel_lin(h: TrackingHeads, ctx: StepCtx, w_exp: float) -> torch.Tensor:
     return torch.exp(-w_exp * ((h.ref_rvel[ctx.f][..., 3:] - h.sites(ctx)[2][..., 3:]) ** 2).mean((-1, -2)))
 
@@ -422,6 +493,7 @@ def _grf_reward(error: torch.Tensor, bw: float, scale_bw: float, wide_bw: float)
     return base
 
 
+@reward
 def mimic_grf(
     h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.5, wide_bw: float = 0.0, step_avg: bool = False,
     flight_zero: bool = False, flight_scale_bw: float = 0.0, tol_bw: float = 0.0,
@@ -446,6 +518,7 @@ def mimic_grf(
     return _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
 
 
+@reward
 def mimic_grf_xy(
     h: TrackingHeads, ctx: StepCtx, scale_bw: float = 0.25, wide_bw: float = 0.0, flight_zero: bool = False,
     flight_scale_bw: float = 0.0, tol_bw: float = 0.0,
@@ -474,12 +547,14 @@ def mimic_grf_xy(
     return _grf_reward(mean_sq, h.body_weight_n, scale_bw, wide_bw)
 
 
+@reward
 def muscle_effort(h: TrackingHeads, ctx: StepCtx, w_exp: float = 2.0) -> torch.Tensor:
     """Reward economical muscle activations in (0, 1] to curb unnatural landing co-contraction."""
     del h
     return torch.exp(-w_exp * ctx.S[6].square().mean(-1))
 
 
+@reward
 def metabolic_cost(
     h: TrackingHeads,
     ctx: StepCtx,
@@ -522,11 +597,13 @@ def _norm(x: torch.Tensor) -> torch.Tensor:
     return (x**2).sum(-1).add(1e-12).sqrt()  # finite gradient at 0
 
 
+@termination
 def bad_body_pos_dev(h: TrackingHeads, ctx: StepCtx, threshold: float, soft_width: float | None = None) -> torch.Tensor:
     """Mean distance between robot and reference site positions relative to the root (world frame)."""
     return _exceeds(_norm(h.ref_rpos[ctx.f] - h.sites(ctx)[0]).mean(-1), threshold, soft_width)
 
 
+@termination
 def bad_root_pos_dev(
     h: TrackingHeads, ctx: StepCtx, threshold: float, soft_width: float | None = None, z_only: bool = False,
 ) -> torch.Tensor:
@@ -539,6 +616,7 @@ def bad_root_pos_dev(
     return _exceeds(dist, threshold, soft_width)
 
 
+@termination
 def bad_root_ori_dev(h: TrackingHeads, ctx: StepCtx, threshold: float, soft_width: float | None = None) -> torch.Tensor:
     """Geodesic angle between robot and reference root orientations (heading included)."""
     return _exceeds(rot_angle(h.motion.root_R[ctx.f], ctx.S[1]), threshold, soft_width)
@@ -552,8 +630,28 @@ def passive_shoe_state_error(S) -> torch.Tensor:
     return torch.where(nonfinite, torch.inf, rate)
 
 
+@termination
 def bad_passive_shoe_state(h: TrackingHeads, ctx: StepCtx, soft_width: float | None = None) -> torch.Tensor:
     return _exceeds(passive_shoe_state_error(ctx.S), 1.0, soft_width)
+
+
+for _obs_name, _obs_attr in (
+    ("root_pos", "root_pos"),
+    ("joint_pos", "joint_pos"),
+    ("root_vel", "root_vel"),
+    ("joint_vel", "joint_vel"),
+    ("muscle_length", "muscle_length"),
+    ("muscle_velocity", "muscle_velocity"),
+    ("muscle_force", "muscle_force"),
+    ("muscle_excitation", "muscle_excitation"),
+    ("muscle_activation", "muscle_activation"),
+    ("touch", "touch"),
+    ("site_rpos", "site_rpos"),
+    ("site_rangles", "site_rangles"),
+    ("site_rvel", "site_rvel"),
+    ("motion_goal", "goal"),
+):
+    observation(name=_obs_name)(getattr(TrackingHeads, _obs_attr))
 
 
 def analytic(fn):

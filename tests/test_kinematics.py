@@ -89,3 +89,27 @@ def test_canonical_root_is_identity_at_rest(variant):
     x = lambda name: d.xpos[m.body(name).id]  # noqa: E731
     assert x("toes_r")[0] > x("calcn_r")[0] + 0.1 and x("femur_l")[1] > x("femur_r")[1] + 0.1
     assert x(tracked[0])[2] > x("toes_r")[2] + 0.7
+
+
+@pytest.mark.parametrize("variant", ["mshuman700-locked-hands", "myofullbody"])
+def test_fk_warp_matches_torch_fwd_and_bwd(variant):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Warp FK test")
+    model_fn, tracked = MODELS[variant]
+    m = model_fn()
+    info = ModelInfo(m)
+    kin = SkeletonKinematics(tracked, "cuda:0", m, dtype=torch.float32)
+    rng = np.random.default_rng(7)
+    p0, R0, v0, w0, q0, qd0 = _random_states(info, 32, rng)
+    for all_b in (False, True):
+        ins_ref = [torch.tensor(a, dtype=torch.float32, device="cuda:0", requires_grad=True) for a in (p0, R0, v0, w0, q0, qd0)]
+        ins_wp = [t.detach().clone().requires_grad_(True) for t in ins_ref]
+        out_ref = kin._forward_torch(*ins_ref, all_bodies=all_b)
+        out_wp = kin.forward(*ins_wp, all_bodies=all_b)
+        weights = [torch.randn_like(o) for o in out_ref]
+        sum((o * wt).sum() for o, wt in zip(out_ref, weights, strict=True)).backward()
+        sum((o * wt).sum() for o, wt in zip(out_wp, weights, strict=True)).backward()
+        for a, b in zip(out_wp, out_ref, strict=True):
+            torch.testing.assert_close(a, b, atol=2e-5, rtol=2e-5)
+        for a, b in zip(ins_wp, ins_ref, strict=True):
+            torch.testing.assert_close(a.grad, b.grad, atol=2e-4, rtol=2e-4)

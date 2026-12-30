@@ -15,7 +15,6 @@ def mshuman700_generative_impedance_rl_cfg() -> GenerativeImpedanceRunnerCfg:
         wm_contact_head=True,
         wm_shoe_prior=True,
         wm_contact_residual=True,
-        wm_contact_drift=True,
         impedance_action=True,
         impedance_tau_act=0.05,
         impedance_zeta=0.9,

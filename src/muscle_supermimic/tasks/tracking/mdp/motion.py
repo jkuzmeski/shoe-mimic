@@ -37,15 +37,22 @@ QPOS_WIDTH = {int(mujoco.mjtJoint.mjJNT_FREE): 7, int(mujoco.mjtJoint.mjJNT_BALL
               int(mujoco.mjtJoint.mjJNT_SLIDE): 1, int(mujoco.mjtJoint.mjJNT_HINGE): 1}  # fmt: skip
 
 
+def _compat_path(p: str) -> str:
+    if os.name != "nt" and len(p) >= 3 and p[1] == ":" and p[2] in ("\\", "/"):
+        return "/mnt/" + p[0].lower() + "/" + p[3:].replace("\\", "/")
+    return p
+
+
 def motion_files(path: str) -> list[str]:
     """The clip itself, every ``.npz`` under the directory (sorted), or the clips a ``.txt`` list names, one
     path per line relative to the list's directory (``#`` starts a comment)."""
+    path = _compat_path(path)
     if os.path.isdir(path):
         return sorted(glob.glob(os.path.join(path, "**", "*.npz"), recursive=True))
     if not path.endswith(".txt"):
         return [path]
     with open(path) as f:
-        lines = [line.split("#", 1)[0].strip() for line in f]
+        lines = [_compat_path(line.split("#", 1)[0].strip()) for line in f]
     base_dir = os.path.dirname(path)
     files = [line if os.path.isabs(line) else os.path.join(base_dir, line) for line in lines if line]
     missing = [f for f in files if not os.path.isfile(f)]

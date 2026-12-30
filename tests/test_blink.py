@@ -150,8 +150,7 @@ def setup():
               warmup_steps=20, wm_batch=16, wm_batches=2, pi_batch=8, horizon=4, log_interval=1, save_interval=1000,
               # the drop-in recipe (scripts/train_blink.sh), scaled down
               pi_ema=0.9, pi_opt="muon", wm_opt="muon", fused_adam=True, no_sync=True, wm_only_iters=0, pi_lr_mult=4.0,
-              lr_decay_ret=2.0, lr_decay_by=2, lr_decay_len=2, empty_cache=False, wm_structured=True, wm_mirror=0.5,
-              eprobe_share=0.15, eprobe_start=1, eprobe_every=2, eprobe_tile_s=0.5, eprobe_lead_s=(0.1, 0.2), eprobe_win_s=2.0)  # fmt: skip
+              lr_decay_ret=2.0, lr_decay_by=2, lr_decay_len=2, empty_cache=False, wm_structured=True, wm_mirror=0.5)  # fmt: skip
     runner = load_runner_cls(TASK)(env, rl, device="cpu")
     return env, runner
 
@@ -180,22 +179,6 @@ def test_reset_probs_move_fail_reset_before_the_failure_bins(setup):
     cmd.set_focus(None, 0.0)
 
 
-def test_focus_spreads_failures_over_the_window_before_them(setup):
-    _, runner = setup
-    m, nb = runner.motion, runner.motion.num_bins
-    win = round(runner.cfg.eprobe_win_s / runner.cmd.cfg.bin_seconds)
-    assert runner.focus_from_failures(torch.zeros(nb)) is None
-    fail = torch.zeros(nb)
-    b = nb - 1  # a failure in the last bin of the (only) clip
-    fail[b] = 2.0
-    q = runner.focus_from_failures(fail)
-    first = max(int((m.bin_clip == m.bin_clip[b]).nonzero().min()), b - win)
-    expect = torch.zeros(nb)
-    expect[first : b + 1] = 1.0 / (b + 1 - first)
-    torch.testing.assert_close(q, expect, atol=1e-6, rtol=0)
-    assert abs(float(q.sum()) - 1.0) < 1e-6
-
-
 def test_runner_with_the_recipe_learns_and_round_trips(setup, tmp_path):
     env, runner = setup
     u, c = env.unwrapped, runner.cfg
@@ -217,10 +200,9 @@ def test_runner_with_the_recipe_learns_and_round_trips(setup, tmp_path):
     assert all(abs(float(r["pi_lr"]) - float(r["lr"]) * float(r["pi_mult"])) < 1e-12 for r in rows)
     assert all(r["nonfinite"] == "0" for r in rows)
     # no-sync sampling: pi_batch valid starts
-    s, h = runner.sample_valid_starts(c.pi_batch)
+    s = runner.sample_valid_starts(c.pi_batch)
     m = runner.motion
     assert s["f"].shape == (c.pi_batch,) and (s["f"] + c.horizon <= m.clip_end[m.clip_id[s["f"]]]).all()
-    assert h["s"].shape[0] == c.pi_batch
     # an episode end feeds the reset statistics (bin_fix and fail_reset paths)
     cmd = runner.cmd
     bin_G0, bin_fail0 = cmd.bin_G.clone(), cmd.bin_fail.clone()
@@ -234,40 +216,16 @@ def test_runner_with_the_recipe_learns_and_round_trips(setup, tmp_path):
         torch.testing.assert_close(ck["pi"][k], avg[k], atol=0, rtol=0)
         torch.testing.assert_close(ck["pi_live"][k], live[k], atol=0, rtol=0)
     assert ck["ctrl"]["decay_at"] == 2 and ck["ctrl"]["nonfinite"] == 0
-    # the evaluation-guided resets swept once (iteration 2): the probe env exists, with one world per tile of the clip,
-    # its resets land on the frames asked for, and the sweep's failure fraction, the counts and the focus were saved
-    m, probe = runner.motion, runner.probe
-    assert probe is not None and probe["P"] == len(probe["tiles"]) and probe["cmd"] is not runner.cmd
-    assert int(m.clip_len[0]) // probe["tile"] <= probe["P"] <= int(m.clip_len[0]) // probe["tile"] + 1
-    assert 0.0 <= runner.probe_fail <= 1.0 and float(runner.ep_fail.sum()) >= 0
-    assert ck["ctrl"]["probe_fail"] == runner.probe_fail and torch.equal(ck["ctrl"]["ep_fail"], runner.ep_fail)
-    pcmd, pu = probe["cmd"], probe["env"].unwrapped
-    f0 = pcmd.fixed_frames
-    assert f0.shape == (probe["P"],) and (f0 <= probe["tiles"]).all() and (probe["tiles"] - f0 <= 20).all()
-    pu.reset(env_ids=torch.arange(probe["P"]))
-    assert torch.equal(pcmd.f, f0)
-    torch.testing.assert_close(pcmd.read_state()[0], m.root_p[f0], atol=1e-6, rtol=0)
-    for _ in range(3):  # the frame cap holds: f never passes a probe's stop
-        probe["env"].step(torch.full((probe["P"], runner.nm), 0.1))
-    assert (pcmd.f <= pcmd.f_cap).all()
-    if runner.cmd.focus_q is not None:
-        assert abs(float(runner.cmd.focus_q.sum()) - 1.0) < 1e-5 and runner.cmd.focus_share == 0.15
-        assert torch.equal(ck["ctrl"]["focus_q"], runner.cmd.focus_q)
     with torch.no_grad():
         for p in runner.pi_avg.module.parameters():
             p.add_(1.0)
     runner.load(ck_path, load_cfg={"actor": True})
     for k, v in runner.pi_avg.module.state_dict().items():
         torch.testing.assert_close(v, avg[k], atol=0, rtol=0)
-    # a full load restores the EMA state, the trigger, the counters and the focus, and training continues
+    # a full load restores the EMA state, the trigger, and the counters, and training continues
     runner._decay_at, runner._ema_n = None, 0
-    focus_q, focus_share = runner.cmd.focus_q, runner.cmd.focus_share
-    runner.cmd.set_focus(None, 0.0)
-    runner.ep_fail.zero_()
     runner.load(ck_path)
     assert runner._decay_at == 2 and runner._ema_n == 4 and runner.it == 4
-    assert torch.equal(runner.ep_fail, ck["ctrl"]["ep_fail"]) and runner.cmd.focus_share == focus_share
-    assert (focus_q is None and runner.cmd.focus_q is None) or torch.equal(runner.cmd.focus_q, focus_q)
     runner.learn(num_learning_iterations=2)
     assert runner.it == 6 and runner._ema_n == 6
     # the structured world model and the mirror were on: the increments' normalizer differs from the targets' one, and
@@ -286,49 +244,6 @@ def test_runner_with_the_recipe_learns_and_round_trips(setup, tmp_path):
     torch.save(old, os.path.join(tmp_path, "old.pt"))
     runner.load(os.path.join(tmp_path, "old.pt"))
     torch.testing.assert_close(runner.wm.inc_norm.mean, runner.wm.out_norm.mean, atol=0, rtol=0)
-
-
-def test_beta_exploration_noise_is_unbiased_and_stays_in_the_box():
-    from muscle_supermimic.rl.supermimic.networks import explore
-
-    torch.manual_seed(0)
-    a = torch.tensor([0.0, 1e-4, 0.02, 0.2, 0.5, 0.9, 1.0]).repeat(40000, 1)
-    x = explore(a, 0.1, "beta")
-    assert torch.isfinite(x).all() and (x >= 0).all() and (x <= 1).all()
-    k = 1 / (4 * 0.1**2) - 1  # 24: standard deviation 0.1 at 0.5
-    torch.testing.assert_close(x.mean(0), a[0], atol=2e-3, rtol=0)  # mean-preserving, also next to the bounds
-    torch.testing.assert_close(x.std(0), (a[0] * (1 - a[0]) / (k + 1)).sqrt(), atol=2e-3, rtol=0.02)
-    assert torch.equal(x[:, 0], a[:, 0]) and torch.equal(x[:, -1], a[:, -1])  # no noise at the bounds themselves
-    # the clipped Gaussian it replaces is biased upwards near 0
-    g = explore(a, 0.1, "gaussian")
-    assert float(g[:, 2].mean()) > 2 * 0.02
-
-
-def test_reflected_exploration_noise_folds_the_gaussian_into_the_box():
-    import math
-
-    from muscle_supermimic.rl.supermimic.networks import explore
-
-    torch.manual_seed(0)
-    a = torch.tensor([0.0, 0.02, 0.5, 0.95, 1.0]).repeat(200000, 1)
-    x = explore(a, 0.1, "reflect")
-    assert (x >= 0).all() and (x <= 1).all()
-    assert float((x == 0).float().mean()) < 1e-4 and float((x == 1).float().mean()) < 1e-4  # nothing piled on the bounds
-    # next to a bound: the folded normal |N(m, s^2)|, mean s sqrt(2/pi) exp(-m^2 / 2 s^2) + m erf(m / s sqrt(2))
-    s = 0.1
-
-    def folded(m):
-        return s * math.sqrt(2 / math.pi) * math.exp(-(m**2) / (2 * s**2)) + m * math.erf(m / (s * math.sqrt(2)))
-
-    assert abs(float(x[:, 0].mean()) - folded(0.0)) < 1e-3  # a = 0: the half-normal
-    assert abs(float(x[:, 1].mean()) - folded(0.02)) < 1e-3  # 0.081
-    assert abs(float(x[:, 3].mean()) - (1 - folded(0.05))) < 1e-3  # the upper bound mirrors the lower
-    assert abs(float(x[:, 4].mean()) - (1 - folded(0.0))) < 1e-3
-    # in the middle it is the plain Gaussian
-    assert abs(float(x[:, 2].mean()) - 0.5) < 1e-3 and abs(float(x[:, 2].std()) - 0.1) < 1e-3
-    # far outside the box (a large sigma) the triangle wave still lands inside
-    y = explore(torch.full((1000,), 0.5), 3.0, "reflect")
-    assert (y >= 0).all() and (y <= 1).all() and float(y.std()) > 0.2
 
 
 def test_sampling_from_a_snapshot_never_reaches_the_rows_being_written():
@@ -351,7 +266,7 @@ def test_sampling_from_a_snapshot_never_reaches_the_rows_being_written():
     def sampled():
         rows.clear()
         buf.sample_windows(400, 2)
-        buf.sample_starts(400, 1)
+        buf.sample_starts(400)
         return set(torch.cat(rows).tolist())
 
     ptr = buf.ptr
@@ -363,22 +278,6 @@ def test_sampling_from_a_snapshot_never_reaches_the_rows_being_written():
     assert sampled() == first  # sampling still reads the snapshot
     buf.snapshot()
     assert sampled() == set(range(T)) - {(ptr + reserve + i) % T for i in range(reserve)}
-
-
-def test_replay_samples_shoe_state_only_at_rollout_start():
-    from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
-
-    buf = ReplayBuffer(4, 2, body_dim=4, num_muscles=2, num_touch=1, device="cpu", shoe_state_dim=2)
-    tr = {k: torch.zeros((buf.N,) + shape, dtype=dt) for k, (shape, dt) in buf.fields.items()}
-    for step in range(6):
-        tr["s"][:, 0] = torch.tensor([step, step + 10])
-        tr["shoe_state"][:] = tr["s"][:, :1] + torch.tensor([1, 2])
-        buf.add(tr)
-    windows = buf.sample_windows(16, 2)
-    starts, history = buf.sample_starts(16, 1)
-    torch.testing.assert_close(windows["shoe_state"], windows["s"][:, 0, :1] + torch.tensor([1, 2]))
-    torch.testing.assert_close(starts["shoe_state"], starts["s"][:, :1] + torch.tensor([1, 2]))
-    assert "shoe_state" not in history
 
 
 def test_grf_curriculum_and_impedance_smoothing_buffer():
@@ -393,8 +292,8 @@ def test_grf_curriculum_and_impedance_smoothing_buffer():
     for step in range(5):
         tr["imp_state"][:] = float(step)
         buf.add(tr)
-    starts, history = buf.sample_starts(8, 1)
-    assert starts["imp_state"].shape == (8, 6) and "imp_state" not in history
+    starts = buf.sample_starts(8)
+    assert starts["imp_state"].shape == (8, 6)
 
     stub = SimpleNamespace(
         cfg=SuperMimicRunnerCfg(grf_warmup_iters=10, grf_curriculum_iters=20, grf_init_scale=0.25),
@@ -410,62 +309,3 @@ def test_grf_curriculum_and_impedance_smoothing_buffer():
     torch.testing.assert_close(stub.reward_w, torch.tensor([1.0, 1.25, 2.5]))
     SuperMimicRunner.update_reward_curriculum(stub, 40)
     torch.testing.assert_close(stub.reward_w, torch.tensor([1.0, 2.0, 4.0]))
-
-
-def test_wm_shoe_memory_offload_and_substep_checkpoint_parity():
-    from types import SimpleNamespace
-
-    import pytest
-
-    from muscle_supermimic.rl.supermimic.buffer import ReplayBuffer
-    from muscle_supermimic.tasks.tracking.mdp.shoe_contact import WorldModelShoeContact
-
-    buf = ReplayBuffer(4, 2, body_dim=4, num_muscles=2, num_touch=1, device="cpu",
-                       shoe_state_dim=3, cpu_fields=("shoe_state",))
-    assert buf.data["shoe_state"].device.type == "cpu"
-    with pytest.raises(AssertionError, match="collect_graph"):
-        buf.use_device_ptr()
-    tr = {k: torch.zeros((buf.N,) + shape, dtype=dt) for k, (shape, dt) in buf.fields.items()}
-    for step in range(5):
-        tr["s"][:, 0] = float(step)
-        tr["shoe_state"][:] = float(step + 10)
-        buf.add(tr)
-    w = buf.sample_windows(8, 2)
-    s, _ = buf.sample_starts(8, 1)
-    torch.testing.assert_close(w["shoe_state"][:, 0], w["s"][:, 0, 0] + 10.0)
-    torch.testing.assert_close(s["shoe_state"][:, 0], s["s"][:, 0] + 10.0)
-
-    B, nq = 2, 3
-    dyn = SimpleNamespace(mobility=lambda R, q: torch.ones(B, 6 + nq, 12) * 0.05)
-
-    def make_wm(chunk: int):
-        obj = SimpleNamespace(
-            substeps=5, dt=0.002, ckpt_chunk=chunk, dynamics=dyn,
-            contact_step=lambda S, st: (
-                torch.cat((S[2][:, None, :].expand(-1, 2, 3) + st[..., :3], -S[5][:, None, :3].expand(-1, 2, 3)), -1),
-                st * 0.9 + 0.1 * S[0][:, None, :1].expand_as(st) + 0.05 * S[4][:, None, :1].expand_as(st),
-            ),
-        )
-        obj._advance_chunk = WorldModelShoeContact._advance_chunk.__get__(obj)
-        obj.advance_impulse = WorldModelShoeContact.advance_impulse.__get__(obj)
-        return obj
-
-    def run_case(chunk: int):
-        torch.manual_seed(0)
-        p = torch.randn(B, 3, requires_grad=True)
-        R = torch.eye(3).expand(B, 3, 3).clone().requires_grad_(True)
-        v = torch.randn(B, 3, requires_grad=True)
-        w0 = torch.randn(B, 3, requires_grad=True)
-        q = torch.randn(B, nq, requires_grad=True)
-        qd = torch.randn(B, nq, requires_grad=True)
-        free = tuple(x + 0.02 * torch.randn_like(x) for x in (p, R, v, w0, q, qd))
-        st0 = torch.randn(B, 2, 6, requires_grad=True)
-        out, st1, grf = make_wm(chunk).advance_impulse((p, R, v, w0, q, qd), free, st0, return_grf=True)
-        loss = sum(x.square().sum() for x in (*out, st1, grf))
-        loss.backward()
-        return (*out, st1, grf, p.grad, v.grad, q.grad, qd.grad, st0.grad)
-
-    ref = run_case(0)
-    chk = run_case(2)
-    for a, b in zip(ref, chk, strict=True):
-        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)

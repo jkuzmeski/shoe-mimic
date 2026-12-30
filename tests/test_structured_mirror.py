@@ -34,27 +34,6 @@ def test_integrate_inverts_targets(structured):
         torch.testing.assert_close(t, inc, atol=0, rtol=0)
 
 
-def test_world_model_conditions_body_transition_on_shoe_wrench():
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(0)
-        baseline = WorldModel(2, 1, 4, hidden=(8,))
-        torch.manual_seed(0)
-        shod = WorldModel(2, 1, 4, hidden=(8,), shoe_contact=True)
-    torch.testing.assert_close(shod.net[0].weight[:, :-12], baseline.net[0].weight)
-    assert shod.net[0].weight[:, -12:].count_nonzero() == 0
-
-    S = _state(4, 2, torch.Generator().manual_seed(1))
-    act = torch.zeros(4, 1)
-    wrench = torch.ones(4, 12, requires_grad=True)
-    with torch.no_grad():
-        shod.net[0].weight[0, -12] = 1
-        shod.net[-1].weight[0, 0] = 1
-    body, _ = shod.step(S, act, act, wrench)
-    (grad,) = torch.autograd.grad(body[0].square().sum(), wrench)
-    assert torch.isfinite(grad).all()
-    assert grad[:, 0].abs().max() > 0
-
-
 def test_world_model_contact_head_conditions_and_mirror_equivalence(mirror):
     mr, kin, geo = mirror
     tracked = [kin.body_names[i] for i in kin.tracked_idx]
@@ -160,7 +139,7 @@ def test_world_model_contact_head_shoe_prior_physics_grads_and_mirror(mirror):
     Vf = torch.zeros(1, 2, 3)
     Wf = torch.zeros(1, 2, 3)
     H_t = torch.eye(3).unsqueeze(0)
-    prior = head._shoe_prior_features(Pf, Rf, Vf, Wf, H_t)
+    prior = head._shoe_prior_grid(Pf, Rf, Vf, Wf, H_t).permute(1, 0, 2, 3).flatten(1)
     assert prior.shape == (1, 28)
     expected_p = float(hyperfoam_pressure_numpy(0.25, 1.5e5, 8.0, 2.0e4, -0.5, 0.0, 1.0, 0.05))
     expected_fn = expected_p * 1e-3
@@ -298,9 +277,7 @@ def test_mirror_maps_are_symmetric_involutions(mirror):
         assert torch.isclose(qm[names.index(partner_name(name))] - q0[names.index(partner_name(name))], torch.tensor(sign * 0.3)), name
 
 
-def test_world_model_contact_residual_and_mobility_drift(mirror):
-    from muscle_supermimic.tasks.tracking.mdp.kinematics import ShoeImpulseDynamics
-
+def test_world_model_contact_residual(mirror):
     mr, kin, geo = mirror
     tracked = [kin.body_names[i] for i in kin.tracked_idx]
     all_b = not all(n in tracked for n in ("calcn_r", "calcn_l"))
@@ -319,25 +296,23 @@ def test_world_model_contact_residual_and_mobility_drift(mirror):
         torch.zeros(2),
         torch.tensor([[1.5e5, 8.0, 2.0e4, -0.5, 0.0, 1.0, 0.05, -1.0, 0.0]]).expand(2, 9).clone(),
     )
-    dyn = ShoeImpulseDynamics(kin.info.m, "cpu")
     nq, nm = kin.num_q, geo.num_muscles
     wm = WorldModel(
         nq, nm, 4, hidden=(8,), structured=True, dt=0.01, substeps=5,
         contact_head=True, contact_hidden=(16,), foot_kin=(kin, foot_idx, probes, all_b),
-        shoe_prior=shoe_prior, contact_residual=True, contact_dyn=dyn,
+        shoe_prior=shoe_prior, contact_residual=True,
     )
-    assert wm.contact_residual and wm.has_contact_drift
+    assert wm.contact_residual
 
     gen = torch.Generator().manual_seed(5)
     S = _state(4, nq, gen)
     S1 = _state(4, nq, gen)
-    imp_h = torch.randn(4, 12, generator=gen) * 5.0
-    t = wm.targets(S, S1, contact_impulse_h=imp_h)
-    S1_hat = wm.integrate(S, t, contact_impulse_h=imp_h)
+    t = wm.targets(S, S1)
+    S1_hat = wm.integrate(S, t)
     for a, b in zip(S1_hat, S1, strict=True):
         torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
 
-    # Zero-init contact_net: physical contact output equals analytical prior (+ residual mean) and drives drift
+    # Zero-init contact_net: physical contact output equals analytical prior (+ residual mean)
     act = torch.rand(4, nm, generator=gen)
     touch = torch.zeros(4, 4)
     S_hit = ((S[0] * torch.tensor([1.0, 1.0, 0.01])).detach().requires_grad_(True), *S[1:], act, touch)
