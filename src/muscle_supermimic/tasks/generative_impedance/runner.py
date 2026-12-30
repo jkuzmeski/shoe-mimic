@@ -143,8 +143,10 @@ class GenerativeImpedanceRunner(SuperMimicRunner):
         noise: float = 0.0,
         imp_state: torch.Tensor | None = None,
         return_imp_state: bool = False,
+        raw_noise: torch.Tensor | None = None,
     ):
         """Evaluate ``pi_mod`` and map impedance parameters via ``GenerativeImpedanceMapper``."""
+        del raw_noise
         raw = pi_mod(obs, goal)
         if not pi_mod.raw_output:
             u = networks.explore(raw, noise).to(raw.dtype) if noise > 0 else raw
@@ -154,8 +156,7 @@ class GenerativeImpedanceRunner(SuperMimicRunner):
             raw = raw + noise * torch.randn_like(raw)
         m = self.motion
         f1 = torch.minimum(f + 1, m.clip_end[m.clip_id[f]])
-        imp = self._imp_call if (self._imp_call is not None and torch.is_grad_enabled()) else self.impedance
-        u, next_imp = imp(S, f1, raw, imp_state=imp_state, return_state=True)
+        u, next_imp = self.impedance(S, f1, raw, imp_state=imp_state, return_state=True)
         u = u.to(raw.dtype)
         return (u, next_imp) if return_imp_state else u
 

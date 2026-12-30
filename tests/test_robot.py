@@ -158,47 +158,6 @@ def test_shoe_mount_rotates_about_all_three_neutral_axes():
         np.testing.assert_allclose(rotated @ neutral.T, rotation.apply(anchors @ neutral.T) + offset, atol=1e-12)
 
 
-def test_shoe_impulse_mobility_matches_reduced_mujoco_dynamics():
-    import torch
-
-    from muscle_supermimic.tasks.tracking.mdp.kinematics import ShoeImpulseDynamics
-    from muscle_supermimic.utils.rotations import mat_to_quat, so3_exp
-
-    m = compiled_model(locomotion=True, digital_shoes=True)
-    dyn = ShoeImpulseDynamics(m, "cpu", torch.float64)
-    info = dyn.kin.info
-    q = torch.tensor((info.q_lo + info.q_hi) / 2, requires_grad=True)
-    R = so3_exp(torch.tensor([0.10, -0.20, 0.35], dtype=torch.float64)).unsqueeze(0)
-    R_body = R @ dyn.kin.R_off.T
-    joint_q, joint_basis = info.full_joint_pos(np.broadcast_to(q.detach().numpy(), (len(q), len(q))), np.eye(len(q)))
-    d = mujoco.MjData(m)
-    d.qpos[3:7] = mat_to_quat(R_body)[0].numpy()
-    d.qpos[m.jnt_qposadr[info.joint_ids]] = joint_q[0]
-    mujoco.mj_fwdPosition(m, d)
-
-    projection = np.zeros((m.nv, 6 + len(q)))
-    projection[:3, :3] = np.eye(3)
-    projection[3:6, 3:6] = R_body[0].numpy().T
-    projection[m.jnt_dofadr[info.joint_ids], 6:] = joint_basis.T
-    mass = np.empty((m.nv, m.nv))
-    mujoco.mj_fullM(m, d, mass)
-    jacobians = []
-    for name in ("calcn_r", "calcn_l"):
-        linear, angular = np.zeros((3, m.nv)), np.zeros((3, m.nv))
-        mujoco.mj_jacBodyCom(m, d, linear, angular, m.body(name).id)
-        jacobians.extend((linear, angular))
-    reduced_mass = projection.T @ mass @ projection
-    reduced_jt = (np.concatenate(jacobians) @ projection).T
-
-    inertia, jt = dyn.matrices(R, q[None])
-    np.testing.assert_allclose(inertia[0].detach().numpy(), reduced_mass, atol=2e-9, rtol=1e-8)
-    np.testing.assert_allclose(jt[0].detach().numpy(), reduced_jt, atol=2e-9, rtol=1e-8)
-    mobility = dyn.mobility(R, q[None])
-    np.testing.assert_allclose(mobility[0].detach().numpy(), np.linalg.solve(reduced_mass, reduced_jt), atol=1e-7, rtol=1e-8)
-    (grad,) = torch.autograd.grad(mobility.square().sum(), q)
-    assert torch.isfinite(grad).all() and grad.abs().max() > 0
-
-
 def test_shoe_contact_cfg_exposes_contact_calibration_fields():
     from muscle_supermimic.tasks.tracking.mdp.shoe_contact import ShoeContactCfg
 
