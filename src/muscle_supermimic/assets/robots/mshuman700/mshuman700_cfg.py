@@ -349,6 +349,7 @@ def get_spec(
     digital_shoes: bool = False,
     subject_scale: SubjectScale | str | Path | dict | None = None,
     passive_mtp: bool = False,
+    prune_headless: bool = False,
 ) -> mujoco.MjSpec:
     if locomotion and lock_hands:
         raise ValueError("The locomotion model already has fixed hands")
@@ -425,6 +426,10 @@ def get_spec(
         if not locomotion:
             raise ValueError("Subject anthropometric scaling requires the locomotion model")
         _apply_subject_scale(spec, resolved_scale)
+    if prune_headless:
+        if not locomotion:
+            raise ValueError("Headless body/geom pruning requires the locomotion model")
+        _prune_headless_locomotion(spec)
     return spec
 
 
@@ -468,6 +473,156 @@ def _subtree_joints(m: mujoco.MjModel, roots) -> list[str]:
         if b in root_ids:
             out.append(m.joint(j).name)
     return out
+
+
+def _prune_headless_locomotion(spec: mujoco.MjSpec) -> None:
+    """Merge welded zero-DoF bodies into their nearest moving ancestor and strip visual-only geoms.
+
+    Preserves exact composite mass, COM, inertia tensor, tendon sites/wrap geoms, and colliding geoms
+    while collapsing MS-Human-700-Locomotion from 81 bodies / 348 geoms / depth 31 to 14 bodies / 46 geoms / depth 6.
+    """
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_kinematics(m, d)
+
+    # Keep all geoms used for collision, tendon wrapping, sensors, or equalities.
+    kept_geoms: set[int] = {
+        g for g in range(m.ngeom) if m.geom_contype[g] or m.geom_conaffinity[g]
+    }
+    for k in range(m.nwrap):
+        if m.wrap_type[k] in (mujoco.mjtWrap.mjWRAP_SPHERE, mujoco.mjtWrap.mjWRAP_CYLINDER):
+            kept_geoms.add(int(m.wrap_objid[k]))
+    for i in range(m.nsensor):
+        if m.sensor_objtype[i] == mujoco.mjtObj.mjOBJ_GEOM and m.sensor_objid[i] >= 0:
+            kept_geoms.add(int(m.sensor_objid[i]))
+        if m.sensor_reftype[i] == mujoco.mjtObj.mjOBJ_GEOM and m.sensor_refid[i] >= 0:
+            kept_geoms.add(int(m.sensor_refid[i]))
+
+    # Keep world, every body with a joint, and the foot/leg bodies referenced by sensors/commands.
+    jnt_bodies = {int(m.jnt_bodyid[j]) for j in range(m.njnt)}
+    always_keep_names = {
+        "world", "pelvis",
+        "femur_r", "tibia_r", "talus_r", "calcn_r", "toes_r", "patella_r",
+        "femur_l", "tibia_l", "talus_l", "calcn_l", "toes_l", "patella_l",
+    }
+    kept_bodies: set[int] = {0} | jnt_bodies
+    for b in range(1, m.nbody):
+        if m.body(b).name in always_keep_names:
+            kept_bodies.add(b)
+    # Any ancestor of a kept body must also be kept so the kinematic tree stays connected.
+    for b in list(kept_bodies):
+        p = int(m.body_parentid[b])
+        while p not in kept_bodies:
+            kept_bodies.add(p)
+            p = int(m.body_parentid[p])
+
+    # Map every welded body to its nearest kept ancestor.
+    merged_into: dict[int, list[int]] = {b: [] for b in kept_bodies if b != 0}
+    welded_to_target: dict[int, int] = {}
+    for b in range(1, m.nbody):
+        if b in kept_bodies:
+            continue
+        anc = int(m.body_parentid[b])
+        while anc not in kept_bodies:
+            anc = int(m.body_parentid[anc])
+        if anc == 0:
+            continue
+        welded_to_target[b] = anc
+        merged_into[anc].append(b)
+
+    # Snapshot exact compiled mass/COM/inertia of every kept body (+ welded descendants) BEFORE deleting geoms.
+    eye = np.eye(3, dtype=np.float64)
+    new_inertias: dict[int, tuple[float, np.ndarray, np.ndarray, np.ndarray]] = {}
+    for anc, desc in merged_into.items():
+        group = [anc] + desc
+        m_tot = sum(float(m.body_mass[b]) for b in group)
+        R_anc = d.xmat[anc].reshape(3, 3)
+        p_anc = d.xpos[anc]
+        if m_tot <= 0.0:
+            continue
+        p_c = sum(float(m.body_mass[b]) * d.xipos[b] for b in group) / m_tot
+        I_w = np.zeros((3, 3), dtype=np.float64)
+        for b in group:
+            mb = float(m.body_mass[b])
+            if mb <= 0.0:
+                continue
+            Rb = d.ximat[b].reshape(3, 3)
+            Ib_w = Rb @ np.diag(m.body_inertia[b]) @ Rb.T
+            dp = d.xipos[b] - p_c
+            I_w += Ib_w + mb * (float(dp @ dp) * eye - np.outer(dp, dp))
+        ipos_local = R_anc.T @ (p_c - p_anc)
+        I_local = R_anc.T @ I_w @ R_anc
+        I_local = 0.5 * (I_local + I_local.T)
+        eigvals, eigvecs = np.linalg.eigh(I_local)
+        if np.linalg.det(eigvecs) < 0.0:
+            eigvecs[:, 2] *= -1.0
+        iquat_local = np.empty(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(iquat_local, eigvecs.ravel())
+        new_inertias[anc] = (m_tot, ipos_local, np.maximum(eigvals, 1e-9), iquat_local)
+
+    kept_geom_names = {m.geom(g).name for g in kept_geoms} | {
+        "calcn_skin_1_r", "calcn_skin_1_l", "toes_skin_2_r", "toes_skin_2_l",
+    }
+    # Move kept sites & geoms off welded bodies onto their target ancestor BEFORE deleting the welded bodies,
+    # so MjSpec never sees a tendon/actuator referencing a site or wrap geom on a deleted body.
+    for b, anc in welded_to_target.items():
+        anc_body = spec.body(m.body(anc).name)
+        R_anc = d.xmat[anc].reshape(3, 3)
+        p_anc = d.xpos[anc]
+        sbody = spec.body(m.body(b).name)
+        for site in list(sbody.sites):
+            sid = m.site(site.name).id
+            pos_l = R_anc.T @ (d.site_xpos[sid] - p_anc)
+            quat_l = np.empty(4, dtype=np.float64)
+            mujoco.mju_mat2Quat(quat_l, (R_anc.T @ d.site_xmat[sid].reshape(3, 3)).ravel())
+            attrs = dict(
+                name=site.name, pos=pos_l, quat=quat_l, type=site.type,
+                size=site.size.copy(), rgba=site.rgba.copy(), group=site.group,
+            )
+            spec.delete(site)
+            anc_body.add_site(**attrs)
+        for geom in list(sbody.geoms):
+            if geom.name not in kept_geom_names:
+                spec.delete(geom)
+                continue
+            gid = m.geom(geom.name).id
+            pos_l = R_anc.T @ (d.geom_xpos[gid] - p_anc)
+            quat_l = np.empty(4, dtype=np.float64)
+            mujoco.mju_mat2Quat(quat_l, (R_anc.T @ d.geom_xmat[gid].reshape(3, 3)).ravel())
+            attrs = dict(
+                name=geom.name, type=geom.type, pos=pos_l, quat=quat_l,
+                size=geom.size.copy(), contype=geom.contype, conaffinity=geom.conaffinity,
+                condim=geom.condim, friction=geom.friction.copy(),
+                solref=geom.solref.copy(), solimp=geom.solimp.copy(),
+                margin=geom.margin, gap=geom.gap, group=geom.group, rgba=geom.rgba.copy(),
+            )
+            if geom.meshname:
+                attrs["meshname"] = geom.meshname
+            spec.delete(geom)
+            anc_body.add_geom(**attrs)
+
+    # Delete visual-only geoms on kept bodies, and set explicit compiled/composite inertia on all kept bodies.
+    for anc, (m_tot, ipos_l, inertia_l, iquat_l) in new_inertias.items():
+        sbody = spec.body(m.body(anc).name)
+        sbody.explicitinertial = True
+        sbody.mass = m_tot
+        sbody.ipos[:] = ipos_l
+        sbody.inertia[:] = inertia_l
+        sbody.iquat[:] = iquat_l
+        for geom in list(sbody.geoms):
+            if geom.name not in kept_geom_names:
+                spec.delete(geom)
+
+    # Delete now-empty welded subtrees (root-most welded bodies first).
+    welded_roots = [b for b in welded_to_target if int(m.body_parentid[b]) in kept_bodies]
+    for b in welded_roots:
+        spec.delete(spec.body(m.body(b).name))
+
+    # Strip now-unreferenced meshes so model compilation and memory stay lean.
+    used_meshes = {g.meshname for body in _walk(spec.worldbody) for g in body.geoms if g.meshname}
+    for mesh in list(spec.meshes):
+        if mesh.name not in used_meshes:
+            spec.delete(mesh)
 
 
 def _prune_unused_sites(spec: mujoco.MjSpec) -> None:
@@ -535,6 +690,7 @@ def get_mshuman700_cfg(
     digital_shoes: bool = False,
     subject_scale: SubjectScale | str | Path | dict | None = None,
     passive_mtp: bool = False,
+    prune_headless: bool = False,
 ) -> EntityCfg:
     """Free-floating MS-Human-700. A muscle's ``ctrl`` is its excitation in [0, 1], written as the
     effort target of the muscle's tendon (see the task's muscle excitation action).
@@ -554,6 +710,7 @@ def get_mshuman700_cfg(
             digital_shoes=digital_shoes,
             subject_scale=subject_scale,
             passive_mtp=passive_mtp,
+            prune_headless=prune_headless,
         ),
         articulation=EntityArticulationInfoCfg(
             actuators=(

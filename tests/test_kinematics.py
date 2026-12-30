@@ -113,3 +113,40 @@ def test_fk_warp_matches_torch_fwd_and_bwd(variant):
             torch.testing.assert_close(a, b, atol=2e-5, rtol=2e-5)
         for a, b in zip(ins_wp, ins_ref, strict=True):
             torch.testing.assert_close(a.grad, b.grad, atol=2e-4, rtol=2e-4)
+
+
+def test_prune_headless_locomotion_dynamics_parity():
+    from muscle_supermimic.assets.robots.mshuman700.mshuman700_cfg import SubjectScale, get_spec
+
+    sc = SubjectScale(
+        mass_kg=62.0, pelvis_width_scale=0.95, femur_scale=(0.94, 0.94),
+        tibia_scale=(0.96, 0.96), foot_scale=(0.92, 0.92),
+    )
+    m0 = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=sc, prune_headless=False).compile()
+    m1 = get_spec(locomotion=True, digital_shoes=True, passive_mtp=True, subject_scale=sc, prune_headless=True).compile()
+    assert m1.nbody == 14 and m1.ngeom == 50 and m1.nsite == 370 and m1.nu == m0.nu == 100
+    assert abs(float(m0.body_mass.sum() - m1.body_mass.sum())) < 1e-9
+
+    rng = np.random.default_rng(0)
+    d0, d1 = mujoco.MjData(m0), mujoco.MjData(m1)
+    q = m0.qpos0 + rng.normal(0.0, 0.08, m0.nq)
+    q[3:7] /= np.linalg.norm(q[3:7])
+    v = rng.normal(0.0, 0.3, m0.nv)
+    u = rng.uniform(0.0, 1.0, m0.nu)
+    d0.qpos[:] = d1.qpos[:] = q
+    d0.qvel[:] = d1.qvel[:] = v
+    d0.ctrl[:] = d1.ctrl[:] = u
+    mujoco.mj_forward(m0, d0)
+    mujoco.mj_forward(m1, d1)
+    M0, M1 = np.zeros((m0.nv, m0.nv)), np.zeros((m1.nv, m1.nv))
+    mujoco.mj_fullM(m0, d0, M0)
+    mujoco.mj_fullM(m1, d1, M1)
+    np.testing.assert_allclose(M1, M0, atol=1e-11, rtol=1e-11)
+    np.testing.assert_allclose(d1.subtree_com[1], d0.subtree_com[1], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(d1.ten_length, d0.ten_length, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(d1.qacc, d0.qacc, atol=1e-7, rtol=1e-7)
+    for _ in range(20):
+        mujoco.mj_step(m0, d0)
+        mujoco.mj_step(m1, d1)
+    np.testing.assert_allclose(d1.qpos, d0.qpos, atol=1e-8, rtol=0)
+    np.testing.assert_allclose(d1.qvel, d0.qvel, atol=1e-7, rtol=0)

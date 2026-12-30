@@ -41,6 +41,7 @@ def mshuman700_flat_tracking_env_cfg(
     cfg.scene.entities = {
         "robot": get_mshuman700_cfg(
             lock_hands=lock_hands, locomotion=locomotion, digital_shoes=digital_shoes, passive_mtp=passive_mtp,
+            prune_headless=locomotion and not play,
         )
     }
     motion_cmd = cfg.commands["motion"]
