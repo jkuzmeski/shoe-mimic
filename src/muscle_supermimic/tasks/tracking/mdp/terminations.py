@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .commands import MotionCommand
 
 for _name, _fn in TERMINATIONS.items():
+    _fn.env_term.__module__ = __name__
     globals()[_name] = _fn.env_term
 
 
